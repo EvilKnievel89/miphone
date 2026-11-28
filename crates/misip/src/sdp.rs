@@ -20,7 +20,8 @@ impl Codec {
         Codec { pt, name: "opus".to_string(), rate: 48000, channels: 2, fmtp: Some(fmtp.to_string()) }
     }
 
-    /// True if clock rate and channels are what the encoding name requires.
+    /// True if clock rate and channels are what the encoding name requires. G.722 also
+    /// says 8000, although it carries 16 kHz sound (RFC 3551).
     fn is_well_formed(&self) -> bool {
         if self.is("opus") {
             self.rate == 48000 && self.channels == 2
@@ -263,12 +264,12 @@ impl AudioSdp {
         }
     }
 
-    /// Builds the answer to `offer`: the first codec of the offer that we support
-    /// (in the offerer's order of preference) plus telephone-event if offered.
+    /// Builds the answer to `offer`: the first codec of `supported` (our order of
+    /// preference) that the offer contains, plus telephone-event if offered.
     /// Returns `None` when there is no common audio codec.
     pub fn answer(offer: &AudioSdp, addr: &str, port: u16, session_id: u64, session_version: u64, supported: &[&str]) -> Option<AudioSdp> {
-        let audio = offer.codecs.iter().find(|c| c.is_well_formed() && supported.iter().any(|s| c.is(s)))?;
-        // Opus parameters are echoed like the Mitel client does; G.711 has none.
+        let audio = supported.iter().find_map(|s| offer.codecs.iter().find(|c| c.is_well_formed() && c.is(s)))?;
+        // Opus parameters are echoed like the Mitel client does; G.711 and G.722 have none.
         let fmtp = audio.fmtp.clone().filter(|_| audio.is("opus"));
         let mut codecs = vec![Codec { fmtp, ..audio.clone() }];
         if let Some(d) = offer.codecs.iter().find(|c| c.is("telephone-event") && c.rate == 8000) {
@@ -340,7 +341,7 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\n
         assert_eq!(o.codecs[0].name, "opus");
         assert_eq!(o.codecs[0].channels, 2);
         assert_eq!(o.direction, Direction::SendRecv);
-        let a = AudioSdp::answer(&o, "10.0.0.5", 4000, 1, 2, &["PCMU", "PCMA"]).unwrap();
+        let a = AudioSdp::answer(&o, "10.0.0.5", 4000, 1, 2, &["G722", "PCMA", "PCMU"]).unwrap();
         assert_eq!(a.audio_codec().unwrap().name, "PCMA");
         assert_eq!(a.dtmf_pt(), Some(101));
         assert!(AudioSdp::answer(&o, "10.0.0.5", 4000, 1, 2, &["G729"]).is_none());
@@ -363,6 +364,22 @@ a=ptime:20\r\na=sendrecv\r\n"
         let offer = AudioSdp::offer("10.0.0.5", 4002, 9, &[Codec::opus(124, "useinbandfec=1"), Codec::new(8, "PCMA", 8000)]);
         assert!(offer.build().contains("m=audio 4002 RTP/AVP 124 8 101\r\na=rtpmap:124 opus/48000/2\r\n"));
         assert_eq!(AudioSdp::parse(&offer.build()).unwrap(), offer);
+    }
+
+    /// Our order of preference decides, not the order of the offer.
+    #[test]
+    fn answers_in_our_order_of_preference() {
+        const OURS: [&str; 4] = ["G722", "PCMA", "PCMU", "opus"];
+        let o = AudioSdp::parse(REINVITE).unwrap();
+        assert_eq!(AudioSdp::answer(&o, "10.0.0.5", 4000, 1, 2, &OURS).unwrap().audio_codec().unwrap().name, "PCMA");
+        assert_eq!(AudioSdp::answer(&o, "10.0.0.5", 4000, 1, 2, &["PCMU", "PCMA"]).unwrap().audio_codec().unwrap().name, "PCMU");
+        // G.722 with its static payload type, also without an rtpmap line.
+        let wide = AudioSdp::parse(&REINVITE.replace("RTP/AVP 124 8 0 101", "RTP/AVP 124 8 0 9 101")).unwrap();
+        let a = AudioSdp::answer(&wide, "10.0.0.5", 4000, 1, 2, &OURS).unwrap();
+        assert!(a.build().contains("m=audio 4000 RTP/AVP 9 101\r\na=rtpmap:9 G722/8000\r\na=rtpmap:101"), "{}", a.build());
+        // Only Opus in common: it is taken, though it comes last for us.
+        let only = AudioSdp::parse(&REINVITE.replace("RTP/AVP 124 8 0 101", "RTP/AVP 124 101")).unwrap();
+        assert_eq!(AudioSdp::answer(&only, "10.0.0.5", 4000, 1, 2, &OURS).unwrap().audio_codec().unwrap().pt, 124);
     }
 
     #[test]
