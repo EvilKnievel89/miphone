@@ -30,11 +30,11 @@ user = "vorname.nachname@example.org"
 # Nebenstelle kennt (sonst: "Incompatible device type"). Beides laesst sich ueberschreiben:
 # user_agent = "Mitel-UC-Endpoint (UCA_Win10/10.3.8/undefined/Microsoft Windows NT 10.0)"
 # aastra_id = 'type="32" model="02" version="10.3.8.0" mac="0123456789ab"'   # "" laesst den Header weg
-# Sprachcodecs in der Reihenfolge, in der miphone sie bevorzugt: so werden sie angeboten,
-# und aus einem Angebot der Gegenstelle wird der erste davon genommen, den es enthaelt.
-# G722 und opus uebertragen 16 kHz statt 8 kHz; bei Problemen auf G.711 beschraenken:
+# Sprachcodecs in der Reihenfolge, in der miphone sie anbietet. Aus einem Angebot der
+# Gegenstelle wird der erste Codec in deren Reihenfolge genommen, der hier aufgefuehrt ist.
+# opus und G722 uebertragen 16 kHz statt 8 kHz; bei Problemen auf G.711 beschraenken:
 # codecs = ["PCMA", "PCMU"]
-# codecs = ["G722", "PCMA", "PCMU", "opus"]
+# codecs = ["opus", "G722", "PCMA", "PCMU"]
 
 # Gewuenschte Gueltigkeit der Registrierung in Sekunden (der Server kann kuerzen).
 # expires = 1800

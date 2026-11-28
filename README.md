@@ -21,7 +21,7 @@ Windows only. The user interface is in German.
   phone system, as the profile says. If the profile leaves the choice to the user, it can be
   changed in the settings without signing in again.
 - **Calls**: outgoing and incoming audio calls, hold and resume, blind transfer, mute, DTMF.
-- **Audio**: G.722 (wideband), G.711 A-law and µ-law, Opus (wideband), preferred in this order; selectable microphone and speaker.
+- **Audio**: Opus and G.722 (wideband), G.711 A-law and µ-law, offered in this order; selectable microphone and speaker.
 - **Hot desking**: follows the server's hot desk login and logout.
 - **Presence**: shows and sets the own status, shows the status of contacts.
 - **Phone book**: the corporate directory and the user's contact groups, with search.
