@@ -477,7 +477,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         format!("SIP/2.0/TLS {};branch=z9hG4bK{}", self.local, random_hex(17))
     }
 
-    /// Names of the audio codecs we accept, in our order of preference.
+    /// Names of the audio codecs we accept; which one an answer takes follows the offer.
     fn supported_codecs(&self) -> Vec<&str> {
         self.cfg.codecs.iter().map(String::as_str).collect()
     }
@@ -2139,20 +2139,20 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
         quit(&mut server, tx, handle).await;
     }
 
-    /// With Opus first in the codec list it is offered first and taken when the peer offers it,
+    /// With the default codec list Opus is offered first and taken when the peer offers it,
     /// and a later offer without Opus switches the call back to G.711.
     #[tokio::test]
     async fn negotiates_opus() {
         const OPUS_OFFER: &str = "v=0\r\no=- 5 5 IN IP4 127.0.0.1\r\ns=NSTREAMING\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio 20184 RTP/AVP 124 8 0 101\r\n\
 b=AS:128\r\na=rtpmap:124 opus/48000/2\r\na=fmtp:124 maxaveragebitrate=16000;maxplaybackrate=16000;stereo=0;useinbandfec=1\r\n\
 a=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\na=fmtp:101 0-15\r\na=ptime:20\r\na=sendrecv\r\n";
-        let (mut server, tx, handle) = start_with("[\"opus\", \"PCMA\", \"PCMU\"]");
+        let (mut server, tx, handle) = start_with("[\"opus\", \"G722\", \"PCMA\", \"PCMU\"]");
         register(&mut server).await;
 
         tx.send(Command::Call("2000".into())).await.unwrap();
         let invite = server.recv().await;
         let offer = AudioSdp::parse(invite.body_str()).unwrap();
-        assert_eq!(offer.codecs.iter().map(|c| c.pt).collect::<Vec<_>>(), vec![124, 8, 0, 101]);
+        assert_eq!(offer.codecs.iter().map(|c| c.pt).collect::<Vec<_>>(), vec![124, 9, 8, 0, 101]);
         assert_eq!(offer.codecs[0], Codec::opus(124, OPUS_FMTP));
         let mut ok = Message::response_to(&invite, 200, "OK", Some("peer5"));
         ok.add("Contact", "<sip:2000@10.0.0.1:5061;transport=TLS>");

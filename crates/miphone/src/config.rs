@@ -57,7 +57,7 @@ pub struct SipConfig {
     /// The account is an ACD agent; the Mitel client then presents itself as single-line device.
     #[serde(default)]
     pub acd: bool,
-    /// Audio codecs to use, in our order of preference: "G722", "PCMA", "PCMU", "opus".
+    /// Audio codecs to use, in the order we offer them: "opus", "G722", "PCMA", "PCMU".
     #[serde(default = "default_codecs")]
     pub codecs: Vec<String>,
     /// Requested registration lifetime in seconds.
@@ -98,7 +98,7 @@ impl Default for SipConfig {
 }
 
 fn default_codecs() -> Vec<String> {
-    ["G722", "PCMA", "PCMU", "opus"].map(String::from).to_vec()
+    ["opus", "G722", "PCMA", "PCMU"].map(String::from).to_vec()
 }
 fn default_expires() -> u32 {
     1800
@@ -123,7 +123,7 @@ impl Config {
             bail!("Entweder [micollab] angeben oder sip.server und sip.user setzen");
         }
         if let Some(bad) = cfg.sip.codecs.iter().find(|c| crate::media::AudioCodec::from_name(c).is_none()) {
-            bail!("Unbekannter Codec \"{bad}\" in sip.codecs; moeglich sind G722, PCMA, PCMU, opus");
+            bail!("Unbekannter Codec \"{bad}\" in sip.codecs; moeglich sind opus, G722, PCMA, PCMU");
         }
         if cfg.sip.codecs.is_empty() {
             bail!("sip.codecs darf nicht leer sein");
@@ -282,6 +282,6 @@ teleworker = false
         assert!(Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\ncodecs = []\n").is_err());
         let c = Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\ncodecs = [\"pcma\"]\n").unwrap();
         assert_eq!(c.sip.codecs, vec!["pcma"]);
-        assert_eq!(Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\n").unwrap().sip.codecs, vec!["G722", "PCMA", "PCMU", "opus"]);
+        assert_eq!(Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\n").unwrap().sip.codecs, vec!["opus", "G722", "PCMA", "PCMU"]);
     }
 }
