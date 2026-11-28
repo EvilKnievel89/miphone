@@ -2,8 +2,9 @@
 //!
 //! Everything runs on plain threads: one owning the audio streams, one sending a packet
 //! every 20 ms and one receiving. The buffers between sound card and network hold mono
-//! samples at the codec's rate: 8 kHz for G.711, 16 kHz for Opus.
+//! samples at the codec's rate: 8 kHz for G.711, 16 kHz for G.722 and Opus.
 
+use nanoaudio_g722::{G722_SAMPLE_RATE, G722BitRate, G722Decoder, G722Encoder};
 use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
@@ -60,6 +61,7 @@ pub(crate) fn device_name(device: &cpal::Device) -> Option<String> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AudioCodec {
+    G722,
     G711(Law),
     Opus,
 }
@@ -69,6 +71,8 @@ impl AudioCodec {
     pub fn from_name(name: &str) -> Option<AudioCodec> {
         if name.eq_ignore_ascii_case("opus") {
             Some(AudioCodec::Opus)
+        } else if name.eq_ignore_ascii_case("G722") {
+            Some(AudioCodec::G722)
         } else {
             Law::from_name(name).map(AudioCodec::G711)
         }
@@ -78,6 +82,7 @@ impl AudioCodec {
     fn sample_rate(self) -> u32 {
         match self {
             AudioCodec::G711(_) => 8000,
+            AudioCodec::G722 => G722_SAMPLE_RATE,
             AudioCodec::Opus => OPUS_RATE,
         }
     }
@@ -87,10 +92,11 @@ impl AudioCodec {
         self.sample_rate() as usize / 50
     }
 
-    /// RTP timestamp units per 20 ms; Opus always counts at 48 kHz (RFC 7587).
+    /// RTP timestamp units per 20 ms; Opus always counts at 48 kHz (RFC 7587), and G.722
+    /// at 8 kHz although it carries 16 kHz (RFC 3551).
     fn timestamp_step(self) -> u32 {
         match self {
-            AudioCodec::G711(_) => 160,
+            AudioCodec::G711(_) | AudioCodec::G722 => 160,
             AudioCodec::Opus => 960,
         }
     }
@@ -216,7 +222,10 @@ fn send_thread(sh: Arc<Shared>) {
     // Current DTMF event: (event code, start timestamp, ticks elapsed)
     let mut event: Option<(u8, u32, u16)> = None;
     let mut gap = 0u16;
+    // The encoders remember the sound before; one that is not in use is dropped, so that
+    // it starts afresh when its codec comes back.
     let mut encoder: Option<opus::Encoder> = None;
+    let mut g722: Option<G722Encoder> = None;
     let mut pcm: Vec<i16> = Vec::new();
     let mut payload = Vec::with_capacity(512);
     let mut packet = Vec::with_capacity(512 + 12);
@@ -284,10 +293,17 @@ fn send_thread(sh: Arc<Shared>) {
         }
         match codec {
             AudioCodec::G711(law) => {
-                encoder = None;
+                (encoder, g722) = (None, None);
                 law.encode(&pcm, &mut payload);
             }
+            AudioCodec::G722 => {
+                encoder = None;
+                let enc = g722.get_or_insert_with(G722Encoder::new);
+                payload.clear();
+                payload.extend(pcm.chunks_exact(2).map(|pair| enc.encode_pair(pair[0], pair[1])));
+            }
             AudioCodec::Opus => {
+                g722 = None;
                 if encoder.is_none() {
                     encoder = new_opus_encoder();
                 }
@@ -310,6 +326,7 @@ fn receive_thread(sh: Arc<Shared>) {
     let mut buf = [0u8; 2048];
     let mut pcm: Vec<i16> = Vec::with_capacity(OPUS_MAX_FRAME);
     let mut decoder: Option<opus::Decoder> = None;
+    let mut g722: Option<G722Decoder> = None;
     while !sh.stop.load(Ordering::Relaxed) {
         let Ok((n, _from)) = sh.socket.recv_from(&mut buf) else { continue };
         let Some(pkt) = RtpPacket::parse(&buf[..n]) else { continue };
@@ -320,10 +337,17 @@ fn receive_thread(sh: Arc<Shared>) {
         }
         match cfg.codec {
             AudioCodec::G711(law) => {
-                decoder = None;
+                (decoder, g722) = (None, None);
                 law.decode(pkt.payload, &mut pcm);
             }
+            AudioCodec::G722 => {
+                decoder = None;
+                let dec = g722.get_or_insert_with(|| G722Decoder::new(G722BitRate::Rate64000));
+                pcm.clear();
+                pcm.extend(pkt.payload.iter().flat_map(|byte| dec.decode_byte(*byte)));
+            }
             AudioCodec::Opus => {
+                g722 = None;
                 if decoder.is_none() {
                     decoder = opus::Decoder::new(OPUS_RATE, opus::Channels::Mono).ok();
                 }
@@ -822,6 +846,47 @@ mod tests {
         // Skip the codec's start-up; the tone lasts 250 ms.
         let level = rms(&decoded[640..3200]);
         assert!(level > 2000.0 && level < 9000.0, "tone level after Opus: {level}");
+    }
+
+    /// A tone above the telephone band survives G.722: 160 bytes per 20 ms, timestamps
+    /// counting at 8 kHz, 16 kHz sound.
+    #[test]
+    fn g722_carries_wideband_audio() {
+        let a = Media::start(None).unwrap();
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        a.configure(config(probe.local_addr().unwrap(), AudioCodec::G722, 9));
+        let tone: Vec<i16> = (0..4000).map(|i| ((i as f64 * 5000.0 * std::f64::consts::TAU / 16000.0).sin() * 8000.0) as i16).collect();
+        a.shared.capture.lock().unwrap().extend(tone.iter());
+
+        let mut dec = G722Decoder::new(G722BitRate::Rate64000);
+        let mut buf = [0u8; 1500];
+        let mut decoded: Vec<i16> = Vec::new();
+        let mut last: Option<(u16, u32)> = None;
+        for _ in 0..11 {
+            let (n, _) = probe.recv_from(&mut buf).expect("no RTP packet");
+            let p = RtpPacket::parse(&buf[..n]).unwrap();
+            assert_eq!((p.payload_type, p.payload.len()), (9, 160));
+            if let Some((seq, ts)) = last {
+                assert_eq!(p.sequence, seq.wrapping_add(1));
+                assert_eq!(p.timestamp, ts.wrapping_add(160), "G.722 timestamps count at 8 kHz");
+            }
+            last = Some((p.sequence, p.timestamp));
+            decoded.extend(p.payload.iter().flat_map(|b| dec.decode_byte(*b)));
+        }
+        let level = rms(&decoded[640..3200]);
+        assert!(level > 4500.0 && level < 6500.0, "tone level after G.722: {level}");
+
+        // And through the receiving side of a session.
+        let b = Media::start(None).unwrap();
+        b.configure(config(addr(&a), AudioCodec::G722, 9));
+        a.shared.capture.lock().unwrap().extend(tone.iter());
+        a.configure(config(addr(&b), AudioCodec::G722, 9));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(b.shared.rate.load(Ordering::Relaxed), 16000);
+        let heard: Vec<i16> = b.shared.playback.lock().unwrap().iter().copied().collect();
+        assert!(heard.len() >= 320 * 5, "only {} samples arrived", heard.len());
+        assert!(rms(&heard[..1600]) > 3000.0, "tone was not transported: {}", rms(&heard[..1600]));
     }
 
     /// Switching the codec during a call changes the buffer rate and drops stale samples.

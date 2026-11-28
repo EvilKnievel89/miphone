@@ -489,6 +489,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             .iter()
             .filter_map(|name| match AudioCodec::from_name(name)? {
                 AudioCodec::Opus => Some(Codec::opus(124, OPUS_FMTP)),
+                AudioCodec::G722 => Some(Codec::new(9, "G722", 8000)),
                 AudioCodec::G711(misip::g711::Law::A) => Some(Codec::new(8, "PCMA", 8000)),
                 AudioCodec::G711(misip::g711::Law::Mu) => Some(Codec::new(0, "PCMU", 8000)),
             })
@@ -2138,7 +2139,7 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
         quit(&mut server, tx, handle).await;
     }
 
-    /// With the default codec list Opus is offered first and taken when the peer offers it,
+    /// With Opus first in the codec list it is offered first and taken when the peer offers it,
     /// and a later offer without Opus switches the call back to G.711.
     #[tokio::test]
     async fn negotiates_opus() {
