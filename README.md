@@ -104,7 +104,7 @@ account can also be entered by hand in the `[sip]` section, without a MiCollab s
 
 | Path | Contents |
 |---|---|
-| `crates/misip` | SIP messages, digest authentication, SDP, RTP, G.711. No I/O. |
+| `crates/misip` | SIP messages, digest authentication, SDP, RTP, G.711, G.722. No I/O. |
 | `crates/miphone` | Provisioning, the SIP user agent, audio, the MiCollab server API, the event channel, encrypted storage, and the command line program. |
 | `crates/miphone-gui` | The window, built with egui. |
 

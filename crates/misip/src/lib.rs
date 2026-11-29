@@ -1,10 +1,11 @@
 //! Protocol building blocks for a Mitel-compatible SIP softphone.
 //!
 //! Pure data handling without I/O: SIP messages, digest authentication,
-//! SDP for audio, RTP packets and G.711.
+//! SDP for audio, RTP packets, G.711 and G.722.
 
 pub mod digest;
 pub mod g711;
+pub mod g722;
 pub mod message;
 pub mod rtp;
 pub mod sdp;
