@@ -2117,9 +2117,38 @@ impl App {
                 }
             });
         });
+        self.day_summary(ui);
         if self.tracked.as_ref().is_some_and(|t| t.connected.is_some()) {
             ui.ctx().request_repaint_after(Duration::from_millis(500)); // keeps the call timer running
         }
+    }
+
+    /// A few words about today's calls at the bottom of the phone page, written like the
+    /// status bar. Left out when the window is too low to have room for them.
+    fn day_summary(&self, ui: &mut egui::Ui) {
+        if ui.available_height() < 48.0 {
+            return;
+        }
+        let stats = DayStats::of(&self.history, chrono::Local::now().date_naive());
+        let count = |n: usize, de: (&str, &str), en: (&str, &str)| {
+            let (one, many) = if lang::german() { de } else { en };
+            format!("{n} {}", if n == 1 { one } else { many })
+        };
+        let minutes = count((stats.talked.as_secs() / 60) as usize, ("Minute", "Minuten"), ("minute", "minutes"));
+        let people = count(stats.people, ("Person", "verschiedenen Personen"), ("person", "different people"));
+        let missed = count(stats.missed, ("Anruf", "Anrufe"), ("call", "calls"));
+        let unreached = count(stats.unreached, ("Mal", "Mal"), ("time", "times"));
+        let lines = [
+            trf!("Heute hast du {minutes} telefoniert, mit {people}.", "Today you were on the phone for {minutes}, with {people}."),
+            trf!("{missed} hast du verpasst, und {unreached} wollte keiner mit dir telefonieren.", "You missed {missed}, and {unreached} nobody wanted to talk to you."),
+        ];
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+            ui.add_space(2.0);
+            // From the bottom up, so the last line comes first.
+            for line in lines.iter().rev() {
+                ui.label(egui::RichText::new(line).color(ui.visuals().text_color()).small());
+            }
+        });
     }
 
     fn call_card(&mut self, ui: &mut egui::Ui, call: &CallSnapshot) {
@@ -2687,6 +2716,39 @@ fn device_picker(ui: &mut egui::Ui, label: &str, id: &str, names: &[String], sel
         });
 }
 
+/// What the history tells about the calls of one day.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct DayStats {
+    /// Time spent in calls.
+    talked: Duration,
+    /// Incoming calls that were not taken.
+    missed: usize,
+    /// Outgoing calls that nobody took.
+    unreached: usize,
+    /// How many different numbers the user talked with.
+    people: usize,
+}
+
+impl DayStats {
+    fn of(history: &[HistoryEntry], day: chrono::NaiveDate) -> DayStats {
+        let mut stats = DayStats::default();
+        let mut talked_with = std::collections::HashSet::new();
+        // The newest calls are at the end.
+        for entry in history.iter().rev().take_while(|entry| entry.started.date_naive() >= day).filter(|entry| entry.started.date_naive() == day) {
+            match (entry.answered, entry.incoming) {
+                (true, _) => {
+                    stats.talked += entry.duration.unwrap_or_default();
+                    talked_with.insert(number_key(&number_of(&entry.peer)));
+                }
+                (false, true) => stats.missed += 1,
+                (false, false) => stats.unreached += 1,
+            }
+        }
+        stats.people = talked_with.len();
+        stats
+    }
+}
+
 fn format_duration(d: Duration) -> String {
     let secs = d.as_secs();
     if secs >= 3600 {
@@ -2889,6 +2951,27 @@ mod tests {
         assert_eq!(initials("erika"), "E");
         assert_eq!(initials("Änne Österle"), "ÄÖ");
         assert_eq!(initials("  "), "?");
+    }
+
+    #[test]
+    fn sums_up_the_calls_of_a_day() {
+        use chrono::TimeZone;
+        let at = |day, hour| chrono::Local.with_ymd_and_hms(2026, 11, day, hour, 0, 0).unwrap();
+        let entry = |peer: &str, incoming, answered, started, secs| HistoryEntry { peer: peer.into(), incoming, answered, started, duration: answered.then(|| Duration::from_secs(secs)) };
+        let history = vec![
+            entry("Erika Muster (1001)", true, true, at(28, 9), 3000),
+            entry("1002", true, false, at(28, 23), 0),
+            entry("Erika Muster (1001)", true, true, at(29, 8), 600),
+            entry("1001", false, true, at(29, 9), 125),
+            entry("+49 170 1234567", false, true, at(29, 10), 30),
+            entry("0170 1234567", true, false, at(29, 11), 0),
+            entry("1003", false, false, at(29, 12), 0),
+            entry("1003", false, false, at(29, 13), 0),
+        ];
+        let today = DayStats::of(&history, at(29, 0).date_naive());
+        assert_eq!(today, DayStats { talked: Duration::from_secs(755), missed: 1, unreached: 2, people: 2 });
+        assert_eq!(DayStats::of(&history, at(28, 0).date_naive()), DayStats { talked: Duration::from_secs(3000), missed: 1, unreached: 0, people: 1 });
+        assert_eq!(DayStats::of(&history, at(30, 0).date_naive()), DayStats::default());
     }
 
     #[test]
