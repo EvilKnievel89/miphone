@@ -1,0 +1,64 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- Polished dark rim around the glass. -->
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#aab3bd"/>
+      <stop offset="0.45" stop-color="#2b3037"/>
+      <stop offset="1" stop-color="#6a737d"/>
+    </linearGradient>
+    <!-- Black tinted glass, a little lighter where the light falls in. -->
+    <radialGradient id="glass" cx="128" cy="84" r="160" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3c444e"/>
+      <stop offset="0.5" stop-color="#14171b"/>
+      <stop offset="1" stop-color="#030404"/>
+    </radialGradient>
+    <!-- Light that gathers at the bottom of the glass. -->
+    <radialGradient id="glow" cx="128" cy="246" r="130" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#5cc4ff" stop-opacity="0.6"/>
+      <stop offset="0.6" stop-color="#5cc4ff" stop-opacity="0.12"/>
+      <stop offset="1" stop-color="#5cc4ff" stop-opacity="0"/>
+    </radialGradient>
+    <!-- The reflection on the upper half. -->
+    <linearGradient id="shine" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.62"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0.06"/>
+    </linearGradient>
+    <linearGradient id="blue" x1="-60" y1="-50" x2="60" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#3fb2ff"/>
+      <stop offset="1" stop-color="#c4ecff"/>
+    </linearGradient>
+    <clipPath id="disc">
+      <circle cx="128" cy="128" r="112"/>
+    </clipPath>
+    <clipPath id="inner">
+      <circle cx="128" cy="128" r="106"/>
+    </clipPath>
+    <filter id="halo" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+    <!-- The handset lying flat: handle on top, ear and mouth piece pointing down. -->
+    <g id="handset">
+      <path d="M -58 -2 Q 0 -40 58 -2" fill="none" stroke-width="30" stroke-linecap="round"/>
+      <rect x="-86" y="-8" width="48" height="46" rx="14" stroke="none"/>
+      <rect x="38" y="-8" width="48" height="46" rx="14" stroke="none"/>
+    </g>
+  </defs>
+
+  <circle cx="128" cy="128" r="124" fill="url(#rim)"/>
+  <circle cx="128" cy="128" r="117" fill="#020303"/>
+  <circle cx="128" cy="128" r="112" fill="url(#glass)"/>
+
+  <g clip-path="url(#disc)">
+    <rect width="256" height="256" fill="url(#glow)"/>
+    <g transform="translate(121 135) rotate(-135)">
+      <use xlink:href="#handset" href="#handset" fill="#49b9ff" stroke="#49b9ff" opacity="0.55" filter="url(#halo)"/>
+      <use xlink:href="#handset" href="#handset" fill="url(#blue)" stroke="url(#blue)"/>
+    </g>
+  </g>
+
+  <!-- Glass over everything: the reflection and a thin bright edge. -->
+  <g clip-path="url(#inner)">
+    <ellipse cx="128" cy="40" rx="132" ry="92" fill="url(#shine)"/>
+  </g>
+  <circle cx="128" cy="128" r="112" fill="none" stroke="#ffffff" stroke-opacity="0.22" stroke-width="1.5"/>
+</svg>
