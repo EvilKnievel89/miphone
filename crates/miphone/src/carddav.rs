@@ -1,4 +1,4 @@
-//! Reads the contacts of a phone book that a CardDAV server offers without a login.
+//! Reads the contacts of a phone book that a CardDAV server offers, with or without a login.
 //!
 //! The address given may be an address book, the folder that holds address books or the
 //! server's `/.well-known/carddav`; the server is asked where its address books are. Each
@@ -29,17 +29,30 @@ const HOME: &str = "Privat";
 /// directory or of the user's own contacts and tell where a contact is from.
 pub const ID_PREFIX: &str = "carddav:";
 
-/// Downloads all contacts of the address books found at `url`.
-pub async fn fetch(url: &str) -> Result<Vec<Contact>> {
+/// The connection to a server and what it is to be told about the user.
+struct Access {
+    http: reqwest::Client,
+    /// User name and password for servers that ask for them (HTTP Basic, always over TLS).
+    login: Option<(String, String)>,
+    /// Where the login is meant for. A server that sends us on to another one does not
+    /// make us hand the password to that one.
+    start: Url,
+}
+
+/// Downloads all contacts of the address books found at `url`. `login` is the user name
+/// and password of a server that asks for them.
+pub async fn fetch(url: &str, login: Option<(&str, &str)>) -> Result<Vec<Contact>> {
     let start = Url::parse(url.trim()).map_err(|e| anyhow!(trf!("CardDAV: ungültige Adresse ({e})", "CardDAV: invalid address ({e})")))?;
     if start.scheme() != "https" {
         bail!(tr!("CardDAV: die Adresse muss mit https:// beginnen", "CardDAV: the address must start with https://"));
     }
     // Redirects are followed by hand: on its own the client would turn the request into a GET.
     let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(60)).build()?;
+    let login = login.filter(|(user, _)| !user.is_empty()).map(|(user, password)| (user.to_string(), password.to_string()));
+    let http = &Access { http, login, start: start.clone() };
     let mut contacts: Vec<Contact> = Vec::new();
-    for book in address_books(&http, start).await? {
-        let (_, answer) = dav(&http, "REPORT", book, REPORT).await?;
+    for book in address_books(http, start).await? {
+        let (_, answer) = dav(http, "REPORT", book, REPORT).await?;
         for response in elements(&answer, "response") {
             for data in elements(response, "address-data") {
                 for contact in parse_cards(&unescape(data)) {
@@ -54,7 +67,7 @@ pub async fn fetch(url: &str) -> Result<Vec<Contact>> {
 }
 
 /// Finds the address books at a place, or at the place the server points to from there.
-async fn address_books(http: &reqwest::Client, start: Url) -> Result<Vec<Url>> {
+async fn address_books(http: &Access, start: Url) -> Result<Vec<Url>> {
     let mut place = start;
     // At most: the address given, the user it stands for, the folder of that user's books.
     for _ in 0..3 {
@@ -75,9 +88,12 @@ async fn address_books(http: &reqwest::Client, start: Url) -> Result<Vec<Url>> {
 }
 
 /// Sends a WebDAV request and returns the answer with the address it finally came from.
-async fn dav(http: &reqwest::Client, method: &str, mut url: Url, body: &'static str) -> Result<(Url, String)> {
+async fn dav(access: &Access, method: &str, mut url: Url, body: &'static str) -> Result<(Url, String)> {
     for _ in 0..5 {
-        let request = http.request(Method::from_bytes(method.as_bytes())?, url.clone()).header("Depth", "1").header(CONTENT_TYPE, "application/xml; charset=utf-8").body(body);
+        let mut request = access.http.request(Method::from_bytes(method.as_bytes())?, url.clone()).header("Depth", "1").header(CONTENT_TYPE, "application/xml; charset=utf-8").body(body);
+        if let Some((user, password)) = access.login.as_ref().filter(|_| url.origin() == access.start.origin()) {
+            request = request.basic_auth(user, Some(password));
+        }
         let host = url.host_str().unwrap_or_default().to_string();
         let answer = request.send().await.with_context(|| trf!("CardDAV: keine Verbindung zu {host}", "CardDAV: no connection to {host}"))?;
         let status = answer.status();
@@ -88,6 +104,12 @@ async fn dav(http: &reqwest::Client, method: &str, mut url: Url, body: &'static 
                 _ => bail!(trf!("CardDAV: {host} leitet an eine unbrauchbare Adresse weiter", "CardDAV: {host} redirects to an unusable address")),
             }
             continue;
+        }
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            if access.login.is_none() {
+                bail!(trf!("CardDAV: {host} verlangt eine Anmeldung", "CardDAV: {host} asks for a login"));
+            }
+            bail!(trf!("CardDAV: {host} lehnt Benutzername oder Kennwort ab", "CardDAV: {host} refuses the user name or password"));
         }
         if !status.is_success() {
             bail!(trf!("CardDAV: {host} lehnt {method} ab (Status {})", "CardDAV: {host} refuses {method} (status {})", status.as_u16()));
@@ -343,11 +365,13 @@ mod tests {
     }
 
     /// Reads a real phone book: `MIPHONE_CARDDAV_URL=https://... cargo test carddav -- --ignored --nocapture`
+    /// With `MIPHONE_CARDDAV_USER` and `MIPHONE_CARDDAV_PASSWORD` for a server that asks for a login.
     #[tokio::test]
     #[ignore]
     async fn downloads_phone_book() {
         let url = std::env::var("MIPHONE_CARDDAV_URL").expect("MIPHONE_CARDDAV_URL");
-        let contacts = fetch(&url).await.unwrap();
+        let (user, password) = (std::env::var("MIPHONE_CARDDAV_USER").unwrap_or_default(), std::env::var("MIPHONE_CARDDAV_PASSWORD").unwrap_or_default());
+        let contacts = fetch(&url, Some((&user, &password))).await.unwrap();
         let with_number = contacts.iter().filter(|c| !c.phones.is_empty()).count();
         let named = contacts.iter().filter(|c| !c.name().is_empty()).count();
         println!("{} contacts, {named} with a name, {with_number} with a number", contacts.len());

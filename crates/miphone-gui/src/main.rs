@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_CONTACTS, ICON_EDIT, ICON_HISTORY, ICON_LOGOUT,
+    ICON_ADD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_CONTACTS, ICON_DELETE, ICON_EDIT, ICON_HISTORY, ICON_LOGOUT,
     ICON_PERSON_ADD, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
@@ -25,7 +25,7 @@ use miphone::media::{self, AudioSettings};
 use miphone::micollab::{self, Contact, Status};
 use miphone::provision;
 use miphone::ringtone::{self, Ringer, Tone};
-use miphone::store::{CallRecord, DirectoryCache, Settings, Store};
+use miphone::store::{AddressBook, CallRecord, DirectoryCache, Settings, Store};
 use miphone::ua::{self, CallPhase, CallSnapshot, Command, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
@@ -60,16 +60,6 @@ fn profile_argument() -> Option<String> {
 
 fn profile_in(args: impl Iterator<Item = String>) -> Option<String> {
     argument_in(args, "--profile")
-}
-
-/// The address of a CardDAV phone book named on the command line with `--carddav:<url>`.
-/// Its contacts are loaded at every start and found by the search in the company contacts.
-fn carddav_argument() -> Option<String> {
-    carddav_in(std::env::args().skip(1))
-}
-
-fn carddav_in(args: impl Iterator<Item = String>) -> Option<String> {
-    argument_in(args, "--carddav").map(|url| url.trim_matches('"').to_string()).filter(|url| !url.is_empty())
 }
 
 /// The value of the first argument written as `<name>:<value>` or `<name>=<value>`.
@@ -553,6 +543,50 @@ impl ContactForm {
     }
 }
 
+/// The form for an external address book, in the window of the address books.
+#[derive(Default)]
+struct BookForm {
+    /// Id of the book that is changed; empty for a new one.
+    id: String,
+    name: String,
+    url: String,
+    user: String,
+    password: String,
+}
+
+impl BookForm {
+    fn edit(book: &AddressBook) -> BookForm {
+        BookForm { id: book.id.clone(), name: book.name.clone(), url: book.url.clone(), user: book.user.clone(), password: book.password.clone() }
+    }
+
+    /// Whether the address can be one of a CardDAV server.
+    fn complete(&self) -> bool {
+        self.url.trim().strip_prefix("https://").is_some_and(|rest| !rest.is_empty())
+    }
+
+    /// The book as it is saved. It gets a new id, so that nothing loaded for the address
+    /// or login it had before is taken for its contents.
+    fn book(&self) -> AddressBook {
+        let url = self.url.trim().to_string();
+        let host = url.trim_start_matches("https://").split(['/', ':']).next().unwrap_or_default().to_string();
+        let name = Some(self.name.trim()).filter(|name| !name.is_empty()).map_or(host, str::to_string);
+        // Without a user name there is no login, whatever is left in the password field.
+        let user = self.user.trim().to_string();
+        let password = if user.is_empty() { String::new() } else { self.password.clone() };
+        AddressBook { id: AddressBook::new_id(), kind: AddressBook::CARDDAV.into(), name, url, user, password }
+    }
+}
+
+/// An external address book as downloaded, by its id, or why that failed.
+type BookResult = (String, Result<Vec<Contact>, String>);
+
+/// How the download of an external address book went.
+enum BookState {
+    Loading,
+    Loaded,
+    Failed(String),
+}
+
 struct App {
     runtime: tokio::runtime::Runtime,
     theme: egui::ThemePreference,
@@ -642,11 +676,23 @@ struct App {
     directory_loading: bool,
     /// The contacts the user created, sorted by name.
     own_contacts: Vec<Contact>,
-    /// The contacts of the CardDAV phone book, sorted by name. They are not listed; a
+    /// The external address books the user added.
+    address_books: Vec<AddressBook>,
+    /// What each of them holds, by the id of the book, as last downloaded.
+    book_contacts: HashMap<String, Vec<Contact>>,
+    /// How the download of each went since the program started, by the id of the book.
+    book_states: HashMap<String, BookState>,
+    /// The contacts of all external address books, sorted by name. They are not listed; a
     /// search in the company contacts finds them.
     phone_book: Vec<Contact>,
-    /// The phone book as downloaded in the background, or why that failed.
-    phone_book_results: (std_mpsc::Sender<Result<Vec<Contact>, String>>, std_mpsc::Receiver<Result<Vec<Contact>, String>>),
+    /// An address book as downloaded in the background, by its id, or why that failed.
+    phone_book_results: (std_mpsc::Sender<BookResult>, std_mpsc::Receiver<BookResult>),
+    /// The window with the external address books is open.
+    books_window: bool,
+    /// The address book being added or changed in that window.
+    book_form: Option<BookForm>,
+    /// Id of the address book whose delete button was clicked once.
+    book_delete: Option<String>,
     contact_tab: ContactTab,
     /// The form shown in place of the contact list while a contact is created or changed.
     contact_form: Option<ContactForm>,
@@ -889,8 +935,14 @@ impl App {
             directory_timestamp: serde_json::Value::Null,
             directory_loading: false,
             own_contacts: Vec::new(),
+            address_books: Vec::new(),
+            book_contacts: HashMap::new(),
+            book_states: HashMap::new(),
             phone_book: Vec::new(),
             phone_book_results: std_mpsc::channel(),
+            books_window: false,
+            book_form: None,
+            book_delete: None,
             contact_tab: ContactTab::Company,
             contact_form: None,
             save_offer: None,
@@ -903,13 +955,13 @@ impl App {
             refresh_directory: None,
             names_by_number: HashMap::new(),
         };
-        // `--demo[=call|incoming|history|settings|status|contacts|numbers|own|newcontact|savenumber|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=call|incoming|history|settings|status|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
             Some(demo) => app.enter_demo(demo.trim_start_matches('=')),
             None => {
                 app.restore(&cc.egui_ctx);
-                app.load_phone_book(&cc.egui_ctx);
+                app.load_address_books(&cc.egui_ctx);
             }
         }
         app
@@ -943,6 +995,7 @@ impl App {
         self.headset_enabled = settings.headset.unwrap_or(false);
         self.update_check = settings.update_check.unwrap_or(true);
         self.skipped_update = settings.skipped_update;
+        self.address_books = settings.address_books;
         self.ring_outputs = settings.ring_outputs;
         self.ring_tone = Tone::from_setting(&settings.ringtone);
         self.ring_volume = settings.ring_volume.unwrap_or(DEFAULT_RING_VOLUME).min(100);
@@ -958,33 +1011,257 @@ impl App {
         }
     }
 
-    /// Starts with the phone book as last downloaded and downloads it anew in the background.
-    fn load_phone_book(&mut self, ctx: &egui::Context) {
-        let Some(url) = carddav_argument() else { return };
-        let cache = self.store.as_ref().map(Store::load_phone_book).filter(|cache| cache.owner == url).unwrap_or_default();
-        self.set_phone_book(cache.contacts);
-        let (tx, ctx) = (self.phone_book_results.0.clone(), ctx.clone());
+    /// Starts with the external address books as last downloaded and downloads them anew in
+    /// the background.
+    fn load_address_books(&mut self, ctx: &egui::Context) {
+        let caches = self.store.as_ref().map(Store::load_address_books).unwrap_or_default();
+        self.book_contacts = caches.into_iter().filter(|cache| self.address_books.iter().any(|book| book.id == cache.owner)).map(|cache| (cache.owner, cache.contacts)).collect();
+        self.merge_address_books();
+        for book in self.address_books.clone() {
+            self.download_address_book(ctx, &book);
+        }
+    }
+
+    /// Downloads one external address book in the background.
+    fn download_address_book(&mut self, ctx: &egui::Context, book: &AddressBook) {
+        if self.demo {
+            return;
+        }
+        self.book_states.insert(book.id.clone(), BookState::Loading);
+        let (tx, ctx, book) = (self.phone_book_results.0.clone(), ctx.clone(), book.clone());
         self.runtime.spawn(async move {
-            let _ = tx.send(carddav::fetch(&url).await.map_err(|e| format!("{e:#}")));
+            let _ = tx.send((book.id.clone(), carddav::fetch(&book.url, book.login()).await.map_err(|e| format!("{e:#}"))));
             ctx.request_repaint();
         });
     }
 
-    /// Takes in the phone book when its download is through and stores it encrypted.
-    fn update_phone_book(&mut self) {
-        let Ok(result) = self.phone_book_results.1.try_recv() else { return };
-        match result {
-            Ok(contacts) => {
-                self.set_phone_book(contacts);
-                self.status_line = trf!("Telefonbuch geladen: {} Kontakte.", "Phone book loaded: {} contacts.", self.phone_book.len());
-                self.ensure_store();
-                let cache = DirectoryCache { owner: carddav_argument().unwrap_or_default(), timestamp: serde_json::Value::Null, contacts: self.phone_book.clone() };
-                if let Some(Err(e)) = self.store.as_ref().map(|s| s.save_phone_book(&cache)) {
-                    self.status_line = trf!("Telefonbuch konnte nicht gespeichert werden: {e:#}", "The phone book could not be saved: {e:#}");
+    /// Takes in the address books whose download is through and stores them encrypted.
+    fn update_address_books(&mut self) {
+        while let Ok((id, result)) = self.phone_book_results.1.try_recv() {
+            // A book that was removed or changed in the meantime is of no use any more.
+            let Some(name) = self.address_books.iter().find(|book| book.id == id).map(|book| book.name.clone()) else { continue };
+            match result {
+                Ok(contacts) => {
+                    self.status_line = trf!("Adressbuch „{name}“ geladen: {} Kontakte.", "Address book \"{name}\" loaded: {} contacts.", contacts.len());
+                    self.book_contacts.insert(id.clone(), contacts);
+                    self.book_states.insert(id, BookState::Loaded);
+                    self.merge_address_books();
+                    self.save_address_books();
+                }
+                // What was loaded the last time stays in use.
+                Err(error) => {
+                    self.status_line = trf!("Adressbuch „{name}“: {error}", "Address book \"{name}\": {error}");
+                    self.book_states.insert(id, BookState::Failed(error));
                 }
             }
-            // What was loaded the last time stays in use.
-            Err(error) => self.status_line = error,
+        }
+    }
+
+    /// Puts the contacts of all external address books together. One that is in several of
+    /// them is taken from the first.
+    fn merge_address_books(&mut self) {
+        let mut seen = std::collections::HashSet::new();
+        let books = self.address_books.iter().filter_map(|book| self.book_contacts.get(&book.id));
+        let contacts = books.flatten().filter(|contact| seen.insert(contact.id.as_str())).cloned().collect();
+        self.set_phone_book(contacts);
+    }
+
+    /// Stores what the external address books hold, for the next start.
+    fn save_address_books(&mut self) {
+        self.ensure_store();
+        let cache = |book: &AddressBook| self.book_contacts.get(&book.id).map(|contacts| DirectoryCache { owner: book.id.clone(), timestamp: serde_json::Value::Null, contacts: contacts.clone() });
+        let caches: Vec<DirectoryCache> = self.address_books.iter().filter_map(cache).collect();
+        if let Some(Err(e)) = self.store.as_ref().map(|s| s.save_address_books(&caches)) {
+            self.status_line = trf!("Adressbücher konnten nicht gespeichert werden: {e:#}", "The address books could not be saved: {e:#}");
+        }
+    }
+
+    /// Adds the address book of the form, or puts it in the place of the one it changes.
+    fn save_book_form(&mut self, ctx: &egui::Context) {
+        let Some(form) = self.book_form.take() else { return };
+        let book = form.book();
+        match self.address_books.iter_mut().find(|known| known.id == form.id) {
+            Some(known) => {
+                // Only another name leaves what was loaded as it is.
+                if (&known.url, &known.user, &known.password) == (&book.url, &book.user, &book.password) {
+                    known.name = book.name;
+                    self.persist();
+                    return;
+                }
+                self.book_contacts.remove(&known.id);
+                self.book_states.remove(&known.id);
+                *known = book.clone();
+            }
+            None => self.address_books.push(book.clone()),
+        }
+        self.persist();
+        self.merge_address_books();
+        self.save_address_books();
+        self.download_address_book(ctx, &book);
+    }
+
+    fn delete_address_book(&mut self, id: &str) {
+        self.address_books.retain(|book| book.id != id);
+        self.book_contacts.remove(id);
+        self.book_states.remove(id);
+        self.persist();
+        self.merge_address_books();
+        self.save_address_books();
+    }
+
+    /// The window of the external address books: a native window of its own beside the
+    /// main one.
+    fn books_window(&mut self, ctx: &egui::Context) {
+        if !self.books_window {
+            return;
+        }
+        let builder = egui::ViewportBuilder::default()
+            .with_title(tr!("Externe Adressbücher – miphone", "External address books – miphone"))
+            .with_inner_size([760.0, 400.0])
+            .with_min_inner_size([520.0, 260.0])
+            .with_icon(window_icon());
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("address_books"), builder, |ui, _class| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                if self.book_form.is_some() {
+                    self.book_form_page(ui);
+                } else {
+                    self.books_table(ui);
+                }
+            });
+            if ui.ctx().input(|input| input.viewport().close_requested()) {
+                (self.books_window, self.book_form, self.book_delete) = (false, None, None);
+            }
+        });
+    }
+
+    /// The external address books as a table, with what can be done with each.
+    fn books_table(&mut self, ui: &mut egui::Ui) {
+        let (mut reload, mut edit, mut delete) = (None, None, None);
+        ui.horizontal(|ui| {
+            ui.heading(tr!("Externe Adressbücher", "External address books"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // The kinds of address book there are; so far one.
+                ui.menu_button(tr!("Hinzufügen", "Add"), |ui| {
+                    if ui.button("CardDAV").clicked() {
+                        self.book_form = Some(BookForm::default());
+                        self.book_delete = None;
+                    }
+                });
+            });
+        });
+        ui.label(egui::RichText::new(tr!("Ihre Kontakte stehen nicht in der Kontaktliste. Die Suche in den Firmenkontakten findet sie, und Anrufer bekommen ihre Namen.", "Their contacts are not in the contact list. The search in the company contacts finds them, and callers get their names.")).weak().small());
+        ui.add_space(10.0);
+        if self.address_books.is_empty() {
+            ui.label(tr!("Noch kein Adressbuch eingerichtet.", "No address book set up yet."));
+            return;
+        }
+        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+            egui::Grid::new("address_books").num_columns(5).striped(true).spacing([18.0, 8.0]).min_col_width(40.0).show(ui, |ui| {
+                for title in [tr!("Name", "Name"), tr!("Typ", "Type"), tr!("Adresse", "Address"), tr!("Stand", "State"), ""] {
+                    ui.label(egui::RichText::new(title).strong());
+                }
+                ui.end_row();
+                for book in &self.address_books {
+                    ui.label(&book.name);
+                    ui.label(if book.kind == AddressBook::CARDDAV { "CardDAV" } else { book.kind.as_str() });
+                    let address = if book.user.is_empty() { book.url.clone() } else { trf!("{}\nAnmeldung als {}", "{}\nSigns in as {}", book.url, book.user) };
+                    ui.label(shortened(&book.url, 36)).on_hover_text(address);
+                    let count = self.book_contacts.get(&book.id).map(Vec::len);
+                    let contacts = |n: usize| if n == 1 { tr!("1 Kontakt", "1 contact").to_string() } else { trf!("{n} Kontakte", "{n} contacts") };
+                    ui.horizontal(|ui| match self.book_states.get(&book.id) {
+                        Some(BookState::Loading) => {
+                            ui.add(egui::Spinner::new().size(14.0));
+                            ui.label(tr!("Lädt ...", "Loading ..."));
+                        }
+                        Some(BookState::Failed(error)) => {
+                            ui.colored_label(ui.visuals().error_fg_color, tr!("Fehler", "Error")).on_hover_text(error);
+                        }
+                        Some(BookState::Loaded) | None => {
+                            ui.label(count.map_or_else(|| tr!("Noch nicht geladen", "Not loaded yet").to_string(), contacts));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let loading = matches!(self.book_states.get(&book.id), Some(BookState::Loading));
+                        if ui.add_enabled(!loading, egui::Button::new(icon_text(ICON_REFRESH))).on_hover_text(tr!("Neu laden", "Load again")).clicked() {
+                            reload = Some(book.clone());
+                        }
+                        if ui.button(icon_text(ICON_EDIT)).on_hover_text(tr!("Bearbeiten", "Edit")).clicked() {
+                            edit = Some(BookForm::edit(book));
+                        }
+                        // Deleting takes a second click on the same button.
+                        if self.book_delete.as_deref() == Some(book.id.as_str()) {
+                            if ui.button(tr!("Wirklich löschen?", "Really delete?")).clicked() {
+                                delete = Some(book.id.clone());
+                            }
+                        } else if ui.button(icon_text(ICON_DELETE)).on_hover_text(tr!("Löschen", "Delete")).clicked() {
+                            self.book_delete = Some(book.id.clone());
+                        }
+                    });
+                    ui.end_row();
+                }
+            });
+            // Why a download failed, readable without pointing at it.
+            for book in &self.address_books {
+                if let Some(BookState::Failed(error)) = self.book_states.get(&book.id) {
+                    ui.add_space(6.0);
+                    // What was loaded the last time stays in use.
+                    let kept = match self.book_contacts.get(&book.id).map(Vec::len) {
+                        Some(n) => trf!(" Es gilt der Stand vom letzten Mal ({n} Kontakte).", " What was loaded the last time stays in use ({n} contacts)."),
+                        None => String::new(),
+                    };
+                    ui.label(egui::RichText::new(format!("{}: {error}.{kept}", book.name)).color(ui.visuals().error_fg_color).small());
+                }
+            }
+        });
+        if let Some(book) = reload {
+            let ctx = ui.ctx().clone();
+            self.download_address_book(&ctx, &book);
+        }
+        if let Some(form) = edit {
+            self.book_form = Some(form);
+            self.book_delete = None;
+        }
+        if let Some(id) = delete {
+            self.book_delete = None;
+            self.delete_address_book(&id);
+        }
+    }
+
+    /// The form for an external address book, shown in place of the table.
+    fn book_form_page(&mut self, ui: &mut egui::Ui) {
+        let Some(form) = &mut self.book_form else { return };
+        let (mut save, mut cancel) = (false, false);
+        ui.heading(if form.id.is_empty() { tr!("Adressbuch hinzufügen", "Add an address book") } else { tr!("Adressbuch bearbeiten", "Edit the address book") });
+        ui.add_space(8.0);
+        egui::Grid::new("book_form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label(tr!("Typ", "Type"));
+            ui.label("CardDAV");
+            ui.end_row();
+            ui.label(tr!("Name", "Name"));
+            ui.add(egui::TextEdit::singleline(&mut form.name).hint_text(tr!("z. B. Kunden", "e.g. Customers")).desired_width(380.0));
+            ui.end_row();
+            ui.label(tr!("Adresse", "Address"));
+            ui.add(egui::TextEdit::singleline(&mut form.url).hint_text("https://server/.well-known/carddav").desired_width(380.0));
+            ui.end_row();
+            ui.label(tr!("Benutzername", "User name"));
+            ui.add(egui::TextEdit::singleline(&mut form.user).desired_width(380.0));
+            ui.end_row();
+            ui.label(tr!("Kennwort", "Password"));
+            ui.add(egui::TextEdit::singleline(&mut form.password).password(true).desired_width(380.0));
+            ui.end_row();
+        });
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(tr!("Benutzername und Kennwort nur ausfüllen, wenn der Server eine Anmeldung verlangt. Sie werden verschlüsselt auf diesem Computer gespeichert.", "Fill in user name and password only if the server asks for a login. They are stored encrypted on this computer.")).weak().small());
+        ui.add_space(14.0);
+        ui.horizontal(|ui| {
+            save = ui.add_enabled(form.complete(), egui::Button::new(tr!("Speichern", "Save"))).on_disabled_hover_text(tr!("Die Adresse muss mit https:// beginnen", "The address must start with https://")).clicked();
+            cancel = ui.button(tr!("Abbrechen", "Cancel")).clicked();
+        });
+        if save {
+            let ctx = ui.ctx().clone();
+            self.save_book_form(&ctx);
+        } else if cancel {
+            self.book_form = None;
         }
     }
 
@@ -1017,6 +1294,11 @@ impl App {
         self.contact_tab = ContactTab::Company;
         self.set_own_contacts(Vec::new());
         self.set_contacts(Vec::new());
+        self.address_books.clear();
+        self.book_contacts.clear();
+        self.book_states.clear();
+        (self.books_window, self.book_form, self.book_delete) = (false, None, None);
+        self.set_phone_book(Vec::new());
         self.directory_timestamp = serde_json::Value::Null;
         *self.audio.lock().unwrap() = Default::default();
         self.headset_enabled = false;
@@ -1053,6 +1335,7 @@ impl App {
             headset: Some(self.headset_enabled),
             update_check: Some(self.update_check),
             skipped_update: self.skipped_update.clone(),
+            address_books: self.address_books.clone(),
         };
         if let Err(e) = store.save_settings(&settings) {
             self.status_line = trf!("Speichern fehlgeschlagen: {e:#}", "Saving failed: {e:#}");
@@ -1137,6 +1420,23 @@ impl App {
             "settings" => {
                 self.page = Page::Settings;
                 self.can_switch_account = true;
+            }
+            "books" | "newbook" => {
+                self.page = Page::Settings;
+                self.books_window = true;
+                let book = |id: &str, name: &str, url: &str, user: &str| AddressBook { id: id.into(), kind: AddressBook::CARDDAV.into(), name: name.into(), url: url.into(), user: user.into(), password: String::new() };
+                self.address_books = vec![
+                    book("b1", "Kunden", "https://dav.example.org/.well-known/carddav", ""),
+                    book("b2", "Lieferanten", "https://cloud.example.com/remote.php/dav/addressbooks/users/max/lieferanten/", "max"),
+                    book("b3", "Verband", "https://adressen.example.net/dav/", "max"),
+                ];
+                let people = |n: usize| (0..n).map(|i| Contact { id: format!("carddav:{n}-{i}"), ..Contact::default() }).collect::<Vec<_>>();
+                self.book_contacts = HashMap::from([("b1".to_string(), people(1256)), ("b3".to_string(), people(87))]);
+                self.book_states = HashMap::from([("b1".to_string(), BookState::Loaded), ("b2".to_string(), BookState::Loading), ("b3".to_string(), BookState::Failed("CardDAV: adressen.example.net lehnt Benutzername oder Kennwort ab".into()))]);
+                self.merge_address_books();
+                if variant == "newbook" {
+                    self.book_form = Some(BookForm::default());
+                }
             }
             "status" => self.demo_status_menu = true,
             "update" => {
@@ -2522,6 +2822,16 @@ impl App {
             }
         });
         ui.label(egui::RichText::new(tr!("Anzeige und Sortierung der Kontaktliste.", "How the contact list is shown and sorted.")).weak().small());
+        ui.add_space(6.0);
+        if ui.button(tr!("Externe Adressbücher ...", "External address books ...")).clicked() {
+            self.books_window = true;
+        }
+        let books = match self.address_books.len() {
+            0 => tr!("Adressbücher anderer Server, z. B. über CardDAV. Keines eingerichtet.", "Address books of other servers, e.g. through CardDAV. None set up.").to_string(),
+            1 => trf!("1 Adressbuch mit {} Kontakten.", "1 address book with {} contacts.", self.phone_book.len()),
+            n => trf!("{n} Adressbücher mit zusammen {} Kontakten.", "{n} address books with {} contacts in all.", self.phone_book.len()),
+        };
+        ui.label(egui::RichText::new(books).weak().small());
         ui.add_space(16.0);
 
         ui.label(egui::RichText::new("Audio").strong());
@@ -2678,6 +2988,14 @@ impl App {
     }
 }
 
+/// A text cut to `max` characters, with dots where the rest was.
+fn shortened(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    text.chars().take(max.saturating_sub(1)).chain(['…']).collect()
+}
+
 /// Up to two initials of a name: first and last word, e.g. "Erika von Muster" -> "EM".
 /// A login name like "e.muster@example.org" gives "EM" as well.
 fn initials(name: &str) -> String {
@@ -2769,7 +3087,7 @@ fn number_of(peer: &str) -> String {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_backend(ctx);
-        self.update_phone_book();
+        self.update_address_books();
         self.handle_close(ctx);
         self.update_ringer();
         self.update_headset(ctx);
@@ -2784,6 +3102,7 @@ impl eframe::App for App {
         }
         let ctx = ui.ctx().clone();
         self.update_window(&ctx);
+        self.books_window(&ctx);
         self.closing_notice(&ctx);
     }
 
@@ -2895,11 +3214,7 @@ mod tests {
         assert_eq!(profile_in(args(&["--demo", "profile:x"])), None);
         // An empty name is passed on and refused when the store is opened.
         assert_eq!(profile_in(args(&["--profile:"])).as_deref(), Some(""));
-        assert_eq!(profile_in(args(&["--profiles:x", "--carddav:https://example.org/dav"])), None);
-        // The address of the phone book has colons of its own and may come in quotes.
-        assert_eq!(carddav_in(args(&["--profile:buero", "--carddav:https://example.org:8443/dav/"])).as_deref(), Some("https://example.org:8443/dav/"));
-        assert_eq!(carddav_in(args(&["--carddav=\"https://example.org/.well-known/carddav\""])).as_deref(), Some("https://example.org/.well-known/carddav"));
-        assert_eq!(carddav_in(args(&["--carddav:", "--profile:x"])), None);
+        assert_eq!(profile_in(args(&["--profiles:x", "--other:y"])), None);
     }
 
     #[test]
@@ -2972,6 +3287,28 @@ mod tests {
         assert_eq!(today, DayStats { talked: Duration::from_secs(755), missed: 1, unreached: 2, people: 2 });
         assert_eq!(DayStats::of(&history, at(28, 0).date_naive()), DayStats { talked: Duration::from_secs(3000), missed: 1, unreached: 0, people: 1 });
         assert_eq!(DayStats::of(&history, at(30, 0).date_naive()), DayStats::default());
+    }
+
+    #[test]
+    fn address_book_form_makes_a_book() {
+        let mut form = BookForm::default();
+        assert!(!form.complete());
+        form.url = "http://dav.example.org/".into();
+        assert!(!form.complete(), "only TLS");
+        form.url = " https://dav.example.org:8443/books/ ".into();
+        form.password = "left over".into();
+        assert!(form.complete());
+        let book = form.book();
+        // Named after the server if the user gave no name; no password without a user.
+        assert_eq!((book.name.as_str(), book.url.as_str(), book.kind.as_str(), book.login()), ("dav.example.org", "https://dav.example.org:8443/books/", "carddav", None));
+        form.name = " Kunden ".into();
+        form.user = " bob ".into();
+        let again = form.book();
+        assert_eq!((again.name.as_str(), again.login()), ("Kunden", Some(("bob", "left over"))));
+        assert_ne!(book.id, again.id);
+        assert_eq!(BookForm::edit(&again).book().login(), again.login());
+        assert_eq!(shortened("https://example.org/", 42), "https://example.org/");
+        assert_eq!(shortened("abcdef", 4), "abc…");
     }
 
     #[test]
