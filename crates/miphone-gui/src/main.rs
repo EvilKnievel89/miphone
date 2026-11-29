@@ -1865,6 +1865,22 @@ impl App {
     }
 
     fn main_screen(&mut self, ui: &mut egui::Ui) {
+        // The sidebar comes first, so it takes the whole height of the window; header and
+        // status bar share what is left beside it.
+        egui::Panel::left("sidebar").resizable(false).exact_size(NAV_SIZE + 16.0).show(ui, |ui| {
+            ui.add_space(8.0);
+            for (page, icon, label) in [(Page::Phone, ICON_CALL, tr!("Telefon", "Phone")), (Page::Contacts, ICON_CONTACTS, tr!("Kontakte", "Contacts")), (Page::History, ICON_HISTORY, tr!("Verlauf", "History"))] {
+                self.nav_entry(ui, page, icon, label);
+            }
+            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                ui.add_space(8.0);
+                if nav_button(ui, false, ICON_LOGOUT, tr!("Abmelden", "Sign out")).clicked() {
+                    self.logout();
+                }
+                self.nav_entry(ui, Page::Settings, ICON_SETTINGS, tr!("Einstellungen", "Settings"));
+            });
+        });
+
         egui::Panel::top("header").show(ui, |ui| {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -1882,20 +1898,6 @@ impl App {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.avatar(ui));
             });
             ui.add_space(6.0);
-        });
-
-        egui::Panel::left("sidebar").resizable(false).exact_size(NAV_SIZE + 16.0).show(ui, |ui| {
-            ui.add_space(8.0);
-            for (page, icon, label) in [(Page::Phone, ICON_CALL, tr!("Telefon", "Phone")), (Page::Contacts, ICON_CONTACTS, tr!("Kontakte", "Contacts")), (Page::History, ICON_HISTORY, tr!("Verlauf", "History"))] {
-                self.nav_entry(ui, page, icon, label);
-            }
-            ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.add_space(8.0);
-                if nav_button(ui, false, ICON_LOGOUT, tr!("Abmelden", "Sign out")).clicked() {
-                    self.logout();
-                }
-                self.nav_entry(ui, Page::Settings, ICON_SETTINGS, tr!("Einstellungen", "Settings"));
-            });
         });
 
         egui::Panel::bottom("statusbar").show(ui, |ui| {
