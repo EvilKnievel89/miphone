@@ -38,6 +38,7 @@ other; it follows the display language of Windows.
 - **Updates**: the released program looks for a newer release on GitHub, asks, and then
   replaces itself and starts again. Those who run a pre-release are offered pre-releases
   too. To be switched off in the settings.
+- **External address books**: any number of CardDAV address books, found by the search.
 - **Own contacts**: contacts the user creates, stored encrypted on the computer only.
 - **Call history**, kept locally.
 - **Local data is encrypted** with the Windows account (DPAPI) under `%APPDATA%\miphone`.
@@ -76,14 +77,15 @@ the original client off before using this one.
 kept in `%APPDATA%\miphone.<name>` instead of `%APPDATA%\miphone`, so several accounts can be
 used side by side. The name may contain letters, digits, `-` and `_`.
 
-`miphone-gui.exe --carddav:"https://<server>/.well-known/carddav"` adds a phone book from a
-CardDAV server that needs no login (experimental). It is downloaded at every start and kept
-encrypted for the next one. Its contacts are not listed; a search in the company contacts
-finds them, and they give callers their names.
+External address books are added in the settings under "External address books", which
+opens a window of its own with a table of them. So far these are CardDAV servers, with or
+without a login (HTTPS only; the password is stored encrypted like everything else). Each
+book is downloaded at every start and kept encrypted for the next one. Their contacts are
+not listed; a search in the company contacts finds them, and they give callers their names.
 
 `miphone-gui.exe --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=call`,
-`incoming`, `history`, `settings`, `status`, `update`, `contacts`, `numbers`, `own`, `newcontact`, `savenumber`, `missed`, `closing`,
+`incoming`, `history`, `settings`, `status`, `update`, `contacts`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
 `login`, `reset`.
 
 ## Using the command line version

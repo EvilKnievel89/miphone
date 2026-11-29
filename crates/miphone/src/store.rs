@@ -8,7 +8,7 @@
 //! * `settings.dat` - the settings, one encrypted JSON document.
 //! * `contacts.dat` - the corporate directory as last loaded from the server, one encrypted
 //!   JSON document.
-//! * `carddav.dat` - the phone book as last loaded from a CardDAV server, in the same form.
+//! * `carddav.dat` - the external address books as last loaded, a list of the same form.
 //! * `history.db` - the call history, an SQLite database in which each row holds one
 //!   encrypted call record. Only the number of calls and the order they were made in are
 //!   visible without decryption. The contacts the user created are kept in the same
@@ -59,6 +59,38 @@ pub struct Settings {
     pub update_check: Option<bool>,
     /// The version of an update the user does not want to be asked about again.
     pub skipped_update: Option<String>,
+    /// Address books from other servers, whose contacts the search finds.
+    pub address_books: Vec<AddressBook>,
+}
+
+/// An address book on another server that the user added.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AddressBook {
+    /// Made up when the book is added or changed; what was loaded is filed under it.
+    pub id: String,
+    /// How the book is read. So far only `carddav`.
+    pub kind: String,
+    /// What the user calls it.
+    pub name: String,
+    pub url: String,
+    /// User name and password, both empty for a server that asks for none.
+    pub user: String,
+    pub password: String,
+}
+
+impl AddressBook {
+    pub const CARDDAV: &'static str = "carddav";
+
+    /// An id no other book has.
+    pub fn new_id() -> String {
+        misip::random_hex(16)
+    }
+
+    /// User name and password, if the server is to get any.
+    pub fn login(&self) -> Option<(&str, &str)> {
+        (!self.user.is_empty()).then_some((self.user.as_str(), self.password.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -151,8 +183,9 @@ impl Store {
         Ok(())
     }
 
-    /// The cached CardDAV phone book; its `owner` is the address it was loaded from.
-    pub fn load_phone_book(&self) -> DirectoryCache {
+    /// The external address books as last loaded; the `owner` of each is the id of its
+    /// [`AddressBook`].
+    pub fn load_address_books(&self) -> Vec<DirectoryCache> {
         std::fs::read(self.dir.join("carddav.dat"))
             .ok()
             .and_then(|blob| dpapi::unprotect(&blob).ok())
@@ -160,11 +193,11 @@ impl Store {
             .unwrap_or_default()
     }
 
-    pub fn save_phone_book(&self, phone_book: &DirectoryCache) -> Result<()> {
-        let blob = dpapi::protect(&serde_json::to_vec(phone_book)?)?;
+    pub fn save_address_books(&self, books: &[DirectoryCache]) -> Result<()> {
+        let blob = dpapi::protect(&serde_json::to_vec(books)?)?;
         let tmp = self.dir.join("carddav.tmp");
         std::fs::write(&tmp, blob)?;
-        std::fs::rename(&tmp, self.dir.join("carddav.dat")).context(tr!("Telefonbuch kann nicht gespeichert werden", "The phone book cannot be saved"))?;
+        std::fs::rename(&tmp, self.dir.join("carddav.dat")).context(tr!("Adressbücher können nicht gespeichert werden", "The address books cannot be saved"))?;
         Ok(())
     }
 
@@ -351,10 +384,11 @@ mod tests {
             headset: Some(true),
             update_check: Some(false),
             skipped_update: Some("1.2.3".into()),
+            address_books: vec![AddressBook { id: "b1".into(), kind: AddressBook::CARDDAV.into(), name: "Kunden".into(), url: "https://dav.example.org/".into(), user: "bob".into(), password: "Hunter2!".into() }],
         };
         store.save_settings(&settings).unwrap();
         let raw = std::fs::read(dir.path().join("settings.dat")).unwrap();
-        for plain in ["mc.example.org", "alice", "Tr0ub4dor", "Headset", "password"] {
+        for plain in ["mc.example.org", "alice", "Tr0ub4dor", "Headset", "password", "dav.example.org", "Hunter2"] {
             assert!(!contains(&raw, plain.as_bytes()), "{plain} is readable in settings.dat");
         }
         // A second instance reads the same values back.
