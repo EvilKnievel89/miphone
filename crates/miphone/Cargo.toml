@@ -12,7 +12,6 @@ cpal = "0.18.2"
 futures-util = "0.3.34"
 httpdate = "1.0.3"
 misip = { version = "0.4.2", path = "../misip" }
-nanoaudio-g722 = "0.1.1"
 native-tls = "0.2.18"
 nnnoiseless = { version = "0.5.2", default-features = false }
 opus = "0.4.0"

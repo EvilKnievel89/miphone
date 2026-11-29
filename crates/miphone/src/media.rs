@@ -5,7 +5,6 @@
 //! samples at the codec's rate: 8 kHz for G.711, 16 kHz for G.722 and Opus.
 
 use crate::{tr, trf};
-use nanoaudio_g722::{G722_SAMPLE_RATE, G722BitRate, G722Decoder, G722Encoder};
 use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
 use std::net::{SocketAddr, UdpSocket};
@@ -15,6 +14,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use misip::g711::Law;
+use misip::g722;
 use misip::rtp::{dtmf_event, dtmf_payload, RtpPacket};
 
 /// Opus settings the Mitel client announces: wideband, 16 kbit/s average, in-band FEC.
@@ -83,7 +83,7 @@ impl AudioCodec {
     fn sample_rate(self) -> u32 {
         match self {
             AudioCodec::G711(_) => 8000,
-            AudioCodec::G722 => G722_SAMPLE_RATE,
+            AudioCodec::G722 => g722::SAMPLE_RATE,
             AudioCodec::Opus => OPUS_RATE,
         }
     }
@@ -226,7 +226,7 @@ fn send_thread(sh: Arc<Shared>) {
     // The encoders remember the sound before; one that is not in use is dropped, so that
     // it starts afresh when its codec comes back.
     let mut encoder: Option<opus::Encoder> = None;
-    let mut g722: Option<G722Encoder> = None;
+    let mut g722: Option<g722::Encoder> = None;
     let mut pcm: Vec<i16> = Vec::new();
     let mut payload = Vec::with_capacity(512);
     let mut packet = Vec::with_capacity(512 + 12);
@@ -299,9 +299,7 @@ fn send_thread(sh: Arc<Shared>) {
             }
             AudioCodec::G722 => {
                 encoder = None;
-                let enc = g722.get_or_insert_with(G722Encoder::new);
-                payload.clear();
-                payload.extend(pcm.chunks_exact(2).map(|pair| enc.encode_pair(pair[0], pair[1])));
+                g722.get_or_insert_with(g722::Encoder::new).encode(&pcm, &mut payload);
             }
             AudioCodec::Opus => {
                 g722 = None;
@@ -327,7 +325,7 @@ fn receive_thread(sh: Arc<Shared>) {
     let mut buf = [0u8; 2048];
     let mut pcm: Vec<i16> = Vec::with_capacity(OPUS_MAX_FRAME);
     let mut decoder: Option<opus::Decoder> = None;
-    let mut g722: Option<G722Decoder> = None;
+    let mut g722: Option<g722::Decoder> = None;
     while !sh.stop.load(Ordering::Relaxed) {
         let Ok((n, _from)) = sh.socket.recv_from(&mut buf) else { continue };
         let Some(pkt) = RtpPacket::parse(&buf[..n]) else { continue };
@@ -343,9 +341,7 @@ fn receive_thread(sh: Arc<Shared>) {
             }
             AudioCodec::G722 => {
                 decoder = None;
-                let dec = g722.get_or_insert_with(|| G722Decoder::new(G722BitRate::Rate64000));
-                pcm.clear();
-                pcm.extend(pkt.payload.iter().flat_map(|byte| dec.decode_byte(*byte)));
+                g722.get_or_insert_with(g722::Decoder::new).decode(pkt.payload, &mut pcm);
             }
             AudioCodec::Opus => {
                 g722 = None;
@@ -860,7 +856,8 @@ mod tests {
         let tone: Vec<i16> = (0..4000).map(|i| ((i as f64 * 5000.0 * std::f64::consts::TAU / 16000.0).sin() * 8000.0) as i16).collect();
         a.shared.capture.lock().unwrap().extend(tone.iter());
 
-        let mut dec = G722Decoder::new(G722BitRate::Rate64000);
+        let mut dec = g722::Decoder::new();
+        let mut frame = Vec::new();
         let mut buf = [0u8; 1500];
         let mut decoded: Vec<i16> = Vec::new();
         let mut last: Option<(u16, u32)> = None;
@@ -873,7 +870,8 @@ mod tests {
                 assert_eq!(p.timestamp, ts.wrapping_add(160), "G.722 timestamps count at 8 kHz");
             }
             last = Some((p.sequence, p.timestamp));
-            decoded.extend(p.payload.iter().flat_map(|b| dec.decode_byte(*b)));
+            dec.decode(p.payload, &mut frame);
+            decoded.extend_from_slice(&frame);
         }
         let level = rms(&decoded[640..3200]);
         assert!(level > 4500.0 && level < 6500.0, "tone level after G.722: {level}");
