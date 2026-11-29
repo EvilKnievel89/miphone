@@ -1155,20 +1155,54 @@ impl App {
             ui.label(tr!("Noch kein Adressbuch eingerichtet.", "No address book set up yet."));
             return;
         }
-        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
-            egui::Grid::new("address_books").num_columns(5).striped(true).spacing([18.0, 8.0]).min_col_width(40.0).show(ui, |ui| {
-                for title in [tr!("Name", "Name"), tr!("Typ", "Type"), tr!("Adresse", "Address"), tr!("Stand", "State"), ""] {
-                    ui.label(egui::RichText::new(title).strong());
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            // The columns share the width of the window: the name and above all the address
+            // take what the others leave.
+            let gap = 12.0;
+            let (kind, state, actions) = (62.0, 104.0, 108.0);
+            let rest = (ui.available_width() - kind - state - actions - 4.0 * gap - 12.0).max(160.0);
+            let name = (rest * 0.3).clamp(60.0, 220.0);
+            let widths = [name, kind, rest - name, state, actions];
+            let row = |ui: &mut egui::Ui, striped: bool, cells: &mut dyn FnMut(usize, &mut egui::Ui)| {
+                let background = ui.painter().add(egui::Shape::Noop);
+                let line = ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.0;
+                    for (column, width) in widths.into_iter().enumerate() {
+                        ui.add_space(if column == 0 { 6.0 } else { gap });
+                        let layout = if column == 4 { egui::Layout::right_to_left(egui::Align::Center) } else { egui::Layout::left_to_right(egui::Align::Center) };
+                        ui.allocate_ui_with_layout(egui::vec2(width, 28.0), layout, |ui| {
+                            ui.set_min_size(egui::vec2(width, 28.0));
+                            ui.set_max_width(width);
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            cells(column, ui);
+                        });
+                    }
+                });
+                if striped {
+                    let rect = line.response.rect.with_max_x(line.response.rect.left() + widths.iter().sum::<f32>() + 4.0 * gap + 12.0);
+                    ui.painter().set(background, egui::Shape::rect_filled(rect, 4.0, ui.visuals().faint_bg_color));
                 }
-                ui.end_row();
-                for book in &self.address_books {
-                    ui.label(&book.name);
-                    ui.label(if book.kind == AddressBook::CARDDAV { "CardDAV" } else { book.kind.as_str() });
-                    let address = if book.user.is_empty() { book.url.clone() } else { trf!("{}\nAnmeldung als {}", "{}\nSigns in as {}", book.url, book.user) };
-                    ui.label(shortened(&book.url, 36)).on_hover_text(address);
-                    let count = self.book_contacts.get(&book.id).map(Vec::len);
-                    let contacts = |n: usize| if n == 1 { tr!("1 Kontakt", "1 contact").to_string() } else { trf!("{n} Kontakte", "{n} contacts") };
-                    ui.horizontal(|ui| match self.book_states.get(&book.id) {
+            };
+            let titles = [tr!("Name", "Name"), tr!("Typ", "Type"), tr!("Adresse", "Address"), tr!("Stand", "State"), ""];
+            row(ui, false, &mut |column, ui| {
+                ui.label(egui::RichText::new(titles[column]).strong());
+            });
+            for (index, book) in self.address_books.iter().enumerate() {
+                let count = self.book_contacts.get(&book.id).map(Vec::len);
+                let contacts = |n: usize| if n == 1 { tr!("1 Kontakt", "1 contact").to_string() } else { trf!("{n} Kontakte", "{n} contacts") };
+                let loading = matches!(self.book_states.get(&book.id), Some(BookState::Loading));
+                row(ui, index % 2 == 0, &mut |column, ui| match column {
+                    0 => {
+                        ui.add(egui::Label::new(&book.name).truncate());
+                    }
+                    1 => {
+                        ui.label(if book.kind == AddressBook::CARDDAV { "CardDAV" } else { book.kind.as_str() });
+                    }
+                    2 => {
+                        let address = if book.user.is_empty() { book.url.clone() } else { trf!("{}\nAnmeldung als {}", "{}\nSigns in as {}", book.url, book.user) };
+                        ui.add(egui::Label::new(&book.url).truncate()).on_hover_text(address);
+                    }
+                    3 => match self.book_states.get(&book.id) {
                         Some(BookState::Loading) => {
                             ui.add(egui::Spinner::new().size(14.0));
                             ui.label(tr!("Lädt ...", "Loading ..."));
@@ -1179,27 +1213,28 @@ impl App {
                         Some(BookState::Loaded) | None => {
                             ui.label(count.map_or_else(|| tr!("Noch nicht geladen", "Not loaded yet").to_string(), contacts));
                         }
-                    });
-                    ui.horizontal(|ui| {
-                        let loading = matches!(self.book_states.get(&book.id), Some(BookState::Loading));
-                        if ui.add_enabled(!loading, egui::Button::new(icon_text(ICON_REFRESH))).on_hover_text(tr!("Neu laden", "Load again")).clicked() {
-                            reload = Some(book.clone());
-                        }
-                        if ui.button(icon_text(ICON_EDIT)).on_hover_text(tr!("Bearbeiten", "Edit")).clicked() {
-                            edit = Some(BookForm::edit(book));
-                        }
+                    },
+                    // From the right edge inwards.
+                    _ => {
                         // Deleting takes a second click on the same button.
                         if self.book_delete.as_deref() == Some(book.id.as_str()) {
                             if ui.button(tr!("Wirklich löschen?", "Really delete?")).clicked() {
                                 delete = Some(book.id.clone());
                             }
-                        } else if ui.button(icon_text(ICON_DELETE)).on_hover_text(tr!("Löschen", "Delete")).clicked() {
+                            return;
+                        }
+                        if ui.button(icon_text(ICON_DELETE)).on_hover_text(tr!("Löschen", "Delete")).clicked() {
                             self.book_delete = Some(book.id.clone());
                         }
-                    });
-                    ui.end_row();
-                }
-            });
+                        if ui.button(icon_text(ICON_EDIT)).on_hover_text(tr!("Bearbeiten", "Edit")).clicked() {
+                            edit = Some(BookForm::edit(book));
+                        }
+                        if ui.add_enabled(!loading, egui::Button::new(icon_text(ICON_REFRESH))).on_hover_text(tr!("Neu laden", "Load again")).clicked() {
+                            reload = Some(book.clone());
+                        }
+                    }
+                });
+            }
             // Why a download failed, readable without pointing at it.
             for book in &self.address_books {
                 if let Some(BookState::Failed(error)) = self.book_states.get(&book.id) {
@@ -2988,14 +3023,6 @@ impl App {
     }
 }
 
-/// A text cut to `max` characters, with dots where the rest was.
-fn shortened(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    text.chars().take(max.saturating_sub(1)).chain(['…']).collect()
-}
-
 /// Up to two initials of a name: first and last word, e.g. "Erika von Muster" -> "EM".
 /// A login name like "e.muster@example.org" gives "EM" as well.
 fn initials(name: &str) -> String {
@@ -3307,8 +3334,6 @@ mod tests {
         assert_eq!((again.name.as_str(), again.login()), ("Kunden", Some(("bob", "left over"))));
         assert_ne!(book.id, again.id);
         assert_eq!(BookForm::edit(&again).book().login(), again.login());
-        assert_eq!(shortened("https://example.org/", 42), "https://example.org/");
-        assert_eq!(shortened("abcdef", 4), "abc…");
     }
 
     #[test]
