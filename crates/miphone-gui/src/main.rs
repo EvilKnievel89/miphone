@@ -2596,7 +2596,7 @@ impl App {
                     let avatar = avatar_widget(ui, 30.0, &initials(&contact.name()), presence.map(|p| indicator_dot(p.indicator())), egui::Sense::hover());
                     if contact.id.starts_with(carddav::ID_PREFIX) {
                         external_badge(ui, avatar.rect);
-                        avatar.on_hover_text(tr!("Aus dem Telefonbuch", "From the phone book"));
+                        avatar.on_hover_text(tr!("Aus einem externen Adressbuch", "From an external address book"));
                     }
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(if name.is_empty() { tr!("(ohne Namen)", "(no name)") } else { &name }).strong());
