@@ -76,6 +76,11 @@ the original client off before using this one.
 kept in `%APPDATA%\miphone.<name>` instead of `%APPDATA%\miphone`, so several accounts can be
 used side by side. The name may contain letters, digits, `-` and `_`.
 
+`miphone-gui.exe --carddav:"https://<server>/.well-known/carddav"` adds a phone book from a
+CardDAV server that needs no login (experimental). It is downloaded at every start and kept
+encrypted for the next one. Its contacts are not listed; a search in the company contacts
+finds them, and they give callers their names.
+
 `miphone-gui.exe --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=call`,
 `incoming`, `history`, `settings`, `status`, `update`, `contacts`, `numbers`, `own`, `newcontact`, `savenumber`, `missed`, `closing`,

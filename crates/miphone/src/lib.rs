@@ -1,6 +1,7 @@
 //! Softphone core: configuration, provisioning, SIP user agent and audio.
 //! Front ends (command line, graphical) drive it through `ua::Command` and `ua::Event`.
 
+pub mod carddav;
 pub mod config;
 pub mod dns;
 pub mod headset;
