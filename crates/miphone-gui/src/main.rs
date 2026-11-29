@@ -18,6 +18,7 @@ use egui_material_icons::icons::{
 };
 use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::config::{MicollabConfig, SipConfig};
+use miphone::lang;
 use miphone::headset::{self, Button, CallLights, Headset};
 use miphone::media::{self, AudioSettings};
 use miphone::micollab::{self, Contact, Status};
@@ -27,9 +28,11 @@ use miphone::store::{CallRecord, DirectoryCache, Settings, Store};
 use miphone::ua::{self, CallPhase, CallSnapshot, Command, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
+use miphone::{tr, trf};
 use tokio::sync::mpsc;
 
 fn main() -> eframe::Result {
+    lang::init();
     update::clean_up();
     // The profile is part of the title, to tell the windows of several profiles apart.
     let title = match profile_argument() {
@@ -370,8 +373,8 @@ async fn session(
         let quit = match ua::run(&cfg, &profile.account.password, false, Some(audio.clone()), &events, &mut cmds).await {
             Ok(()) => true,
             Err(e) => {
-                let via = if profile.teleworker { "Teleworker" } else { "Telefonanlage" };
-                notify.send(Backend::ConnectionLost(format!("Verbindung verloren ({via}): {e:#}")));
+                let via = if profile.teleworker { tr!("Teleworker", "teleworker") } else { tr!("Telefonanlage", "PBX") };
+                notify.send(Backend::ConnectionLost(trf!("Verbindung verloren ({via}): {e:#}", "Connection lost ({via}): {e:#}")));
                 // Wait before reconnecting, but leave at once if the user logs out meanwhile.
                 tokio::select! {
                     _ = tokio::time::sleep(Duration::from_secs(5)) => false,
@@ -445,8 +448,22 @@ enum ContactTab {
     Own,
 }
 
-/// Kinds of number an own contact can have, in the order of the form.
+/// Kinds of number an own contact can have, in the order of the form. Contacts are stored
+/// with these names, whatever the language; `phone_label` gives the name to show.
 const OWN_PHONE_LABELS: [&str; 3] = ["Geschäftlich", "Mobil", "Privat"];
+
+/// The kind of a number as shown to the user. Kinds the server names come as they are.
+fn phone_label(label: &str) -> &str {
+    if lang::german() {
+        return label;
+    }
+    match label {
+        "Geschäftlich" => "Business",
+        "Mobil" => "Mobile",
+        "Privat" => "Home",
+        other => other,
+    }
+}
 
 /// The form for creating or changing one of the user's own contacts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -863,7 +880,7 @@ impl App {
         let store = match Store::open(profile_argument().as_deref()) {
             Ok(store) => store,
             Err(e) => {
-                self.login.error = Some(format!("Gespeicherte Daten sind nicht verfügbar, es wird nichts gespeichert: {e:#}"));
+                self.login.error = Some(trf!("Gespeicherte Daten sind nicht verfügbar, es wird nichts gespeichert: {e:#}", "Saved data is not available, nothing will be saved: {e:#}"));
                 return;
             }
         };
@@ -917,8 +934,8 @@ impl App {
         };
         self.login = LoginForm::default();
         match result {
-            Ok(()) => self.login.notice = Some("Alle gespeicherten Daten wurden gelöscht.".into()),
-            Err(e) => self.login.error = Some(format!("Zurücksetzen fehlgeschlagen: {e:#}")),
+            Ok(()) => self.login.notice = Some(tr!("Alle gespeicherten Daten wurden gelöscht.", "All saved data has been deleted.").into()),
+            Err(e) => self.login.error = Some(trf!("Zurücksetzen fehlgeschlagen: {e:#}", "The reset failed: {e:#}")),
         }
         self.saved_password = None;
         self.pending_password = None;
@@ -968,7 +985,7 @@ impl App {
             skipped_update: self.skipped_update.clone(),
         };
         if let Err(e) = store.save_settings(&settings) {
-            self.status_line = format!("Speichern fehlgeschlagen: {e:#}");
+            self.status_line = trf!("Speichern fehlgeschlagen: {e:#}", "Saving failed: {e:#}");
         }
     }
 
@@ -977,7 +994,7 @@ impl App {
         self.logged_in = true;
         self.number = Some("1234".into());
         self.user_name = "Max Mustermann".into();
-        self.status_line = "Demo-Modus ohne Verbindung".into();
+        self.status_line = tr!("Demo-Modus ohne Verbindung", "Demo mode without a connection").into();
         self.state.registered = true;
         let now = chrono::Local::now();
         let entry = |peer: &str, incoming, answered, minutes, secs| HistoryEntry {
@@ -1201,7 +1218,7 @@ impl App {
         match &self.store {
             Some(store) => {
                 if let Err(e) = store.save_own_contact(&mut contact) {
-                    self.status_line = format!("Kontakt konnte nicht gespeichert werden: {e:#}");
+                    self.status_line = trf!("Kontakt konnte nicht gespeichert werden: {e:#}", "The contact could not be saved: {e:#}");
                     return;
                 }
             }
@@ -1222,7 +1239,7 @@ impl App {
         let Some(id) = self.contact_form.as_ref().map(|form| form.id.clone()) else { return };
         self.ensure_store();
         if let Some(Err(e)) = self.store.as_ref().map(|s| s.delete_own_contact(&id)) {
-            self.status_line = format!("Kontakt konnte nicht gelöscht werden: {e:#}");
+            self.status_line = trf!("Kontakt konnte nicht gelöscht werden: {e:#}", "The contact could not be deleted: {e:#}");
             return;
         }
         let mut contacts = std::mem::take(&mut self.own_contacts);
@@ -1242,7 +1259,7 @@ impl App {
         self.ensure_store();
         let cache = DirectoryCache { owner: self.directory_owner(), timestamp: self.directory_timestamp.clone(), contacts: self.contacts.clone() };
         if let Some(Err(e)) = self.store.as_ref().map(|s| s.save_directory(&cache)) {
-            self.status_line = format!("Verzeichnis konnte nicht gespeichert werden: {e:#}");
+            self.status_line = trf!("Verzeichnis konnte nicht gespeichert werden: {e:#}", "The directory could not be saved: {e:#}");
         }
     }
 
@@ -1291,7 +1308,7 @@ impl App {
                 ui.add_space(6.0);
                 ui.add(egui::Spinner::new().size(22.0));
                 ui.add_space(6.0);
-                let text = if self.restart.is_some() { "Wird neu gestartet ..." } else { "Wird beendet ..." };
+                let text = if self.restart.is_some() { tr!("Wird neu gestartet ...", "Restarting ...") } else { tr!("Wird beendet ...", "Closing ...") };
                 ui.label(egui::RichText::new(text).size(16.0));
                 ui.add_space(6.0);
             });
@@ -1348,7 +1365,7 @@ impl App {
                 UpdateMessage::Checked { result: Err(error), asked } => {
                     // A search nobody asked for fails quietly; the next one may work.
                     if asked {
-                        self.update = UpdateState::Failed { error: format!("Die Suche nach Updates ist fehlgeschlagen: {error}"), page: None };
+                        self.update = UpdateState::Failed { error: trf!("Die Suche nach Updates ist fehlgeschlagen: {error}", "Looking for updates failed: {error}"), page: None };
                     }
                 }
                 UpdateMessage::Installed(Ok(program)) => {
@@ -1360,7 +1377,7 @@ impl App {
                         UpdateState::Installing(release) => Some(release.page.clone()),
                         _ => None,
                     };
-                    self.update = UpdateState::Failed { error: format!("Das Update konnte nicht installiert werden: {error}"), page };
+                    self.update = UpdateState::Failed { error: trf!("Das Update konnte nicht installiert werden: {error}", "The update could not be installed: {error}"), page };
                     self.update_window = true;
                 }
             }
@@ -1382,21 +1399,21 @@ impl App {
             ui.set_width(280.0);
             match &self.update {
                 UpdateState::Available(release) => {
-                    ui.heading("Update verfügbar");
+                    ui.heading(tr!("Update verfügbar", "Update available"));
                     ui.add_space(6.0);
-                    ui.label(format!("miphone {} ist verfügbar. Installiert ist {}.", release.version, update::CURRENT));
-                    ui.hyperlink_to("Was ist neu?", &release.page);
+                    ui.label(trf!("miphone {} ist verfügbar. Installiert ist {}.", "miphone {} is available. Installed is {}.", release.version, update::CURRENT));
+                    ui.hyperlink_to(tr!("Was ist neu?", "What's new?"), &release.page);
                     ui.add_space(6.0);
-                    ui.label(egui::RichText::new("Zum Aktualisieren meldet sich miphone ab und startet neu.").weak().small());
+                    ui.label(egui::RichText::new(tr!("Zum Aktualisieren meldet sich miphone ab und startet neu.", "To update, miphone signs out and starts again.")).weak().small());
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Jetzt aktualisieren").clicked() {
+                        if ui.button(tr!("Jetzt aktualisieren", "Update now")).clicked() {
                             install = Some(release.clone());
                         }
-                        if ui.button("Später").clicked() {
+                        if ui.button(tr!("Später", "Later")).clicked() {
                             self.update_window = false;
                         }
-                        if ui.button("Überspringen").on_hover_text("Nach dieser Version nicht mehr fragen").clicked() {
+                        if ui.button(tr!("Überspringen", "Skip")).on_hover_text(tr!("Nach dieser Version nicht mehr fragen", "Do not ask about this version again")).clicked() {
                             self.skipped_update = Some(release.version.clone());
                             self.update_window = false;
                         }
@@ -1406,18 +1423,18 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add(egui::Spinner::new().size(22.0));
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(format!("miphone {} wird geladen ...", release.version)).size(16.0));
+                        ui.label(egui::RichText::new(trf!("miphone {} wird geladen ...", "Downloading miphone {} ...", release.version)).size(16.0));
                     });
                 }
                 UpdateState::Failed { error, page } => {
-                    ui.heading("Update fehlgeschlagen");
+                    ui.heading(tr!("Update fehlgeschlagen", "Update failed"));
                     ui.add_space(6.0);
                     ui.label(error);
                     if let Some(page) = page {
-                        ui.hyperlink_to("Zur Seite der Version", page);
+                        ui.hyperlink_to(tr!("Zur Seite der Version", "Go to the page of the version"), page);
                     }
                     ui.add_space(10.0);
-                    if ui.button("Schließen").clicked() {
+                    if ui.button(tr!("Schließen", "Close")).clicked() {
                         self.update_window = false;
                     }
                 }
@@ -1498,18 +1515,18 @@ impl App {
             return;
         }
         let (mut save, mut dismiss) = (false, false);
-        egui::Window::new("Nummer speichern?")
+        egui::Window::new(tr!("Nummer speichern?", "Save number?"))
             .collapsible(false)
             .resizable(false)
             .default_width(210.0)
             .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -36.0])
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(&number).strong());
-                ui.label("Nicht in den Kontakten.");
+                ui.label(tr!("Nicht in den Kontakten.", "Not in the contacts."));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    save = ui.button("Speichern").clicked();
-                    dismiss = ui.button("Nein").clicked();
+                    save = ui.button(tr!("Speichern", "Save")).clicked();
+                    dismiss = ui.button(tr!("Nein", "No")).clicked();
                 });
             });
         if save {
@@ -1584,13 +1601,13 @@ impl App {
                 Backend::Statuses(list) => self.statuses = list,
                 Backend::CurrentStatus(status) => self.current_status = Some(status),
                 Backend::StatusError(text) => self.status_line = format!("Status: {text}"),
-                Backend::EventChannel => self.status_line = "Ereigniskanal zum MiCollab-Server verbunden.".into(),
+                Backend::EventChannel => self.status_line = tr!("Ereigniskanal zum MiCollab-Server verbunden.", "Event channel to the MiCollab server connected.").into(),
                 Backend::ContactPresence { id, presence } => {
                     self.contact_presence.insert(id, presence);
                 }
                 Backend::Directory { contacts, deleted, timestamp, full } => {
                     self.merge_directory(contacts, deleted, timestamp, full);
-                    self.status_line = format!("Verzeichnis abgeglichen: {} Kontakte.", self.contacts.len());
+                    self.status_line = trf!("Verzeichnis abgeglichen: {} Kontakte.", "Directory synchronised: {} contacts.", self.contacts.len());
                 }
                 Backend::Groups(groups) => {
                     self.groups = groups;
@@ -1599,7 +1616,7 @@ impl App {
                 Backend::SignedOff => self.signed_off = Some(Instant::now()),
                 Backend::DirectoryError(text) => {
                     self.directory_loading = false;
-                    self.status_line = format!("Verzeichnis: {text}");
+                    self.status_line = trf!("Verzeichnis: {text}", "Directory: {text}");
                 }
                 Backend::Profile { first_name, last_name } => self.user_name = format!("{first_name} {last_name}").trim().to_string(),
                 Backend::Presence(p) => {
@@ -1661,7 +1678,7 @@ impl App {
                 }
                 self.ensure_store();
                 if let Some(Err(e)) = self.store.as_ref().map(|s| s.add_call(&entry.to_record())) {
-                    self.status_line = format!("Verlauf konnte nicht gespeichert werden: {e:#}");
+                    self.status_line = trf!("Verlauf konnte nicht gespeichert werden: {e:#}", "The history could not be saved: {e:#}");
                 }
                 self.history.push(entry);
             }
@@ -1681,19 +1698,19 @@ impl App {
         let dnd = egui::Color32::from_rgb(150, 30, 60);
         match (&self.state.call, self.state.registered) {
             (Some(call), _) => match call.phase {
-                CallPhase::Incoming => (red, "Eingehender Anruf", true),
-                CallPhase::Dialing => (red, "Ruft an", true),
-                CallPhase::Active => (red, "Im Gespräch", false),
-                CallPhase::Held => (red, "Gehalten", false),
+                CallPhase::Incoming => (red, tr!("Eingehender Anruf", "Incoming call"), true),
+                CallPhase::Dialing => (red, tr!("Ruft an", "Calling"), true),
+                CallPhase::Active => (red, tr!("Im Gespräch", "In a call"), false),
+                CallPhase::Held => (red, tr!("Gehalten", "On hold"), false),
             },
-            (None, false) => (grey, "Telefon nicht verbunden", false),
+            (None, false) => (grey, tr!("Telefon nicht verbunden", "Phone not connected"), false),
             // The server's view of our presence decides, as in the MiCollab client.
             (None, true) => match (self.presence.as_ref().map(Presence::indicator), &self.current_status) {
                 (Some(Indicator::Available), _) => (green, "", false),
                 (Some(Indicator::Away), _) => (yellow, "", false),
                 (Some(Indicator::Busy), _) => (red, "", false),
                 (Some(Indicator::Ringing), _) => (red, "", true),
-                (Some(Indicator::DoNotDisturb), _) => (dnd, "Nicht stören", false),
+                (Some(Indicator::DoNotDisturb), _) => (dnd, tr!("Nicht stören", "Do not disturb"), false),
                 (Some(Indicator::Offline), _) => (grey, "Offline", false),
                 (Some(Indicator::Unknown), _) => (grey, "", false),
                 // No presence from the server yet: estimate from the chosen status.
@@ -1711,7 +1728,7 @@ impl App {
         let name = if self.user_name.is_empty() { self.login.user.clone() } else { self.user_name.clone() };
         let response = avatar_widget(ui, 34.0, &initials(&name), Some((colour, blink)), egui::Sense::click());
 
-        let status = self.current_status.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| "Status unbekannt".into());
+        let status = self.current_status.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| tr!("Status unbekannt", "Status unknown").into());
         let mut hover = format!("{name}\n{status}");
         if !note.is_empty() {
             hover.push_str(&format!(" · {note}"));
@@ -1728,7 +1745,7 @@ impl App {
             ui.label(egui::RichText::new(&name).strong());
             ui.separator();
             if self.statuses.is_empty() {
-                ui.label(egui::RichText::new("Statusliste nicht verfügbar").weak());
+                ui.label(egui::RichText::new(tr!("Statusliste nicht verfügbar", "The list of statuses is not available")).weak());
             }
             for status in &self.statuses {
                 let selected = self.current_status.as_ref().is_some_and(|c| c.id == status.id);
@@ -1757,13 +1774,13 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.add_space(60.0);
                 ui.heading("miphone");
-                ui.label("Anmeldung am MiCollab-Server");
+                ui.label(tr!("Anmeldung am MiCollab-Server", "Sign in to the MiCollab server"));
                 ui.add_space(24.0);
                 let width = 280.0;
                 let enabled = !self.login.busy;
                 let server = ui.add_enabled(enabled, egui::TextEdit::singleline(&mut self.login.server).hint_text("Server").desired_width(width));
                 ui.add_space(6.0);
-                let user = ui.add_enabled(enabled, egui::TextEdit::singleline(&mut self.login.user).hint_text("Benutzername").desired_width(width));
+                let user = ui.add_enabled(enabled, egui::TextEdit::singleline(&mut self.login.user).hint_text(tr!("Benutzername", "User name")).desired_width(width));
                 if server.changed() || user.changed() {
                     // Another account: a remembered extension or an open question no longer applies.
                     self.login.number = None;
@@ -1773,28 +1790,28 @@ impl App {
                 ui.add_space(6.0);
                 let password = ui.add_enabled(
                     enabled,
-                    egui::TextEdit::singleline(&mut self.login.password).hint_text("Kennwort").password(true).desired_width(width),
+                    egui::TextEdit::singleline(&mut self.login.password).hint_text(tr!("Kennwort", "Password")).password(true).desired_width(width),
                 );
                 ui.add_space(8.0);
-                ui.add_enabled(enabled, egui::Checkbox::new(&mut self.login.stay_logged_in, "Angemeldet bleiben"))
-                    .on_hover_text("Speichert das Kennwort verschlüsselt für dieses Windows-Konto und meldet beim nächsten Start automatisch an.");
+                ui.add_enabled(enabled, egui::Checkbox::new(&mut self.login.stay_logged_in, tr!("Angemeldet bleiben", "Stay signed in")))
+                    .on_hover_text(tr!("Speichert das Kennwort verschlüsselt für dieses Windows-Konto und meldet beim nächsten Start automatisch an.", "Stores the password encrypted for this Windows account and signs in automatically at the next start."));
                 ui.add_space(10.0);
                 let complete = !self.login.server.trim().is_empty() && !self.login.user.trim().is_empty() && !self.login.password.is_empty();
                 let enter = password.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let clicked = ui.add_enabled(enabled && complete, egui::Button::new("Anmelden").min_size(egui::vec2(width, 32.0))).clicked();
+                let clicked = ui.add_enabled(enabled && complete, egui::Button::new(tr!("Anmelden", "Sign in")).min_size(egui::vec2(width, 32.0))).clicked();
                 if (clicked || enter) && enabled && complete {
                     self.start_login(&ctx);
                 }
                 if !self.login.number_choices.is_empty() {
                     ui.add_space(14.0);
-                    ui.label("Dieses Konto hat mehrere Nebenstellen.\nWelche soll miphone verwenden?");
+                    ui.label(tr!("Dieses Konto hat mehrere Nebenstellen.\nWelche soll miphone verwenden?", "This account has several extensions.\nWhich one shall miphone use?"));
                     ui.add_space(6.0);
                     let mut chosen = None;
                     for choice in &self.login.number_choices {
                         let text = if choice.label.is_empty() { choice.number.clone() } else { format!("{}  –  {}", choice.number, choice.label) };
                         let mut button = ui.add(egui::Button::new(text).min_size(egui::vec2(width, 30.0)));
                         if choice.softphone {
-                            button = button.on_hover_text("Vom Server als Softphone geführt");
+                            button = button.on_hover_text(tr!("Vom Server als Softphone geführt", "Listed as softphone by the server"));
                         }
                         if button.clicked() {
                             chosen = Some(choice.number.clone());
@@ -1811,7 +1828,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.add_space((ui.available_width() - 200.0).max(0.0) / 2.0);
                         ui.spinner();
-                        ui.label("Bereitstellung wird abgerufen ...");
+                        ui.label(tr!("Bereitstellung wird abgerufen ...", "Fetching the deployment ..."));
                     });
                 }
                 if let Some(error) = &self.login.error {
@@ -1827,18 +1844,18 @@ impl App {
                 if self.login.confirm_reset {
                     ui.horizontal(|ui| {
                         ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
-                        ui.label("Alle gespeicherten Daten löschen?");
-                        if ui.add(egui::Button::new(egui::RichText::new("Löschen").color(red)).frame(false)).clicked() {
+                        ui.label(tr!("Alle gespeicherten Daten löschen?", "Delete all saved data?"));
+                        if ui.add(egui::Button::new(egui::RichText::new(tr!("Löschen", "Delete")).color(red)).frame(false)).clicked() {
                             self.reset_everything(&ctx);
                         }
-                        if ui.add(egui::Button::new("Abbrechen").frame(false)).clicked() {
+                        if ui.add(egui::Button::new(tr!("Abbrechen", "Cancel")).frame(false)).clicked() {
                             self.login.confirm_reset = false;
                         }
                     });
                 } else {
                     let reset = ui
-                        .add_enabled(enabled, egui::Button::new(egui::RichText::new("Zurücksetzen").color(red)).frame(false))
-                        .on_hover_text("Löscht Einstellungen, gespeichertes Kennwort, Verlauf und Verzeichnis von diesem Rechner.");
+                        .add_enabled(enabled, egui::Button::new(egui::RichText::new(tr!("Zurücksetzen", "Reset")).color(red)).frame(false))
+                        .on_hover_text(tr!("Löscht Einstellungen, gespeichertes Kennwort, Verlauf und Verzeichnis von diesem Rechner.", "Deletes settings, saved password, history and directory from this computer."));
                     if reset.clicked() {
                         self.login.confirm_reset = true;
                     }
@@ -1860,7 +1877,7 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(10, 4))
                     .show(ui, |ui| {
                         let number = self.number.clone().unwrap_or_else(|| "–".into());
-                        ui.label(egui::RichText::new(number).strong().size(16.0)).on_hover_text("Nebenstelle");
+                        ui.label(egui::RichText::new(number).strong().size(16.0)).on_hover_text(tr!("Nebenstelle", "Extension"));
                     });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.avatar(ui));
             });
@@ -1869,15 +1886,15 @@ impl App {
 
         egui::Panel::left("sidebar").resizable(false).exact_size(NAV_SIZE + 16.0).show(ui, |ui| {
             ui.add_space(8.0);
-            for (page, icon, label) in [(Page::Phone, ICON_CALL, "Telefon"), (Page::Contacts, ICON_CONTACTS, "Kontakte"), (Page::History, ICON_HISTORY, "Verlauf")] {
+            for (page, icon, label) in [(Page::Phone, ICON_CALL, tr!("Telefon", "Phone")), (Page::Contacts, ICON_CONTACTS, tr!("Kontakte", "Contacts")), (Page::History, ICON_HISTORY, tr!("Verlauf", "History"))] {
                 self.nav_entry(ui, page, icon, label);
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.add_space(8.0);
-                if nav_button(ui, false, ICON_LOGOUT, "Abmelden").clicked() {
+                if nav_button(ui, false, ICON_LOGOUT, tr!("Abmelden", "Sign out")).clicked() {
                     self.logout();
                 }
-                self.nav_entry(ui, Page::Settings, ICON_SETTINGS, "Einstellungen");
+                self.nav_entry(ui, Page::Settings, ICON_SETTINGS, tr!("Einstellungen", "Settings"));
             });
         });
 
@@ -1937,7 +1954,7 @@ impl App {
 
             let field = ui.add(
                 egui::TextEdit::singleline(&mut self.dial)
-                    .hint_text("Nummer")
+                    .hint_text(tr!("Nummer", "Number"))
                     .font(egui::FontId::proportional(22.0))
                     .align(egui::Align2::CENTER_CENTER)
                     .desired_width(220.0),
@@ -2010,10 +2027,10 @@ impl App {
                 let call = egui::Button::new(icon_text(ICON_CALL).size(22.0).color(egui::Color32::WHITE))
                     .fill(egui::Color32::from_rgb(60, 170, 80))
                     .min_size(wide);
-                if ui.add_enabled(can_call, call).on_hover_text("Anrufen").clicked() {
+                if ui.add_enabled(can_call, call).on_hover_text(tr!("Anrufen", "Call")).clicked() {
                     self.place_call();
                 }
-                if ui.add(egui::Button::new(icon_text(ICON_BACKSPACE).size(20.0)).min_size(egui::vec2(key.x, 40.0))).on_hover_text("Letzte Ziffer löschen").clicked() {
+                if ui.add(egui::Button::new(icon_text(ICON_BACKSPACE).size(20.0)).min_size(egui::vec2(key.x, 40.0))).on_hover_text(tr!("Letzte Ziffer löschen", "Delete the last digit")).clicked() {
                     self.dial.pop();
                 }
             });
@@ -2030,10 +2047,10 @@ impl App {
                 ui.label(egui::RichText::new(self.named(&call.peer)).size(18.0).strong());
                 let elapsed = self.tracked.as_ref().and_then(|t| t.connected).map(|c| format_duration(c.elapsed()));
                 let line = match call.phase {
-                    CallPhase::Incoming => "Eingehender Anruf".to_string(),
-                    CallPhase::Dialing => "Ruft an ...".to_string(),
-                    CallPhase::Active => format!("Im Gespräch  {}", elapsed.unwrap_or_default()),
-                    CallPhase::Held => format!("Gehalten  {}", elapsed.unwrap_or_default()),
+                    CallPhase::Incoming => tr!("Eingehender Anruf", "Incoming call").to_string(),
+                    CallPhase::Dialing => tr!("Ruft an ...", "Calling ...").to_string(),
+                    CallPhase::Active => trf!("Im Gespräch  {}", "In a call  {}", elapsed.unwrap_or_default()),
+                    CallPhase::Held => trf!("Gehalten  {}", "On hold  {}", elapsed.unwrap_or_default()),
                 };
                 ui.label(line);
                 if let Some(codec) = &call.codec {
@@ -2053,27 +2070,27 @@ impl App {
                     ui.add_space((ui.available_width() - count * size.x - (count - 1.0) * ui.spacing().item_spacing.x).max(0.0) / 2.0);
                     match call.phase {
                         CallPhase::Incoming => {
-                            if ui.add(coloured("Annehmen", green)).clicked() {
+                            if ui.add(coloured(tr!("Annehmen", "Answer"), green)).clicked() {
                                 self.send(Command::Answer);
                             }
-                            if ui.add(coloured("Ablehnen", red)).clicked() {
+                            if ui.add(coloured(tr!("Ablehnen", "Decline"), red)).clicked() {
                                 self.send(Command::Hangup);
                             }
                         }
                         CallPhase::Dialing => {
-                            if ui.add(coloured("Abbrechen", red)).clicked() {
+                            if ui.add(coloured(tr!("Abbrechen", "Cancel"), red)).clicked() {
                                 self.send(Command::Hangup);
                             }
                         }
                         CallPhase::Active | CallPhase::Held => {
                             let held = call.phase == CallPhase::Held;
-                            if ui.add(egui::Button::new(if held { "Fortsetzen" } else { "Halten" }).min_size(size)).clicked() {
+                            if ui.add(egui::Button::new(if held { tr!("Fortsetzen", "Resume") } else { tr!("Halten", "Hold") }).min_size(size)).clicked() {
                                 self.send(if held { Command::Resume } else { Command::Hold });
                             }
-                            if ui.add(egui::Button::new(if call.muted { "Ton an" } else { "Stumm" }).selected(call.muted).min_size(size)).clicked() {
+                            if ui.add(egui::Button::new(if call.muted { tr!("Ton an", "Unmute") } else { tr!("Stumm", "Mute") }).selected(call.muted).min_size(size)).clicked() {
                                 self.send(Command::Mute(!call.muted));
                             }
-                            if ui.add(coloured("Auflegen", red)).clicked() {
+                            if ui.add(coloured(tr!("Auflegen", "Hang up"), red)).clicked() {
                                 self.send(Command::Hangup);
                             }
                         }
@@ -2082,7 +2099,7 @@ impl App {
                 if matches!(call.phase, CallPhase::Active | CallPhase::Held) {
                     ui.add_space(4.0);
                     let target = self.dial.trim().to_string();
-                    let label = if target.is_empty() { "Vermitteln (Nummer unten eingeben)".to_string() } else { format!("Vermitteln an {target}") };
+                    let label = if target.is_empty() { tr!("Vermitteln (Nummer unten eingeben)", "Transfer (enter the number below)").to_string() } else { trf!("Vermitteln an {target}", "Transfer to {target}") };
                     if ui.add_enabled(!target.is_empty(), egui::Button::new(label).min_size(egui::vec2(284.0, 28.0))).clicked() {
                         self.send(Command::Transfer(target));
                         self.dial.clear();
@@ -2099,24 +2116,24 @@ impl App {
         }
         ui.horizontal(|ui| {
             let width = ui.available_width() - 78.0;
-            ui.add(egui::TextEdit::singleline(&mut self.contact_search).hint_text("Name, Nummer, Abteilung ...").desired_width(width));
-            let refresh = ui.add_enabled(!self.directory_loading, egui::Button::new(icon_text(ICON_REFRESH).size(18.0))).on_hover_text("Verzeichnis neu abgleichen");
+            ui.add(egui::TextEdit::singleline(&mut self.contact_search).hint_text(tr!("Name, Nummer, Abteilung ...", "Name, number, department ...")).desired_width(width));
+            let refresh = ui.add_enabled(!self.directory_loading, egui::Button::new(icon_text(ICON_REFRESH).size(18.0))).on_hover_text(tr!("Verzeichnis neu abgleichen", "Synchronise the directory again"));
             if refresh.clicked() {
                 if let Some(tx) = &self.refresh_directory {
                     self.directory_loading = tx.try_send(()).is_ok();
                 }
             }
-            if ui.button(icon_text(ICON_ADD).size(18.0)).on_hover_text("Hinzufügen").clicked() {
+            if ui.button(icon_text(ICON_ADD).size(18.0)).on_hover_text(tr!("Hinzufügen", "Add")).clicked() {
                 self.contact_form = Some(ContactForm::default());
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.contact_tab, ContactTab::Company, "Firma");
-            ui.selectable_value(&mut self.contact_tab, ContactTab::Own, "Eigene");
+            ui.selectable_value(&mut self.contact_tab, ContactTab::Company, tr!("Firma", "Company"));
+            ui.selectable_value(&mut self.contact_tab, ContactTab::Own, tr!("Eigene", "Own"));
             // The groups of the server divide the corporate directory only.
             if self.contact_tab == ContactTab::Company && !self.groups.is_empty() {
                 ui.separator();
-                if ui.add(egui::Button::selectable(self.contact_group.is_none(), "Alle")).clicked() {
+                if ui.add(egui::Button::selectable(self.contact_group.is_none(), tr!("Alle", "All"))).clicked() {
                     self.contact_group = None;
                 }
                 for (index, group) in self.groups.iter().enumerate() {
@@ -2141,10 +2158,10 @@ impl App {
         if matching.is_empty() {
             ui.add_space(8.0);
             ui.label(match (list.is_empty(), own, self.directory_loading) {
-                (true, true, _) => "Noch keine eigenen Kontakte. Mit dem Plus oben legst du einen an.",
-                (true, false, true) => "Verzeichnis wird geladen ...",
-                (true, false, false) => "Das Verzeichnis ist leer.",
-                (false, ..) => "Keine Treffer.",
+                (true, true, _) => tr!("Noch keine eigenen Kontakte. Mit dem Plus oben legst du einen an.", "No contacts of your own yet. The plus above creates one."),
+                (true, false, true) => tr!("Verzeichnis wird geladen ...", "Loading the directory ..."),
+                (true, false, false) => tr!("Das Verzeichnis ist leer.", "The directory is empty."),
+                (false, ..) => tr!("Keine Treffer.", "No matches."),
             });
             return;
         }
@@ -2163,7 +2180,7 @@ impl App {
                     let name = if self.last_name_first { contact.name_last_first() } else { contact.name() };
                     avatar_widget(ui, 30.0, &initials(&contact.name()), presence.map(|p| indicator_dot(p.indicator())), egui::Sense::hover());
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(if name.is_empty() { "(ohne Namen)" } else { &name }).strong());
+                        ui.label(egui::RichText::new(if name.is_empty() { tr!("(ohne Namen)", "(no name)") } else { &name }).strong());
                         let details: Vec<&str> = [contact.department.as_str(), contact.company.as_str()].into_iter().filter(|d| !d.is_empty()).collect();
                         let status = presence.map(|p| p.status_name.as_str()).filter(|s| !s.is_empty());
                         let line = details.into_iter().chain(status).collect::<Vec<_>>().join(" · ");
@@ -2175,8 +2192,8 @@ impl App {
                         // One call button; a click opens the choice of the contact's numbers.
                         let button = ui
                             .add_enabled(!contact.phones.is_empty(), egui::Button::new(icon_text(ICON_CALL).size(18.0)))
-                            .on_hover_text("Anrufen")
-                            .on_disabled_hover_text("Keine Nummer hinterlegt");
+                            .on_hover_text(tr!("Anrufen", "Call"))
+                            .on_disabled_hover_text(tr!("Keine Nummer hinterlegt", "No number stored"));
                         let mut menu = egui::Popup::menu(&button);
                         if self.demo_number_menu && contact.phones.len() > 1 {
                             menu = menu.open(true);
@@ -2185,13 +2202,13 @@ impl App {
                             ui.set_min_width(190.0);
                             for phone in &contact.phones {
                                 // Number on the left, its kind (Work, Mobile, ...) on the right.
-                                if ui.add(egui::Button::new(&phone.number).shortcut_text(&phone.label)).clicked() {
+                                if ui.add(egui::Button::new(&phone.number).shortcut_text(phone_label(&phone.label))).clicked() {
                                     dial = Some(phone.number.clone());
                                     ui.close();
                                 }
                             }
                         });
-                        if own && ui.button(icon_text(ICON_EDIT).size(18.0)).on_hover_text("Bearbeiten").clicked() {
+                        if own && ui.button(icon_text(ICON_EDIT).size(18.0)).on_hover_text(tr!("Bearbeiten", "Edit")).clicked() {
                             edit = Some(ContactForm::edit(contact));
                         }
                     });
@@ -2199,7 +2216,7 @@ impl App {
                 ui.separator();
             }
             if matching.len() > CONTACTS_SHOWN {
-                ui.label(egui::RichText::new(format!("{} weitere Kontakte – Suche verfeinern.", matching.len() - CONTACTS_SHOWN)).weak());
+                ui.label(egui::RichText::new(trf!("{} weitere Kontakte – Suche verfeinern.", "{} more contacts – refine the search.", matching.len() - CONTACTS_SHOWN)).weak());
             }
         });
         if edit.is_some() {
@@ -2216,20 +2233,20 @@ impl App {
     fn contact_form_page(&mut self, ui: &mut egui::Ui) {
         let Some(form) = &mut self.contact_form else { return };
         let (mut save, mut cancel, mut delete) = (false, false, false);
-        ui.heading(if form.id.is_empty() { "Neuer Kontakt" } else { "Kontakt bearbeiten" });
+        ui.heading(if form.id.is_empty() { tr!("Neuer Kontakt", "New contact") } else { tr!("Kontakt bearbeiten", "Edit contact") });
         ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             let complete = form.complete();
             let [work, mobile, home] = &mut form.numbers;
             let fields = [
-                ("Vorname", &mut form.first_name),
-                ("Nachname", &mut form.last_name),
-                ("Firma", &mut form.company),
-                ("Abteilung", &mut form.department),
-                ("E-Mail", &mut form.email),
-                ("Telefon geschäftlich", work),
-                ("Telefon mobil", mobile),
-                ("Telefon privat", home),
+                (tr!("Vorname", "First name"), &mut form.first_name),
+                (tr!("Nachname", "Last name"), &mut form.last_name),
+                (tr!("Firma", "Company"), &mut form.company),
+                (tr!("Abteilung", "Department"), &mut form.department),
+                (tr!("E-Mail", "Email"), &mut form.email),
+                (tr!("Telefon geschäftlich", "Business phone"), work),
+                (tr!("Telefon mobil", "Mobile phone"), mobile),
+                (tr!("Telefon privat", "Home phone"), home),
             ];
             egui::Grid::new("contact_form").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
                 for (label, value) in fields {
@@ -2240,12 +2257,12 @@ impl App {
             });
             ui.add_space(14.0);
             ui.horizontal(|ui| {
-                save = ui.add_enabled(complete, egui::Button::new("Speichern")).on_disabled_hover_text("Vor- oder Nachname fehlt").clicked();
-                cancel = ui.button("Abbrechen").clicked();
+                save = ui.add_enabled(complete, egui::Button::new(tr!("Speichern", "Save"))).on_disabled_hover_text(tr!("Vor- oder Nachname fehlt", "First or last name is missing")).clicked();
+                cancel = ui.button(tr!("Abbrechen", "Cancel")).clicked();
                 if !form.id.is_empty() {
                     ui.add_space(16.0);
                     // Deleting takes a second click on the same button.
-                    if ui.button(if form.confirm_delete { "Wirklich löschen?" } else { "Löschen" }).clicked() {
+                    if ui.button(if form.confirm_delete { tr!("Wirklich löschen?", "Really delete?") } else { tr!("Löschen", "Delete") }).clicked() {
                         delete = form.confirm_delete;
                         form.confirm_delete = true;
                     }
@@ -2263,19 +2280,19 @@ impl App {
 
     fn history_page(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.heading("Verlauf");
+            ui.heading(tr!("Verlauf", "History"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.add_enabled(!self.history.is_empty(), egui::Button::new("Verlauf löschen")).clicked() {
+                if ui.add_enabled(!self.history.is_empty(), egui::Button::new(tr!("Verlauf löschen", "Clear history"))).clicked() {
                     self.history.clear();
                     if let Some(Err(e)) = self.store.as_ref().map(Store::clear_calls) {
-                        self.status_line = format!("Verlauf konnte nicht gelöscht werden: {e:#}");
+                        self.status_line = trf!("Verlauf konnte nicht gelöscht werden: {e:#}", "The history could not be cleared: {e:#}");
                     }
                 }
             });
         });
         ui.add_space(8.0);
         if self.history.is_empty() {
-            ui.label("Noch keine Anrufe.");
+            ui.label(tr!("Noch keine Anrufe.", "No calls yet."));
             return;
         }
         let mut redial = None;
@@ -2283,19 +2300,19 @@ impl App {
             for entry in self.history.iter().rev() {
                 ui.horizontal(|ui| {
                     let (icon, kind, colour) = match (entry.incoming, entry.answered) {
-                        (true, true) => (ICON_CALL_RECEIVED, "Eingehend", ui.visuals().text_color()),
-                        (true, false) => (ICON_CALL_MISSED, "Verpasst", egui::Color32::from_rgb(210, 60, 55)),
-                        (false, true) => (ICON_CALL_MADE, "Ausgehend", ui.visuals().text_color()),
-                        (false, false) => (ICON_CALL_MADE, "Nicht erreicht", ui.visuals().weak_text_color()),
+                        (true, true) => (ICON_CALL_RECEIVED, tr!("Eingehend", "Incoming"), ui.visuals().text_color()),
+                        (true, false) => (ICON_CALL_MISSED, tr!("Verpasst", "Missed"), egui::Color32::from_rgb(210, 60, 55)),
+                        (false, true) => (ICON_CALL_MADE, tr!("Ausgehend", "Outgoing"), ui.visuals().text_color()),
+                        (false, false) => (ICON_CALL_MADE, tr!("Nicht erreicht", "Not reached"), ui.visuals().weak_text_color()),
                     };
                     ui.label(icon_text(icon).size(20.0).color(colour)).on_hover_text(kind);
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(self.named(&entry.peer)).strong());
                         let duration = entry.duration.map(|d| format!("  {}", format_duration(d))).unwrap_or_default();
-                        ui.label(egui::RichText::new(format!("{kind}  {}{duration}", entry.started.format("%d.%m. %H:%M"))).color(colour).small());
+                        ui.label(egui::RichText::new(format!("{kind}  {}{duration}", entry.started.format(tr!("%d.%m. %H:%M", "%d %b %H:%M")))).color(colour).small());
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button(icon_text(ICON_CALL).size(18.0)).on_hover_text("Anrufen").clicked() {
+                        if ui.button(icon_text(ICON_CALL).size(18.0)).on_hover_text(tr!("Anrufen", "Call")).clicked() {
                             redial = Some(number_of(&entry.peer));
                         }
                     });
@@ -2312,9 +2329,9 @@ impl App {
 
     fn connecting_text(teleworker: bool) -> &'static str {
         if teleworker {
-            "Verbinde als Teleworker mit dem Telefonserver ..."
+            tr!("Verbinde als Teleworker mit dem Telefonserver ...", "Connecting to the phone server as teleworker ...")
         } else {
-            "Verbinde direkt mit der Telefonanlage ..."
+            tr!("Verbinde direkt mit der Telefonanlage ...", "Connecting directly to the PBX ...")
         }
     }
 
@@ -2325,37 +2342,37 @@ impl App {
         self.persist();
         self.switch_account.store(true, Ordering::SeqCst);
         self.send(Command::Quit);
-        self.status_line = "Wechsle das Telefonkonto ...".into();
+        self.status_line = tr!("Wechsle das Telefonkonto ...", "Switching the phone account ...").into();
     }
 
     fn settings_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Einstellungen");
+        ui.heading(tr!("Einstellungen", "Settings"));
         ui.add_space(10.0);
         if self.can_switch_account {
-            ui.label(egui::RichText::new("Telefonie").strong());
+            ui.label(egui::RichText::new(tr!("Telefonie", "Telephony")).strong());
             // As in the Mitel client, the account cannot be changed during a call.
             let idle = self.state.call.is_none();
             let mut teleworker = self.teleworker;
-            if ui.add_enabled(idle, egui::Checkbox::new(&mut teleworker, "Teleworker verwenden")).changed() {
+            if ui.add_enabled(idle, egui::Checkbox::new(&mut teleworker, tr!("Teleworker verwenden", "Use teleworker"))).changed() {
                 self.set_teleworker(teleworker);
             }
             ui.label(
                 egui::RichText::new(if idle {
-                    "An: Anmeldung über das Gateway, von überall. Aus: direkt an der Telefonanlage, nur im Firmennetz."
+                    tr!("An: Anmeldung über das Gateway, von überall. Aus: direkt an der Telefonanlage, nur im Firmennetz.", "On: signs in through the gateway, from anywhere. Off: directly at the PBX, in the company network only.")
                 } else {
-                    "Während eines Gesprächs nicht änderbar."
+                    tr!("Während eines Gesprächs nicht änderbar.", "Cannot be changed during a call.")
                 })
                 .weak()
                 .small(),
             );
             ui.add_space(16.0);
         }
-        ui.label(egui::RichText::new("Darstellung").strong());
+        ui.label(egui::RichText::new(tr!("Darstellung", "Appearance")).strong());
         ui.horizontal(|ui| {
             let before = self.theme;
-            ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, "Hell");
-            ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, "Dunkel");
-            ui.selectable_value(&mut self.theme, egui::ThemePreference::System, "Automatisch");
+            ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, tr!("Hell", "Light"));
+            ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, tr!("Dunkel", "Dark"));
+            ui.selectable_value(&mut self.theme, egui::ThemePreference::System, tr!("Automatisch", "Automatic"));
             if self.theme != before {
                 ui.ctx().set_theme(self.theme);
                 self.persist();
@@ -2363,52 +2380,52 @@ impl App {
         });
         ui.add_space(16.0);
 
-        ui.label(egui::RichText::new("Kontakte").strong());
+        ui.label(egui::RichText::new(tr!("Kontakte", "Contacts")).strong());
         ui.horizontal(|ui| {
             let before = self.last_name_first;
-            ui.selectable_value(&mut self.last_name_first, false, "Vorname Nachname");
-            ui.selectable_value(&mut self.last_name_first, true, "Nachname, Vorname");
+            ui.selectable_value(&mut self.last_name_first, false, tr!("Vorname Nachname", "First Last"));
+            ui.selectable_value(&mut self.last_name_first, true, tr!("Nachname, Vorname", "Last, First"));
             if self.last_name_first != before {
                 sort_contacts(&mut self.contacts, self.last_name_first);
                 sort_contacts(&mut self.own_contacts, self.last_name_first);
                 self.persist();
             }
         });
-        ui.label(egui::RichText::new("Anzeige und Sortierung der Kontaktliste.").weak().small());
+        ui.label(egui::RichText::new(tr!("Anzeige und Sortierung der Kontaktliste.", "How the contact list is shown and sorted.")).weak().small());
         ui.add_space(16.0);
 
         ui.label(egui::RichText::new("Audio").strong());
         let mut devices = self.audio.lock().unwrap().clone();
         let before = devices.clone();
-        device_picker(ui, "Mikrofon", "audio_in", &self.inputs, &mut devices.input);
-        device_picker(ui, "Lautsprecher", "audio_out", &self.outputs, &mut devices.output);
+        device_picker(ui, tr!("Mikrofon", "Microphone"), "audio_in", &self.inputs, &mut devices.input);
+        device_picker(ui, tr!("Lautsprecher", "Speaker"), "audio_out", &self.outputs, &mut devices.output);
         if devices != before {
             *self.audio.lock().unwrap() = devices;
             self.persist();
         }
         ui.add_space(6.0);
-        if ui.button("Geräteliste aktualisieren").clicked() {
+        if ui.button(tr!("Geräteliste aktualisieren", "Refresh the device list")).clicked() {
             (self.inputs, self.outputs) = media::list_devices();
             self.headsets = headset::describe();
         }
-        ui.label(egui::RichText::new("Die Auswahl gilt ab dem nächsten Gespräch.").weak().small());
+        ui.label(egui::RichText::new(tr!("Die Auswahl gilt ab dem nächsten Gespräch.", "The choice applies from the next call on.")).weak().small());
         ui.add_space(6.0);
         let mut noise_suppression = before.noise_suppression;
-        if ui.checkbox(&mut noise_suppression, "Rauschunterdrückung für das Mikrofon").changed() {
+        if ui.checkbox(&mut noise_suppression, tr!("Rauschunterdrückung für das Mikrofon", "Noise suppression for the microphone")).changed() {
             self.audio.lock().unwrap().noise_suppression = noise_suppression;
             self.persist();
         }
-        ui.label(egui::RichText::new("Nimmt Hintergrundgeräusche heraus. Wirkt sofort, auch im Gespräch.").weak().small());
+        ui.label(egui::RichText::new(tr!("Nimmt Hintergrundgeräusche heraus. Wirkt sofort, auch im Gespräch.", "Takes out background noise. Works at once, also during a call.")).weak().small());
         ui.add_space(6.0);
-        if ui.checkbox(&mut self.headset_enabled, "Headset-Tasten verwenden").changed() {
+        if ui.checkbox(&mut self.headset_enabled, tr!("Headset-Tasten verwenden", "Use headset buttons")).changed() {
             self.headsets = headset::describe();
             self.persist();
         }
         let found = match self.headsets.as_slice() {
-            [] => "Kein USB-Headset mit Ruftaste gefunden.".to_string(),
-            headsets => format!("Gefunden: {}", headsets.join("; ")),
+            [] => tr!("Kein USB-Headset mit Ruftaste gefunden.", "No USB headset with a call button found.").to_string(),
+            headsets => trf!("Gefunden: {}", "Found: {}", headsets.join("; ")),
         };
-        ui.label(egui::RichText::new("Annehmen, Auflegen und Stumm per Taste am USB-Headset; es zeigt Klingeln und Gespräch an.").weak().small());
+        ui.label(egui::RichText::new(tr!("Annehmen, Auflegen und Stumm per Taste am USB-Headset; es zeigt Klingeln und Gespräch an.", "Answer, hang up and mute with the buttons of the USB headset; it shows ringing and calls.")).weak().small());
         ui.label(egui::RichText::new(found).weak().small());
         ui.add_space(16.0);
         self.ringtone_settings(ui);
@@ -2420,32 +2437,32 @@ impl App {
     fn update_settings(&mut self, ui: &mut egui::Ui) {
         ui.label(egui::RichText::new("Updates").strong());
         if update::REPOSITORY.is_none() {
-            let text = format!("Version {}, selbst gebaut. Updates gibt es nur für die veröffentlichten Versionen.", update::CURRENT);
+            let text = trf!("Version {}, selbst gebaut. Updates gibt es nur für die veröffentlichten Versionen.", "Version {}, self-built. Updates exist for the published versions only.", update::CURRENT);
             ui.label(egui::RichText::new(text).weak().small());
             return;
         }
-        if ui.checkbox(&mut self.update_check, "Automatisch nach Updates suchen").changed() {
+        if ui.checkbox(&mut self.update_check, tr!("Automatisch nach Updates suchen", "Look for updates automatically")).changed() {
             self.persist();
         }
-        ui.label(egui::RichText::new("Beim Start und danach alle sechs Stunden. Vor dem Installieren wird gefragt.").weak().small());
+        ui.label(egui::RichText::new(tr!("Beim Start und danach alle sechs Stunden. Vor dem Installieren wird gefragt.", "At the start and then every six hours. You are asked before anything is installed.")).weak().small());
         ui.add_space(6.0);
         let busy = matches!(self.update, UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Restarting);
         ui.horizontal(|ui| {
-            if ui.add_enabled(!busy, egui::Button::new("Jetzt suchen")).clicked() {
+            if ui.add_enabled(!busy, egui::Button::new(tr!("Jetzt suchen", "Check now"))).clicked() {
                 let ctx = ui.ctx().clone();
                 self.look_for_update(&ctx, true);
             }
-            if matches!(self.update, UpdateState::Available(_)) && ui.button("Installieren ...").clicked() {
+            if matches!(self.update, UpdateState::Available(_)) && ui.button(tr!("Installieren ...", "Install ...")).clicked() {
                 self.update_window = true;
             }
         });
         let text = match &self.update {
-            UpdateState::Unknown => format!("Installiert ist Version {}.", update::CURRENT),
-            UpdateState::Checking => "Suche läuft ...".to_string(),
-            UpdateState::Current => format!("Version {} ist aktuell.", update::CURRENT),
-            UpdateState::Available(release) => format!("Version {} ist verfügbar. Installiert ist {}.", release.version, update::CURRENT),
-            UpdateState::Installing(release) => format!("Version {} wird geladen ...", release.version),
-            UpdateState::Restarting => "Das Update ist installiert. miphone startet neu, sobald kein Gespräch läuft.".to_string(),
+            UpdateState::Unknown => trf!("Installiert ist Version {}.", "Version {} is installed.", update::CURRENT),
+            UpdateState::Checking => tr!("Suche läuft ...", "Checking ...").to_string(),
+            UpdateState::Current => trf!("Version {} ist aktuell.", "Version {} is up to date.", update::CURRENT),
+            UpdateState::Available(release) => trf!("Version {} ist verfügbar. Installiert ist {}.", "Version {} is available. Installed is {}.", release.version, update::CURRENT),
+            UpdateState::Installing(release) => trf!("Version {} wird geladen ...", "Downloading version {} ...", release.version),
+            UpdateState::Restarting => tr!("Das Update ist installiert. miphone startet neu, sobald kein Gespräch läuft.", "The update is installed. miphone starts again as soon as no call is in progress.").to_string(),
             UpdateState::Failed { error, .. } => error.clone(),
         };
         ui.label(egui::RichText::new(text).weak().small());
@@ -2453,15 +2470,15 @@ impl App {
 
     /// Where the ringtone plays, which one and how loud.
     fn ringtone_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Klingelton").strong());
+        ui.label(egui::RichText::new(tr!("Klingelton", "Ringtone")).strong());
         let (outputs_before, tone_before) = (self.ring_outputs.clone(), self.ring_tone.clone());
 
         ui.add_space(4.0);
-        ui.label("Ausgabegeräte");
+        ui.label(tr!("Ausgabegeräte", "Output devices"));
         let chosen = match self.ring_outputs.as_slice() {
-            [] => "Standardgerät".to_string(),
+            [] => tr!("Standardgerät", "Default device").to_string(),
             [one] => one.clone(),
-            several => format!("{} Geräte", several.len()),
+            several => trf!("{} Geräte", "{} devices", several.len()),
         };
         // Devices chosen earlier that are unplugged now stay in the list, to be unticked.
         let missing: Vec<String> = self.ring_outputs.iter().filter(|name| !self.outputs.contains(name)).cloned().collect();
@@ -2471,7 +2488,7 @@ impl App {
             // Several devices can be ticked, so a click inside does not close the list.
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(self.ring_outputs.is_empty(), "Standardgerät").clicked() {
+                if ui.selectable_label(self.ring_outputs.is_empty(), tr!("Standardgerät", "Default device")).clicked() {
                     self.ring_outputs.clear();
                 }
                 for name in self.outputs.iter().chain(&missing) {
@@ -2486,27 +2503,27 @@ impl App {
             });
 
         ui.add_space(4.0);
-        ui.label("Ton");
+        ui.label(tr!("Ton", "Tone"));
         let mut browse = false;
         egui::ComboBox::from_id_salt("ring_tone").width(280.0).selected_text(self.ring_tone.label()).show_ui(ui, |ui| {
-            for (index, (name, _)) in ringtone::BUILTIN.iter().enumerate() {
-                ui.selectable_value(&mut self.ring_tone, Tone::Builtin(index), *name);
+            for index in 0..ringtone::BUILTIN.len() {
+                ui.selectable_value(&mut self.ring_tone, Tone::Builtin(index), Tone::Builtin(index).label());
             }
             // The user's own file, once one was picked.
             if let Tone::File(path) = &self.ring_tone {
                 let _ = ui.selectable_label(true, self.ring_tone.label()).on_hover_text(path.to_string_lossy());
             }
-            browse = ui.selectable_label(false, "Durchsuche...").clicked();
+            browse = ui.selectable_label(false, tr!("Durchsuche...", "Browse...")).clicked();
         });
         if browse {
-            let dialog = rfd::FileDialog::new().set_title("Klingelton wählen").add_filter("Audiodateien", &ringtone::FILE_EXTENSIONS);
+            let dialog = rfd::FileDialog::new().set_title(tr!("Klingelton wählen", "Choose a ringtone")).add_filter(tr!("Audiodateien", "Audio files"), &ringtone::FILE_EXTENSIONS);
             if let Some(path) = dialog.pick_file() {
                 self.ring_tone = Tone::File(path);
             }
         }
 
         ui.add_space(4.0);
-        ui.label("Lautstärke");
+        ui.label(tr!("Lautstärke", "Volume"));
         ui.horizontal(|ui| {
             let slider = ui.add(egui::Slider::new(&mut self.ring_volume, 0..=100).suffix(" %"));
             if slider.changed() {
@@ -2518,7 +2535,7 @@ impl App {
             if slider.drag_stopped() || (slider.changed() && !slider.dragged()) {
                 self.persist();
             }
-            if ui.button(if self.ring_preview { "Stopp" } else { "Anhören" }).clicked() {
+            if ui.button(if self.ring_preview { tr!("Stopp", "Stop") } else { tr!("Anhören", "Listen") }).clicked() {
                 self.ring_preview = !self.ring_preview;
             }
         });
@@ -2560,9 +2577,9 @@ fn device_picker(ui: &mut egui::Ui, label: &str, id: &str, names: &[String], sel
     ui.label(label);
     egui::ComboBox::from_id_salt(id)
         .width(280.0)
-        .selected_text(selected.clone().unwrap_or_else(|| "Standardgerät".into()))
+        .selected_text(selected.clone().unwrap_or_else(|| tr!("Standardgerät", "Default device").into()))
         .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, "Standardgerät");
+            ui.selectable_value(selected, None, tr!("Standardgerät", "Default device"));
             for name in names {
                 ui.selectable_value(selected, Some(name.clone()), name);
             }

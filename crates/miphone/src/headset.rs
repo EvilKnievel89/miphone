@@ -199,23 +199,23 @@ mod hid {
         fn summary(&self) -> String {
             let mut buttons = Vec::new();
             if self.hook.is_some() {
-                buttons.push("Annehmen/Auflegen");
+                buttons.push(crate::tr!("Annehmen/Auflegen", "answer/hang up"));
             }
             if self.mute.is_some() {
-                buttons.push("Stumm");
+                buttons.push(crate::tr!("Stumm", "mute"));
             }
             let mut lights = Vec::new();
             if self.light(usage::PAGE_LED, usage::LED_RING) || self.light(usage::PAGE_TELEPHONY, usage::RINGER) {
-                lights.push("Klingeln");
+                lights.push(crate::tr!("Klingeln", "ringing"));
             }
             if self.light(usage::PAGE_LED, usage::LED_OFF_HOOK) {
-                lights.push("Gespräch");
+                lights.push(crate::tr!("Gespräch", "call"));
             }
             if self.light(usage::PAGE_LED, usage::LED_MUTE) {
-                lights.push("Stumm");
+                lights.push(crate::tr!("Stumm", "mute"));
             }
-            let list = |items: Vec<&str>| if items.is_empty() { "keine".to_string() } else { items.join(", ") };
-            format!("Tasten: {}; Anzeigen: {}", list(buttons), list(lights))
+            let list = |items: Vec<&str>| if items.is_empty() { crate::tr!("keine", "none").to_string() } else { items.join(", ") };
+            crate::trf!("Tasten: {}; Anzeigen: {}", "Buttons: {}; lights: {}", list(buttons), list(lights))
         }
     }
 

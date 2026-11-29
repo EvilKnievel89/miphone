@@ -4,6 +4,7 @@
 //! The transport is reliable, so there are no retransmission timers; requests are matched
 //! to responses by their Via branch.
 
+use crate::{tr, trf};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 
@@ -21,9 +22,9 @@ use crate::config::SipConfig;
 use crate::media::{AudioCodec, AudioSettings, Media, MediaConfig, OPUS_FMTP};
 use crate::ringtone::{Ringer, Signal};
 
-/// Reports a line of text to the user (console or user interface).
+/// Reports a line of text to the user (console or user interface), given in German and English.
 macro_rules! say {
-    ($ua:expr, $($arg:tt)*) => { $ua.say(format!($($arg)*)) };
+    ($ua:expr, $de:literal, $en:literal $(, $arg:expr)* $(,)?) => { $ua.say($crate::trf!($de, $en $(, $arg)*)) };
 }
 
 /// What the user agent tells its front end.
@@ -252,11 +253,11 @@ pub async fn run(
                 break;
             }
             Ok(Err(e)) => failures.push(format!("{target}:{port}: {e}")),
-            Err(_) => failures.push(format!("{target}:{port}: Zeitueberschreitung")),
+            Err(_) => failures.push(trf!("{target}:{port}: Zeitueberschreitung", "{target}:{port}: timeout")),
         }
     }
     let Some((tcp, port)) = connected else {
-        return Err(anyhow!("Verbindung zu {}", failures.join("; ")));
+        return Err(anyhow!(trf!("Verbindung zu {}", "Connection to {}", failures.join("; "))));
     };
     tcp.set_nodelay(true).ok();
     let local = tcp.local_addr()?;
@@ -272,7 +273,7 @@ pub async fn run(
                 builder.add_root_certificate(cert);
                 pinned += 1;
             }
-            Err(e) => eprintln!("Zertifikat aus dem Profil nicht lesbar: {e}"),
+            Err(e) => eprintln!("{}", trf!("Zertifikat aus dem Profil nicht lesbar: {e}", "The certificate from the profile cannot be read: {e}")),
         }
     }
     if pinned > 0 {
@@ -282,7 +283,7 @@ pub async fn run(
         builder.danger_accept_invalid_hostnames(true);
     }
     let connector = tokio_native_tls::TlsConnector::from(builder.build()?);
-    let tls = connector.connect(host, tcp).await.with_context(|| format!("TLS-Handshake mit {host}:{port}"))?;
+    let tls = connector.connect(host, tcp).await.with_context(|| trf!("TLS-Handshake mit {host}:{port}", "TLS handshake with {host}:{port}"))?;
     run_stream(tls, local, cfg, password, verbose, audio, events, cmds).await
 }
 
@@ -357,7 +358,7 @@ where
         connected_tone: None,
         was_connected: false,
     };
-    say!(ua, "Verbunden mit {} (lokal {})", cfg.host_port(), local);
+    say!(ua, "Verbunden mit {} (lokal {})", "Connected to {} (local {})", cfg.host_port(), local);
 
     loop {
         tokio::select! {
@@ -365,14 +366,14 @@ where
                 Some(m) => {
                     ua.on_message(m).await?;
                     if ua.evicted {
-                        say!(ua, "Das Softphone wird abgemeldet.");
+                        say!(ua, "Das Softphone wird abgemeldet.", "The softphone is signing off.");
                         ua.shutdown(&mut net_rx).await;
                         ua.registered = false;
                         ua.publish();
                         return Ok(());
                     }
                 }
-                None => return Err(anyhow!("Server hat die Verbindung geschlossen")),
+                None => return Err(anyhow!(tr!("Server hat die Verbindung geschlossen", "The server closed the connection"))),
             },
             c = cmds.recv() => match c {
                 Some(Command::Quit) | None => {
@@ -606,8 +607,8 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         if !(200..300).contains(&code) {
             self.registered = false;
             self.next_register = Instant::now() + Duration::from_secs(60);
-            let hint = if code == 401 || code == 403 { " (Benutzername/Passwort pruefen)" } else { "" };
-            say!(self, "Registrierung fehlgeschlagen: {code} {}{hint}. Neuer Versuch in 60 s.", reason(rsp));
+            let hint = if code == 401 || code == 403 { tr!(" (Benutzername/Passwort pruefen)", " (check user name and password)") } else { "" };
+            say!(self, "Registrierung fehlgeschlagen: {code} {}{hint}. Neuer Versuch in 60 s.", "Registration failed: {code} {}{hint}. Next attempt in 60 s.", reason(rsp));
             return Ok(());
         }
         let ours = self.contact_uri();
@@ -622,7 +623,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         self.next_register = Instant::now() + Duration::from_secs((expires / 2).max(15) as u64);
         if !self.registered {
             self.registered = true;
-            say!(self, "Registriert als {} (Gueltigkeit {expires} s)", self.cfg.user);
+            say!(self, "Registriert als {} (Gueltigkeit {expires} s)", "Registered as {} (valid for {expires} s)", self.cfg.user);
         }
         // Only hotdesk accounts have a hotdesk state to watch; the server marks them in its
         // answer. For other accounts the subscription would be refused every time.
@@ -698,15 +699,15 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             }
             "SUBSCRIBE" if code >= 300 => {
                 if self.verbose {
-                    eprintln!("Hotdesk-Subscription abgelehnt: {code} {}", reason(&rsp));
+                    eprintln!("{}", trf!("Hotdesk-Subscription abgelehnt: {code} {}", "Hot desk subscription refused: {code} {}", reason(&rsp)));
                 }
                 self.sub = Subscription::new();
                 self.hotdesk_refused = true;
             }
             "INVITE" => self.on_invite_response(&rsp, code).await?,
-            "REFER" if (200..300).contains(&code) => say!(self, "Vermittlung vom Server angenommen ..."),
+            "REFER" if (200..300).contains(&code) => say!(self, "Vermittlung vom Server angenommen ...", "The server accepted the transfer ..."),
             "REFER" if code >= 300 => {
-                say!(self, "Vermittlung abgelehnt: {code} {}. Mit 'resume' zurueck zum Gespraech.", reason(&rsp));
+                say!(self, "Vermittlung abgelehnt: {code} {}. Mit 'resume' zurueck zum Gespraech.", "Transfer refused: {code} {}. Back to the call with 'resume'.", reason(&rsp));
             }
             _ => {}
         }
@@ -726,9 +727,9 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         if code >= 300 {
             self.ack_failure(&call.invite, rsp).await?;
             if call.state == CallState::Cancelling || code == 487 {
-                say!(self, "Anruf abgebrochen.");
+                say!(self, "Anruf abgebrochen.", "Call cancelled.");
             } else {
-                say!(self, "Anruf fehlgeschlagen: {code} {}", reason(rsp));
+                say!(self, "Anruf fehlgeschlagen: {code} {}", "Call failed: {code} {}", reason(rsp));
                 if matches!(code, 486 | 600) {
                     self.after_call = self.tone_output().map(|output| Ringer::signal(Signal::Busy, output, Some(BUSY_TONE)));
                 }
@@ -764,7 +765,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             }
             if !call.ringing_reported && code == 180 {
                 call.ringing_reported = true;
-                say!(self, "Es klingelt bei {}.", call.peer);
+                say!(self, "Es klingelt bei {}.", "Ringing at {}.", call.peer);
             }
             self.call = Some(call);
             return Ok(());
@@ -775,12 +776,12 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             // The answer crossed our CANCEL: the call exists, so end it properly.
             let bye = self.dialog_request(&call, "BYE");
             self.send_request(bye).await?;
-            say!(self, "Anruf abgebrochen.");
+            say!(self, "Anruf abgebrochen.", "Call cancelled.");
             return Ok(());
         }
         call.state = CallState::Established;
         call.session = session_from_response(rsp);
-        say!(self, "Verbunden mit {}.", call.peer);
+        say!(self, "Verbunden mit {}.", "Connected to {}.", call.peer);
         // The answer may already have arrived in a provisional response; then the 200 has no SDP.
         if let Some(sdp) = sdp_of(rsp) {
             apply_remote_answer(&mut call, sdp);
@@ -818,11 +819,11 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         if code >= 300 {
             self.ack_failure(&req, rsp).await?;
             if code == 481 || code == 408 {
-                say!(self, "Das Gespraech mit {} besteht nicht mehr.", call.peer);
+                say!(self, "Das Gespraech mit {} besteht nicht mehr.", "The call with {} no longer exists.", call.peer);
                 return Ok(());
             }
             if call.held != call.held_confirmed {
-                say!(self, "{} abgelehnt: {code} {}", if call.held { "Halten" } else { "Fortsetzen" }, reason(rsp));
+                say!(self, "{} abgelehnt: {code} {}", "{} refused: {code} {}", if call.held { tr!("Halten", "Hold") } else { tr!("Fortsetzen", "Resume") }, reason(rsp));
                 call.held = call.held_confirmed;
             }
             call.transfer_to = None;
@@ -839,7 +840,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         }
         if call.held != call.held_confirmed {
             call.held_confirmed = call.held;
-            say!(self, "{}", if call.held { "Gespraech wird gehalten." } else { "Gespraech fortgesetzt." });
+            self.say(if call.held { tr!("Gespraech wird gehalten.", "The call is on hold.") } else { tr!("Gespraech fortgesetzt.", "The call is resumed.") }.to_string());
         }
         if call.held {
             if let Some(number) = call.transfer_to.take() {
@@ -897,7 +898,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             return Ok(());
         };
         if !we_refresh {
-            say!(self, "Die Gegenstelle hat das Gespraech nicht aufgefrischt; es wird beendet.");
+            say!(self, "Die Gegenstelle hat das Gespraech nicht aufgefrischt; es wird beendet.", "The other side did not refresh the call; it is being ended.");
             let bye = self.dialog_request(&call, "BYE");
             return self.send_request(bye).await;
         }
@@ -931,7 +932,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 self.send(&rsp).await?;
                 if in_call {
                     if let Some(call) = self.call.take() {
-                        say!(self, "{} hat aufgelegt.", call.peer);
+                        say!(self, "{} hat aufgelegt.", "{} hung up.", call.peer);
                     }
                 }
                 Ok(())
@@ -944,7 +945,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                     let call = self.call.take().unwrap();
                     let rsp = self.reply(&call.invite, 487, "Request Terminated", Some(&call.local_tag));
                     self.send(&rsp).await?;
-                    say!(self, "Anruf von {} verpasst.", call.peer);
+                    say!(self, "Anruf von {} verpasst.", "Missed call from {}.", call.peer);
                 }
                 Ok(())
             }
@@ -1011,17 +1012,17 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             "0" | "-1" | "-2" | "105" => {
                 if !self.hotdesk_confirmed {
                     self.hotdesk_confirmed = true;
-                    say!(self, "Hotdesk-Anmeldung vom Server bestaetigt.");
+                    say!(self, "Hotdesk-Anmeldung vom Server bestaetigt.", "The server confirmed the hot desk login.");
                 }
             }
-            "103" => say!(self, "Hotdesk-Fehlermeldung vom Server (cause=103{text}); das Softphone bleibt angemeldet."),
+            "103" => say!(self, "Hotdesk-Fehlermeldung vom Server (cause=103{text}); das Softphone bleibt angemeldet.", "Hot desk error from the server (cause=103{text}); the softphone stays signed in."),
             "" => {
                 if self.verbose {
-                    eprintln!("Hotdesk-Meldung ohne cause-Angabe ignoriert.");
+                    eprintln!("{}", tr!("Hotdesk-Meldung ohne cause-Angabe ignoriert.", "Ignored a hot desk message without a cause."));
                 }
             }
             other => {
-                say!(self, "Der Server hat die Hotdesk-Anmeldung dieses Softphones beendet (cause={other}{text}).");
+                say!(self, "Der Server hat die Hotdesk-Anmeldung dieses Softphones beendet (cause={other}{text}).", "The server ended the hot desk login of this softphone (cause={other}{text}).");
                 self.evicted = true;
             }
         }
@@ -1070,7 +1071,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         );
         call.routes = req.headers_all("Record-Route").map(str::to_string).collect();
         self.call = Some(call);
-        say!(self, "\x07Eingehender Anruf von {peer}. Mit 'answer' annehmen, mit 'hangup' abweisen.");
+        say!(self, "\x07Eingehender Anruf von {peer}. Mit 'answer' annehmen, mit 'hangup' abweisen.", "\x07Incoming call from {peer}. Take it with 'answer', reject it with 'hangup'.");
         Ok(())
     }
 
@@ -1082,10 +1083,10 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             if let Some(call) = self.call.take() {
                 let bye = self.dialog_request(&call, "BYE");
                 self.send_request(bye).await?;
-                say!(self, "Vermittelt.");
+                say!(self, "Vermittelt.", "Transferred.");
             }
         } else if code >= 300 {
-            say!(self, "Vermittlung fehlgeschlagen ({line}). Mit 'resume' zurueck zum Gespraech.");
+            say!(self, "Vermittlung fehlgeschlagen ({line}). Mit 'resume' zurueck zum Gespraech.", "Transfer failed ({line}). Back to the call with 'resume'.");
         }
         Ok(())
     }
@@ -1158,7 +1159,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             Command::Transfer(number) => {
                 let number = dialable(&number);
                 if number.is_empty() {
-                    say!(self, "Keine gueltige Nummer.");
+                    say!(self, "Keine gueltige Nummer.", "Not a valid number.");
                     return Ok(());
                 }
                 self.set_hold(true, Some(number)).await
@@ -1166,8 +1167,8 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             Command::Dtmf(digits) => {
                 match self.call.as_ref().filter(|c| c.state == CallState::Established).and_then(|c| c.media.as_ref()) {
                     Some(media) if media.send_dtmf(&digits) => {}
-                    Some(_) => say!(self, "Die Gegenstelle akzeptiert keine Tonwahl per RTP."),
-                    None => say!(self, "Kein aktives Gespraech."),
+                    Some(_) => say!(self, "Die Gegenstelle akzeptiert keine Tonwahl per RTP.", "The other side does not accept DTMF over RTP."),
+                    None => say!(self, "Kein aktives Gespraech.", "No active call."),
                 }
                 Ok(())
             }
@@ -1176,9 +1177,9 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                     Some((media, muted)) => {
                         media.set_muted(on);
                         *muted = on;
-                        say!(self, "Mikrofon {}.", if on { "stumm" } else { "aktiv" });
+                        say!(self, "Mikrofon {}.", "Microphone {}.", if on { tr!("stumm", "muted") } else { tr!("aktiv", "active") });
                     }
-                    None => say!(self, "Kein aktives Gespraech."),
+                    None => say!(self, "Kein aktives Gespraech.", "No active call."),
                 }
                 Ok(())
             }
@@ -1190,19 +1191,19 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     /// on hold, the way the Mitel client does a blind transfer.
     async fn set_hold(&mut self, hold: bool, transfer_to: Option<String>) -> Result<()> {
         let Some(mut call) = self.call.take().filter(|c| c.state == CallState::Established) else {
-            say!(self, "Kein aktives Gespraech.");
+            say!(self, "Kein aktives Gespraech.", "No active call.");
             return Ok(());
         };
         if call.reinvite.is_some() {
-            say!(self, "Bitte kurz warten, eine Aenderung am Gespraech laeuft noch.");
+            say!(self, "Bitte kurz warten, eine Aenderung am Gespraech laeuft noch.", "Please wait a moment, a change to the call is still under way.");
         } else if let (true, true, Some(number)) = (call.held, call.held_confirmed, &transfer_to) {
-            say!(self, "Vermittle an {number} ...");
+            say!(self, "Vermittle an {number} ...", "Transferring to {number} ...");
             self.send_refer(&call, number).await?;
         } else if call.held == hold && transfer_to.is_none() {
-            say!(self, "{}", if hold { "Das Gespraech wird bereits gehalten." } else { "Das Gespraech wird nicht gehalten." });
+            self.say(if hold { tr!("Das Gespraech wird bereits gehalten.", "The call is on hold already.") } else { tr!("Das Gespraech wird nicht gehalten.", "The call is not on hold.") }.to_string());
         } else {
             if let Some(number) = &transfer_to {
-                say!(self, "Vermittle an {number} ...");
+                say!(self, "Vermittle an {number} ...", "Transferring to {number} ...");
             }
             call.held = hold;
             call.transfer_to = transfer_to;
@@ -1215,16 +1216,16 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
 
     async fn start_call(&mut self, number: &str) -> Result<()> {
         if self.call.is_some() {
-            say!(self, "Es besteht bereits ein Anruf.");
+            say!(self, "Es besteht bereits ein Anruf.", "There is a call already.");
             return Ok(());
         }
         if !self.registered {
-            say!(self, "Noch nicht registriert.");
+            say!(self, "Noch nicht registriert.", "Not registered yet.");
             return Ok(());
         }
         let number = dialable(number);
         if number.is_empty() {
-            say!(self, "Keine gueltige Nummer.");
+            say!(self, "Keine gueltige Nummer.", "Not a valid number.");
             return Ok(());
         }
         let media = Media::start(self.audio.as_ref()).context("RTP-Socket")?;
@@ -1249,7 +1250,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             self.pending.insert(b.to_string(), Pending { msg: invite.clone(), retried: false });
         }
         self.send(&invite).await?;
-        say!(self, "Rufe {number} an ...");
+        say!(self, "Rufe {number} an ...", "Calling {number} ...");
         call.invite = invite;
         call.media = Some(media);
         call.local_sdp = Some(offer);
@@ -1259,7 +1260,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
 
     async fn answer(&mut self) -> Result<()> {
         let Some(mut call) = self.call.take().filter(|c| c.incoming && c.state == CallState::Ringing) else {
-            say!(self, "Kein eingehender Anruf.");
+            say!(self, "Kein eingehender Anruf.", "No incoming call.");
             return Ok(());
         };
         let media = Media::start(self.audio.as_ref()).context("RTP-Socket")?;
@@ -1284,7 +1285,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 }
                 None => {
                     let rsp = self.reply(&call.invite, 488, "Not Acceptable Here", Some(&call.local_tag));
-                    say!(self, "Kein gemeinsamer Codec, Anruf abgewiesen.");
+                    say!(self, "Kein gemeinsamer Codec, Anruf abgewiesen.", "No common codec, call rejected.");
                     return self.send(&rsp).await;
                 }
             }
@@ -1295,26 +1296,26 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         call.session = accept_session_timer(&call.invite, &mut rsp);
         rsp.set_body("application/sdp", body);
         call.state = CallState::Established;
-        say!(self, "Verbunden mit {}.", call.peer);
+        say!(self, "Verbunden mit {}.", "Connected to {}.", call.peer);
         self.call = Some(call);
         self.send(&rsp).await
     }
 
     async fn hangup(&mut self) -> Result<()> {
         let Some(mut call) = self.call.take() else {
-            say!(self, "Kein Anruf.");
+            say!(self, "Kein Anruf.", "No call.");
             return Ok(());
         };
         match (call.state, call.incoming) {
             (CallState::Established, _) => {
                 let bye = self.dialog_request(&call, "BYE");
                 self.send_request(bye).await?;
-                say!(self, "Aufgelegt.");
+                say!(self, "Aufgelegt.", "Hung up.");
             }
             (CallState::Ringing, true) => {
                 let rsp = self.reply(&call.invite, 603, "Decline", Some(&call.local_tag));
                 self.send(&rsp).await?;
-                say!(self, "Anruf abgewiesen.");
+                say!(self, "Anruf abgewiesen.", "Call rejected.");
             }
             (CallState::Ringing, false) => {
                 // CANCEL shares branch, Request-URI, From, To and CSeq number with the INVITE.
@@ -1366,7 +1367,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             }
         };
         if timeout(Duration::from_secs(3), wait).await.is_ok() && self.unregistered {
-            say!(self, "Abgemeldet.");
+            say!(self, "Abgemeldet.", "Signed off.");
         }
     }
 }
@@ -1422,7 +1423,7 @@ fn apply_remote_answer(call: &mut Call, sdp: &str) {
             call.remote_sdp = Some(remote);
             refresh_media(call);
         }
-        Err(e) => eprintln!("SDP der Gegenstelle nicht verwertbar: {e}\n{sdp}"),
+        Err(e) => eprintln!("{}", trf!("SDP der Gegenstelle nicht verwertbar: {e}\n{sdp}", "The SDP of the other side is unusable: {e}\n{sdp}")),
     }
 }
 
@@ -1439,7 +1440,7 @@ fn update_media(call: &mut Call, remote: AudioSdp, local: &AudioSdp) {
 fn refresh_media(call: &Call) {
     let (Some(media), Some(remote), Some(codec)) = (&call.media, &call.remote_sdp, &call.codec) else { return };
     let Some(audio) = AudioCodec::from_name(&codec.name) else {
-        eprintln!("Codec {} wird nicht unterstuetzt, kein Audio.", codec.name);
+        eprintln!("{}", trf!("Codec {} wird nicht unterstuetzt, kein Audio.", "The codec {} is not supported, no audio.", codec.name));
         return;
     };
     let addr = format!("{}:{}", remote.addr, remote.port)
@@ -1463,7 +1464,7 @@ fn dump(prefix: &str, m: &Message) {
     for line in text.trim_end().lines() {
         let lower = line.to_ascii_lowercase();
         if lower.starts_with("authorization:") || lower.starts_with("proxy-authorization:") {
-            eprintln!("    {} <ausgeblendet>", line.split(' ').next().unwrap_or(""));
+            eprintln!("    {} <{}>", line.split(' ').next().unwrap_or(""), tr!("ausgeblendet", "hidden"));
         } else {
             eprintln!("    {line}");
         }

@@ -1,3 +1,4 @@
+use crate::{tr, trf};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
@@ -109,24 +110,24 @@ fn default_true() -> bool {
 
 impl Config {
     pub fn load(path: &str) -> Result<Config> {
-        let text = std::fs::read_to_string(path).with_context(|| format!("Konfigurationsdatei {path} nicht lesbar"))?;
-        Self::parse(&text).with_context(|| format!("Konfigurationsdatei {path} fehlerhaft"))
+        let text = std::fs::read_to_string(path).with_context(|| trf!("Konfigurationsdatei {path} nicht lesbar", "The configuration file {path} cannot be read"))?;
+        Self::parse(&text).with_context(|| trf!("Konfigurationsdatei {path} fehlerhaft", "The configuration file {path} is faulty"))
     }
 
     fn parse(text: &str) -> Result<Config> {
         let cfg: Config = toml::from_str(text)?;
         if let Some(m) = &cfg.micollab {
             if m.server.is_empty() || m.user.is_empty() {
-                bail!("micollab.server und micollab.user muessen gesetzt sein");
+                bail!(tr!("micollab.server und micollab.user muessen gesetzt sein", "micollab.server and micollab.user must be set"));
             }
         } else if cfg.sip.server.is_empty() || cfg.sip.user.is_empty() {
-            bail!("Entweder [micollab] angeben oder sip.server und sip.user setzen");
+            bail!(tr!("Entweder [micollab] angeben oder sip.server und sip.user setzen", "Either give [micollab] or set sip.server and sip.user"));
         }
         if let Some(bad) = cfg.sip.codecs.iter().find(|c| crate::media::AudioCodec::from_name(c).is_none()) {
-            bail!("Unbekannter Codec \"{bad}\" in sip.codecs; moeglich sind opus, G722, PCMA, PCMU");
+            bail!(trf!("Unbekannter Codec \"{bad}\" in sip.codecs; moeglich sind opus, G722, PCMA, PCMU", "Unknown codec \"{bad}\" in sip.codecs; possible are opus, G722, PCMA, PCMU"));
         }
         if cfg.sip.codecs.is_empty() {
-            bail!("sip.codecs darf nicht leer sein");
+            bail!(tr!("sip.codecs darf nicht leer sein", "sip.codecs must not be empty"));
         }
         Ok(cfg)
     }

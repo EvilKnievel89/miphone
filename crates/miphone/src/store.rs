@@ -13,6 +13,7 @@
 //!   visible without decryption. The contacts the user created are kept in the same
 //!   database in the same way.
 
+use crate::{tr, trf};
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
@@ -89,13 +90,13 @@ impl Store {
     /// A profile has a store of its own beside the one used without a profile.
     pub fn open(profile: Option<&str>) -> Result<Store> {
         let folder = folder_name(profile)?;
-        let appdata = std::env::var_os("APPDATA").ok_or_else(|| anyhow!("Umgebungsvariable APPDATA fehlt"))?;
+        let appdata = std::env::var_os("APPDATA").ok_or_else(|| anyhow!(tr!("Umgebungsvariable APPDATA fehlt", "The environment variable APPDATA is missing")))?;
         Store::open_in(&PathBuf::from(appdata).join(folder))
     }
 
     pub fn open_in(dir: &Path) -> Result<Store> {
-        std::fs::create_dir_all(dir).with_context(|| format!("Ordner {} kann nicht angelegt werden", dir.display()))?;
-        let db = Connection::open(dir.join("history.db")).context("Verlaufsdatenbank kann nicht geöffnet werden")?;
+        std::fs::create_dir_all(dir).with_context(|| trf!("Ordner {} kann nicht angelegt werden", "The folder {} cannot be created", dir.display()))?;
+        let db = Connection::open(dir.join("history.db")).context(tr!("Verlaufsdatenbank kann nicht geöffnet werden", "The history database cannot be opened"))?;
         db.execute("CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, record BLOB NOT NULL)", [])?;
         db.execute("CREATE TABLE IF NOT EXISTS own_contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, record BLOB NOT NULL)", [])?;
         Ok(Store { dir: dir.to_path_buf(), db })
@@ -106,7 +107,7 @@ impl Store {
     pub fn reset(self) -> Result<()> {
         let Store { dir, db } = self;
         drop(db);
-        std::fs::remove_dir_all(&dir).with_context(|| format!("Ordner {} kann nicht gelöscht werden", dir.display()))
+        std::fs::remove_dir_all(&dir).with_context(|| trf!("Ordner {} kann nicht gelöscht werden", "The folder {} cannot be deleted", dir.display()))
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -128,7 +129,7 @@ impl Store {
         // Write to a temporary file first so a crash cannot leave half a file behind.
         let tmp = self.dir.join("settings.tmp");
         std::fs::write(&tmp, blob)?;
-        std::fs::rename(&tmp, self.settings_path()).context("Einstellungen können nicht gespeichert werden")?;
+        std::fs::rename(&tmp, self.settings_path()).context(tr!("Einstellungen können nicht gespeichert werden", "The settings cannot be saved"))?;
         Ok(())
     }
 
@@ -145,7 +146,7 @@ impl Store {
         let blob = dpapi::protect(&serde_json::to_vec(directory)?)?;
         let tmp = self.dir.join("contacts.tmp");
         std::fs::write(&tmp, blob)?;
-        std::fs::rename(&tmp, self.dir.join("contacts.dat")).context("Verzeichnis kann nicht gespeichert werden")?;
+        std::fs::rename(&tmp, self.dir.join("contacts.dat")).context(tr!("Verzeichnis kann nicht gespeichert werden", "The directory cannot be saved"))?;
         Ok(())
     }
 
@@ -183,7 +184,7 @@ impl Store {
         match own_contact_row(&contact.id) {
             Some(row) => {
                 if self.db.execute("UPDATE own_contacts SET record = ?1 WHERE id = ?2", (blob, row))? == 0 {
-                    return Err(anyhow!("Der Kontakt ist nicht mehr gespeichert"));
+                    return Err(anyhow!(tr!("Der Kontakt ist nicht mehr gespeichert", "The contact is not stored any more")));
                 }
             }
             None => {
@@ -221,7 +222,7 @@ pub fn folder_name(profile: Option<&str>) -> Result<String> {
     match profile {
         None => Ok("miphone".to_string()),
         Some(name) if !name.is_empty() && name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') => Ok(format!("miphone.{name}")),
-        Some(name) => Err(anyhow!("Ungültiger Profilname \"{name}\": erlaubt sind Buchstaben, Ziffern, - und _")),
+        Some(name) => Err(anyhow!(trf!("Ungültiger Profilname \"{name}\": erlaubt sind Buchstaben, Ziffern, - und _", "Invalid profile name \"{name}\": letters, digits, - and _ are allowed"))),
     }
 }
 
@@ -255,7 +256,7 @@ mod dpapi {
                 CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
             };
             if ok == 0 || output.pbData.is_null() {
-                bail!("{} mit DPAPI fehlgeschlagen", if protect { "Verschlüsseln" } else { "Entschlüsseln" });
+                bail!(crate::trf!("{} mit DPAPI fehlgeschlagen", "{} with DPAPI failed", if protect { crate::tr!("Verschlüsseln", "Encrypting") } else { crate::tr!("Entschlüsseln", "Decrypting") }));
             }
             let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
             LocalFree(output.pbData as _);
@@ -265,7 +266,7 @@ mod dpapi {
 
     #[cfg(not(windows))]
     fn crypt(_data: &[u8], _protect: bool) -> Result<Vec<u8>> {
-        bail!("Die verschlüsselte Ablage gibt es nur unter Windows");
+        bail!(crate::tr!("Die verschlüsselte Ablage gibt es nur unter Windows", "The encrypted storage exists on Windows only"));
     }
 
     pub fn protect(data: &[u8]) -> Result<Vec<u8>> {

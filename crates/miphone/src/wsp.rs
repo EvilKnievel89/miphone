@@ -6,6 +6,7 @@
 //! carry a sequence number (`wspSeq`) that the client acknowledges, so the server can replay
 //! what was missed after a reconnect.
 
+use crate::{tr, trf};
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -151,7 +152,7 @@ impl Session<'_> {
         let frame: Value = match serde_json::from_str(text) {
             Ok(v) => v,
             // Frames may arrive URL-encoded.
-            Err(_) => serde_json::from_str(&percent_decode(text)).map_err(|_| anyhow!("Ereigniskanal: unlesbare Nachricht"))?,
+            Err(_) => serde_json::from_str(&percent_decode(text)).map_err(|_| anyhow!(tr!("Ereigniskanal: unlesbare Nachricht", "Event channel: unreadable message")))?,
         };
         let mut send = Vec::new();
         let mut events = Vec::new();
@@ -174,7 +175,7 @@ impl Session<'_> {
             Some("wsp") if frame.get("service").is_some() => {
                 let code = frame.pointer("/message/code").and_then(Value::as_str).unwrap_or("");
                 if code != "SUCCESS" && code != "PASSWORD_CHANGED" {
-                    bail!("Ereigniskanal: Anmeldung abgelehnt ({code})");
+                    bail!(trf!("Ereigniskanal: Anmeldung abgelehnt ({code})", "Event channel: login refused ({code})"));
                 }
                 if frame.get("WspCommand").and_then(Value::as_str) != Some("attached") {
                     // A new session on the server side: its numbering starts over.
@@ -268,7 +269,7 @@ pub async fn run(
     };
     let (mut ws, _) = tokio_tungstenite::connect_async_tls_with_config(url, None, true, connector)
         .await
-        .with_context(|| format!("Ereigniskanal: keine Verbindung zu {}:{PORT}", login.server))?;
+        .with_context(|| trf!("Ereigniskanal: keine Verbindung zu {}:{PORT}", "Event channel: no connection to {}:{PORT}", login.server))?;
     let own_id = account.presence_id.clone().unwrap_or_else(|| format!("{}@{}", login.user, login.server));
     let mut session = Session { login, account, own_id, watchlist, attached: false, highest_seq: 0, ack_pending: false };
     let mut ack_at: Option<Instant> = None;
@@ -279,9 +280,9 @@ pub async fn run(
             msg = ws.next() => {
                 let text = match msg {
                     Some(Ok(Message::Text(t))) => t.to_string(),
-                    Some(Ok(Message::Close(_))) | None => bail!("Ereigniskanal: vom Server geschlossen"),
+                    Some(Ok(Message::Close(_))) | None => bail!(tr!("Ereigniskanal: vom Server geschlossen", "Event channel: closed by the server")),
                     Some(Ok(_)) => continue, // ping/pong are answered by the library
-                    Some(Err(e)) => return Err(e).context("Ereigniskanal"),
+                    Some(Err(e)) => return Err(e).context(tr!("Ereigniskanal", "Event channel")),
                 };
                 let (send, reported) = session.on_frame(&text)?;
                 for frame in send {

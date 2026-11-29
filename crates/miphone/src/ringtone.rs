@@ -4,6 +4,7 @@
 //! Also the tones a telephone line makes while our call rings at the other end or the other
 //! end is busy. The telephone system only reports these states; the tone is made here.
 
+use crate::{tr, trf};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -20,11 +21,8 @@ use symphonia::core::io::{MediaSource, MediaSourceStream};
 
 use crate::media::device_name;
 
-/// The tones that come with the program, with the name shown to the user.
-pub const BUILTIN: [(&str, &[u8]); 2] = [
-    ("Klingelton 1", include_bytes!("../assets/ringtones/ringtone-030.mp3")),
-    ("Klingelton 2", include_bytes!("../assets/ringtones/ringtone-091.mp3")),
-];
+/// The tones that come with the program.
+pub const BUILTIN: [&[u8]; 2] = [include_bytes!("../assets/ringtones/ringtone-030.mp3"), include_bytes!("../assets/ringtones/ringtone-091.mp3")];
 
 /// File types offered when the user picks a tone of their own.
 pub const FILE_EXTENSIONS: [&str; 4] = ["mp3", "wav", "flac", "ogg"];
@@ -66,17 +64,17 @@ impl Tone {
     /// Name shown to the user: of the built-in tone, or the file name.
     pub fn label(&self) -> String {
         match self {
-            Tone::Builtin(index) => BUILTIN.get(*index).unwrap_or(&BUILTIN[0]).0.to_string(),
+            Tone::Builtin(index) => trf!("Klingelton {}", "Ringtone {}", index + 1),
             Tone::File(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned()),
         }
     }
 
     fn load(&self) -> Result<Sound> {
         match self {
-            Tone::Builtin(index) => decode(Box::new(Cursor::new(BUILTIN.get(*index).unwrap_or(&BUILTIN[0]).1)), Some("mp3")),
+            Tone::Builtin(index) => decode(Box::new(Cursor::new(*BUILTIN.get(*index).unwrap_or(&BUILTIN[0]))), Some("mp3")),
             Tone::File(path) => {
-                let file = std::fs::File::open(path).with_context(|| format!("{} kann nicht geöffnet werden", path.display()))?;
-                decode(Box::new(file), path.extension().and_then(|e| e.to_str())).with_context(|| format!("{} kann nicht abgespielt werden", path.display()))
+                let file = std::fs::File::open(path).with_context(|| trf!("{} kann nicht geöffnet werden", "{} cannot be opened", path.display()))?;
+                decode(Box::new(file), path.extension().and_then(|e| e.to_str())).with_context(|| trf!("{} kann nicht abgespielt werden", "{} cannot be played", path.display()))
             }
         }
     }
@@ -103,13 +101,13 @@ fn decode(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Sound
     let stream = MediaSourceStream::new(source, Default::default());
     let mut format = symphonia::default::get_probe()
         .probe(&hint, stream, Default::default(), Default::default())
-        .map_err(|e| anyhow!("unbekanntes Audioformat ({e})"))?;
-    let track = format.default_track(TrackType::Audio).ok_or_else(|| anyhow!("die Datei enthält keinen Ton"))?;
+        .map_err(|e| anyhow!(trf!("unbekanntes Audioformat ({e})", "unknown audio format ({e})")))?;
+    let track = format.default_track(TrackType::Audio).ok_or_else(|| anyhow!(tr!("die Datei enthält keinen Ton", "the file contains no sound")))?;
     let track_id = track.id;
-    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or_else(|| anyhow!("die Datei enthält keinen Ton"))?;
+    let params = track.codec_params.as_ref().and_then(|p| p.audio()).ok_or_else(|| anyhow!(tr!("die Datei enthält keinen Ton", "the file contains no sound")))?;
     let mut decoder = symphonia::default::get_codecs()
         .make_audio_decoder(params, &AudioDecoderOptions::default())
-        .map_err(|e| anyhow!("nicht unterstütztes Audioformat ({e})"))?;
+        .map_err(|e| anyhow!(trf!("nicht unterstütztes Audioformat ({e})", "unsupported audio format ({e})")))?;
 
     let mut sound = Sound { rate: 0, channels: 0, samples: Vec::new() };
     let mut chunk: Vec<f32> = Vec::new();
@@ -138,7 +136,7 @@ fn decode(source: Box<dyn MediaSource>, extension: Option<&str>) -> Result<Sound
         }
     }
     if sound.rate == 0 || sound.channels == 0 || sound.frames() == 0 {
-        bail!("die Datei enthält keinen Ton");
+        bail!(tr!("die Datei enthält keinen Ton", "the file contains no sound"));
     }
     Ok(sound)
 }
@@ -264,15 +262,15 @@ fn ring_thread(shared: Arc<Shared>, tone: Tone, outputs: Vec<String>) {
         Ok(sound) => sound,
         // A call must not go unheard because the user's file is gone or broken.
         Err(e) if tone != Tone::default() => {
-            report(format!("Klingelton: {e:#}. Es klingelt der Standardton."));
+            report(trf!("Klingelton: {e:#}. Es klingelt der Standardton.", "Ringtone: {e:#}. The standard tone rings instead."));
             match Tone::default().load() {
                 Ok(sound) => sound,
                 Err(_) => return,
             }
         }
-        Err(e) => return report(format!("Klingelton: {e:#}")),
+        Err(e) => return report(trf!("Klingelton: {e:#}", "Ringtone: {e:#}")),
     };
-    play(shared, sound, outputs, "Klingelton", None);
+    play(shared, sound, outputs, tr!("Klingelton", "Ringtone"), None);
 }
 
 /// Plays the sound in a loop on the devices of these names until told to stop or until
@@ -293,12 +291,12 @@ fn play(shared: Arc<Shared>, sound: Sound, outputs: Vec<String>, what: &str, lim
     for device in &devices {
         match open_stream(device, sound.clone(), shared.clone()) {
             Ok(stream) => streams.push(stream),
-            Err(e) => report(format!("{what} auf {}: {e:#}", device_name(device).unwrap_or_else(|| "Ausgabegerät".into()))),
+            Err(e) => report(trf!("{what} auf {}: {e:#}", "{what} on {}: {e:#}", device_name(device).unwrap_or_else(|| tr!("Ausgabegerät", "output device").into()))),
         }
     }
     if streams.is_empty() {
         if devices.is_empty() {
-            report(format!("{what}: kein Ausgabegerät gefunden"));
+            report(trf!("{what}: kein Ausgabegerät gefunden", "{what}: no output device found"));
         }
         return;
     }
@@ -317,7 +315,7 @@ fn open_stream(device: &cpal::Device, sound: Arc<Sound>, shared: Arc<Shared>) ->
         cpal::SampleFormat::F32 => build_stream::<f32>(device, &config, sound, shared)?,
         cpal::SampleFormat::I16 => build_stream::<i16>(device, &config, sound, shared)?,
         cpal::SampleFormat::U16 => build_stream::<u16>(device, &config, sound, shared)?,
-        other => bail!("nicht unterstütztes Ausgabeformat {other:?}"),
+        other => bail!(trf!("nicht unterstütztes Ausgabeformat {other:?}", "unsupported output format {other:?}")),
     };
     stream.play()?;
     Ok(stream)
@@ -342,7 +340,7 @@ where
                 position = (position + step) % sound.frames() as f64;
             }
         },
-        |e| eprintln!("Klingelton: {e}"),
+        |e| eprintln!("{}", trf!("Klingelton: {e}", "Ringtone: {e}")),
         None,
     )?;
     Ok(stream)
