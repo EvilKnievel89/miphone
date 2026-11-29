@@ -4,6 +4,7 @@
 //! Requests are authenticated with the user's own login (HTTP basic auth), like the
 //! MiCollab client does.
 
+use crate::{tr, trf};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -206,10 +207,10 @@ impl Client {
             .body(body.to_string())
             .send()
             .await
-            .with_context(|| format!("{name}: keine Verbindung zum MiCollab-Server"))?;
+            .with_context(|| trf!("{name}: keine Verbindung zum MiCollab-Server", "{name}: no connection to the MiCollab server"))?;
         let status = rsp.status().as_u16();
         if status == 401 {
-            bail!("{name}: Anmeldung am MiCollab-Server abgelehnt");
+            bail!(trf!("{name}: Anmeldung am MiCollab-Server abgelehnt", "{name}: the MiCollab server refused the login"));
         }
         let text = rsp.text().await?;
         parse_answer(name, status, &text)
@@ -220,7 +221,7 @@ impl Client {
         let contact_id = match result.get("contactID") {
             Some(Value::String(s)) if !s.is_empty() => s.clone(),
             Some(Value::Number(n)) => n.to_string(),
-            _ => bail!("GetAccountInfo: keine contactID in der Antwort"),
+            _ => bail!(tr!("GetAccountInfo: keine contactID in der Antwort", "GetAccountInfo: no contactID in the answer")),
         };
         let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string();
         Ok(Account { tenant: result.get("tenant").cloned().unwrap_or(Value::Null), contact_id, first_name: text("firstName"), last_name: text("lastName"), presence_id: Some(text("sipUserID")).filter(|id| !id.is_empty()) })
@@ -263,7 +264,7 @@ impl Client {
 
     pub async fn current_status(&self) -> Result<Status> {
         let result = self.rpc("GetCurrentStatus", json!({})).await?;
-        Status::parse(&result).ok_or_else(|| anyhow!("GetCurrentStatus: unerwartete Antwort"))
+        Status::parse(&result).ok_or_else(|| anyhow!(tr!("GetCurrentStatus: unerwartete Antwort", "GetCurrentStatus: unexpected answer")))
     }
 
     pub async fn set_status(&self, id: &Value) -> Result<()> {
@@ -284,12 +285,12 @@ fn parse_answer(name: &str, status: u16, text: &str) -> Result<Value> {
     if text.trim().is_empty() && (200..300).contains(&status) {
         return Ok(Value::Null);
     }
-    let answer: Value = serde_json::from_str(text).map_err(|_| anyhow!("{name}: Antwort (Status {status}) ist kein JSON"))?;
+    let answer: Value = serde_json::from_str(text).map_err(|_| anyhow!(trf!("{name}: Antwort (Status {status}) ist kein JSON", "{name}: the answer (status {status}) is not JSON")))?;
     if let Some(err) = find_key(&answer, "apperror").or_else(|| find_key(&answer, "servererror")) {
-        bail!("{name}: der MiCollab-Server meldet einen Fehler: {err}");
+        bail!(trf!("{name}: der MiCollab-Server meldet einen Fehler: {err}", "{name}: the MiCollab server reports an error: {err}"));
     }
     if answer.get("status").and_then(Value::as_str) == Some("Login failed") {
-        bail!("{name}: Anmeldung am MiCollab-Server fehlgeschlagen");
+        bail!(trf!("{name}: Anmeldung am MiCollab-Server fehlgeschlagen", "{name}: the login to the MiCollab server failed"));
     }
     Ok(answer.get("result").cloned().unwrap_or(Value::Null))
 }

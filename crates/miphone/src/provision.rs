@@ -10,6 +10,7 @@
 //! Steps 3 and 4 answer with an encrypted body on current servers; the key is derived from
 //! values of the exchange itself (path, `Date` header, bearer token and a nonce).
 
+use crate::{tr, trf};
 use aes::cipher::{BlockCipherDecrypt, KeyInit};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
@@ -145,7 +146,7 @@ struct Answer {
 impl Answer {
     fn require_json(self, what: &str) -> Result<Answer> {
         match &self.error_text {
-            Some(text) => bail!("{what}: Antwort (Status {}) ist kein JSON. Text der Antwort: {text}", self.status),
+            Some(text) => bail!(trf!("{what}: Antwort (Status {}) ist kein JSON. Text der Antwort: {text}", "{what}: the answer (status {}) is not JSON. Text of the answer: {text}", self.status)),
             None => Ok(self),
         }
     }
@@ -161,12 +162,12 @@ impl Http<'_> {
             Auth::Basic(user, password) => req.basic_auth(user, Some(password)),
             Auth::Bearer(token) => req.bearer_auth(token),
         };
-        let rsp = req.send().await.with_context(|| format!("Anfrage an {url}"))?;
+        let rsp = req.send().await.with_context(|| trf!("Anfrage an {url}", "Request to {url}"))?;
         let status = rsp.status().as_u16();
         let date = rsp.headers().get("date").and_then(|d| d.to_str().ok()).unwrap_or("").to_string();
         let text = rsp.text().await?;
         if status == 401 {
-            bail!("Anmeldung am MiCollab-Server abgelehnt (401). Benutzername und Kennwort pruefen.");
+            bail!(tr!("Anmeldung am MiCollab-Server abgelehnt (401). Benutzername und Kennwort pruefen.", "The MiCollab server refused the login (401). Check user name and password."));
         }
         if self.verbose {
             eprintln!("  -> Status {status}");
@@ -206,28 +207,28 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
         .body(r#"{"class":"com.mitel.ucs.ws.model.GetAccountInfo","method":"getAccountInfo","req":{}}"#)
         .send()
         .await
-        .with_context(|| format!("Verbindung zum MiCollab-Server {}", cfg.server))?;
+        .with_context(|| trf!("Verbindung zum MiCollab-Server {}", "Connection to the MiCollab server {}", cfg.server))?;
     if rsp.status().as_u16() == 401 {
-        bail!("Anmeldung am MiCollab-Server abgelehnt (401). Benutzername und Kennwort pruefen.");
+        bail!(tr!("Anmeldung am MiCollab-Server abgelehnt (401). Benutzername und Kennwort pruefen.", "The MiCollab server refused the login (401). Check user name and password."));
     }
     let status = rsp.status();
     let text = rsp.text().await?;
     // Some servers answer URL-encoded.
     let text = if text.starts_with('%') { percent_decode(&text) } else { text };
-    let account: Value = serde_json::from_str(&text).with_context(|| format!("GetAccountInfo (Status {status}) lieferte kein JSON"))?;
+    let account: Value = serde_json::from_str(&text).with_context(|| trf!("GetAccountInfo (Status {status}) lieferte kein JSON", "GetAccountInfo (status {status}) did not return JSON"))?;
     if let Some(err) = find_key(&account, "apperror").or_else(|| find_key(&account, "servererror")) {
-        bail!("MiCollab-Server meldet einen Fehler: {err}");
+        bail!(trf!("MiCollab-Server meldet einen Fehler: {err}", "The MiCollab server reports an error: {err}"));
     }
     if find_key(&account, "status").and_then(Value::as_str) == Some("Login failed") {
-        bail!("Anmeldung am MiCollab-Server fehlgeschlagen. Benutzername und Kennwort pruefen.");
+        bail!(tr!("Anmeldung am MiCollab-Server fehlgeschlagen. Benutzername und Kennwort pruefen.", "The login to the MiCollab server failed. Check user name and password."));
     }
     if verbose {
-        eprintln!("Konto-Felder: {}", key_paths(&account).join(", "));
+        eprintln!("{}", trf!("Konto-Felder: {}", "Account fields: {}", key_paths(&account).join(", ")));
     }
     let contact_id = find_key(&account, "contactID")
         .map(scalar)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("GetAccountInfo enthaelt keine contactID (Felder: {})", key_paths(&account).join(", ")))?;
+        .ok_or_else(|| anyhow!(trf!("GetAccountInfo enthaelt keine contactID (Felder: {})", "GetAccountInfo contains no contactID (fields: {})", key_paths(&account).join(", "))))?;
 
     // 2. deployment token. The login name in the path must be the one the server knows the
     // account by, which is not necessarily what the user typed; try the known spellings.
@@ -241,13 +242,13 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
     }
     if verbose {
         let flags = find_key(&account, "enableSelfDeploymentFlags").map(scalar).unwrap_or_else(|| "(fehlt)".into());
-        eprintln!("Selbstbereitstellung laut Konto (enableSelfDeploymentFlags): {flags}");
+        eprintln!("{}", trf!("Selbstbereitstellung laut Konto (enableSelfDeploymentFlags): {flags}", "Self-deployment according to the account (enableSelfDeploymentFlags): {flags}"));
     }
     let mut links = Value::Null;
     let mut failure = String::new();
     for (source, login) in &logins {
         if verbose {
-            eprintln!("Anmeldename aus {source}");
+            eprintln!("{}", trf!("Anmeldename aus {source}", "Login name from {source}"));
         }
         let url = format!("https://{}/mdpapi/v1/getLink/{}/{}", cfg.server, url_encode(login), url_encode(&contact_id));
         let answer = http.get(&url, Auth::Basic(login, password)).await?;
@@ -260,16 +261,16 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
         }
     }
     if links.is_null() {
-        bail!("Der Server liefert keinen Bereitstellungslink ({} Anmeldenamen versucht). Letzte Antwort: {failure}", logins.len());
+        bail!(trf!("Der Server liefert keinen Bereitstellungslink ({} Anmeldenamen versucht). Letzte Antwort: {failure}", "The server returns no deployment link ({} login names tried). Last answer: {failure}", logins.len()));
     }
     if let Some(e) = links.get("error") {
-        bail!("Der Server stellt keine Bereitstellungsdaten aus: {e}");
+        bail!(trf!("Der Server stellt keine Bereitstellungsdaten aus: {e}", "The server does not issue deployment data: {e}"));
     }
-    let links = links.as_array().filter(|a| !a.is_empty()).ok_or_else(|| anyhow!("Keine Bereitstellung fuer dieses Konto vorhanden"))?;
+    let links = links.as_array().filter(|a| !a.is_empty()).ok_or_else(|| anyhow!(tr!("Keine Bereitstellung fuer dieses Konto vorhanden", "There is no deployment for this account")))?;
     let dn_of = |l: &Value| l.get("dn").map(scalar).unwrap_or_default();
     let link = match &http.cfg.number {
         Some(n) => links.iter().find(|l| &dn_of(l) == n).ok_or_else(|| {
-            anyhow!("Keine Bereitstellung fuer Nummer {n}; vorhanden: {}", links.iter().map(dn_of).collect::<Vec<_>>().join(", "))
+            anyhow!(trf!("Keine Bereitstellung fuer Nummer {n}; vorhanden: {}", "No deployment for number {n}; there are: {}", links.iter().map(dn_of).collect::<Vec<_>>().join(", ")))
         })?,
         None if links.len() == 1 => &links[0],
         None => {
@@ -291,7 +292,7 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
             let choices = label_choices(&numbers, &destinations.unwrap_or(Value::Null));
             if verbose {
                 for c in &choices {
-                    eprintln!("Bereitstellung {} ({}){}", c.number, c.label, if c.softphone { " - Softphone" } else { "" });
+                    eprintln!("{}", trf!("Bereitstellung {} ({}){}", "Deployment {} ({}){}", c.number, c.label, if c.softphone { " - Softphone" } else { "" }));
                 }
             }
             return Err(anyhow::Error::new(MultipleDeployments(choices)));
@@ -299,7 +300,7 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
     };
     let number = Some(dn_of(link)).filter(|d| !d.is_empty());
     let link_url = link.get("link").and_then(Value::as_str).unwrap_or("");
-    let (deploy_host, token) = parse_deploy_link(link_url).ok_or_else(|| anyhow!("Unerwartetes Format des Bereitstellungslinks"))?;
+    let (deploy_host, token) = parse_deploy_link(link_url).ok_or_else(|| anyhow!(tr!("Unerwartetes Format des Bereitstellungslinks", "Unexpected format of the deployment link")))?;
 
     // 3. config token and config server
     let base = format!("https://{deploy_host}/mdpapi/v1/getTokenAndUrl");
@@ -318,7 +319,7 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
     let config_token = info.get("configtoken").and_then(Value::as_str);
     let config_url = info.get("url").and_then(Value::as_str);
     let (Some(config_token), Some(config_url)) = (config_token, config_url) else {
-        bail!("Kein Konfigurations-Token erhalten (Status {}, Felder: {})", answer.status, key_paths(&info).join(", "));
+        bail!(trf!("Kein Konfigurations-Token erhalten (Status {}, Felder: {})", "Received no configuration token (status {}, fields: {})", answer.status, key_paths(&info).join(", ")));
     };
     let config_host = config_url.split("://").last().unwrap_or(config_url).split('/').next().unwrap_or("");
 
@@ -333,10 +334,10 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
     }
     let profile = profile.unwrap_or(Value::Null);
     if let Some(e) = profile.get("error") {
-        bail!("Der Konfigurationsserver lehnt ab: {e}");
+        bail!(trf!("Der Konfigurationsserver lehnt ab: {e}", "The configuration server refuses: {e}"));
     }
     if verbose {
-        eprintln!("Profil-Felder: {}", key_paths(&profile).join(", "));
+        eprintln!("{}", trf!("Profil-Felder: {}", "Profile fields: {}", key_paths(&profile).join(", ")));
     }
     let mut p = extract(&profile, cfg.teleworker)?;
     p.number = number;
@@ -429,29 +430,29 @@ fn extract(profile: &Value, teleworker: Option<bool>) -> Result<Profile> {
     let truthy = |v: Option<String>| v.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let softphone = get("general", "use_softphone");
     if softphone.is_some() && !truthy(softphone) {
-        bail!("Im Profil ist das Softphone nicht aktiviert (general.use_softphone).");
+        bail!(tr!("Im Profil ist das Softphone nicht aktiviert (general.use_softphone).", "The softphone is not enabled in the profile (general.use_softphone)."));
     }
     let account = |section: &str| -> Result<Account> {
-        let what = if section == "teleworker" { "Teleworker-Konto (MBG)" } else { "Konto an der Telefonanlage" };
+        let what = if section == "teleworker" { tr!("Teleworker-Konto (MBG)", "teleworker account (MBG)") } else { tr!("Konto an der Telefonanlage", "account at the PBX") };
         let (Some(server), Some(user), Some(password)) =
             (get(section, "sip_proxy_ip"), get(section, "sip_user_name"), get(section, "sip_password"))
         else {
             let names: Vec<&str> = flat.iter().map(|(p, _)| p.as_str()).filter(|p| p.split('.').any(|s| s == section)).collect();
-            bail!("Das {what} ist im Profil nicht vollstaendig (vorhandene Felder: {})", names.join(", "));
+            bail!(trf!("Das {what} ist im Profil nicht vollstaendig (vorhandene Felder: {})", "The {what} is not complete in the profile (fields there: {})", names.join(", ")));
         };
         let transport = get(section, "sip_transport_protocol").unwrap_or_else(|| "TLS".into());
         if !transport.eq_ignore_ascii_case("tls") {
-            bail!("Das {what} verlangt den Transport {transport}; unterstuetzt wird nur TLS.");
+            bail!(trf!("Das {what} verlangt den Transport {transport}; unterstuetzt wird nur TLS.", "The {what} demands the transport {transport}; only TLS is supported."));
         }
         if get(section, "sip_srtp_mode").is_some_and(|m| m.eq_ignore_ascii_case("mandatory")) {
-            bail!("Das {what} verlangt SRTP; das wird noch nicht unterstuetzt.");
+            bail!(trf!("Das {what} verlangt SRTP; das wird noch nicht unterstuetzt.", "The {what} demands SRTP; that is not supported yet."));
         }
         // No port means 5060 to the Mitel client; port 0 means "look the server up via DNS SRV"
         // and is kept as it is.
         let port_of = |key: &str| -> Result<u16> {
             match get(section, key) {
                 None => Ok(5060),
-                Some(p) => p.trim().parse::<u16>().map_err(|_| anyhow::anyhow!("Das {what} nennt einen ungueltigen Port ({key}).")),
+                Some(p) => p.trim().parse::<u16>().map_err(|_| anyhow::anyhow!(trf!("Das {what} nennt einen ungueltigen Port ({key}).", "The {what} names an invalid port ({key})."))),
             }
         };
         let outbound_proxy = match get(section, "sip_outbound_proxy") {
@@ -469,10 +470,17 @@ fn extract(profile: &Value, teleworker: Option<bool>) -> Result<Profile> {
     let (chosen, alternative) = if use_teleworker { ("teleworker", "pbx") } else { ("pbx", "teleworker") };
     let other = if selectable { account(alternative).ok() } else { None };
     let account = account(chosen).map_err(|e| match &other {
-        Some(_) => e.context(format!(
-            "Das Profil sieht {} vor. Das andere Konto ist vorhanden: \"Teleworker verwenden\" umschalten (micollab.teleworker).",
-            if use_teleworker { "die Anmeldung als Teleworker" } else { "die Anmeldung direkt an der Telefonanlage" }
-        )),
+        Some(_) => e.context(if use_teleworker {
+            tr!(
+                "Das Profil sieht die Anmeldung als Teleworker vor. Das andere Konto ist vorhanden: \"Teleworker verwenden\" umschalten (micollab.teleworker).",
+                "The profile provides for signing in as teleworker. The other account is there: switch \"Use teleworker\" (micollab.teleworker)."
+            )
+        } else {
+            tr!(
+                "Das Profil sieht die Anmeldung direkt an der Telefonanlage vor. Das andere Konto ist vorhanden: \"Teleworker verwenden\" umschalten (micollab.teleworker).",
+                "The profile provides for signing in directly at the PBX. The other account is there: switch \"Use teleworker\" (micollab.teleworker)."
+            )
+        }),
         None => e,
     })?;
     Ok(Profile { account, teleworker: use_teleworker, other, number: None, acd: truthy(get("general", "is_acd")) })

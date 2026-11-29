@@ -1,9 +1,11 @@
 use anyhow::Result;
 use miphone::ua::{Command, Event};
-use miphone::{config, media, provision, ua};
+use miphone::{config, lang, media, provision, tr, trf, ua};
 use tokio::sync::mpsc;
 
-const HELP: &str = "Befehle:
+fn help() -> &'static str {
+    tr!(
+        "Befehle:
   call <nummer>   Anruf aufbauen
   answer          eingehenden Anruf annehmen
   hangup          auflegen / abweisen / Aufbau abbrechen
@@ -11,7 +13,18 @@ const HELP: &str = "Befehle:
   transfer <nr>   Gespraech an eine Nummer vermitteln
   dtmf <ziffern>  Tonwahl im Gespraech senden
   mute | unmute   Mikrofon stumm schalten
-  quit            abmelden und beenden";
+  quit            abmelden und beenden",
+        "Commands:
+  call <number>   place a call
+  answer          take an incoming call
+  hangup          hang up / reject / stop dialling
+  hold | resume   put the call on hold / resume it
+  transfer <no>   transfer the call to a number
+  dtmf <digits>   send DTMF tones in the call
+  mute | unmute   mute the microphone
+  quit            sign off and exit"
+    )
+}
 
 fn parse_command(line: &str) -> Option<Command> {
     let line = line.trim();
@@ -34,17 +47,25 @@ fn parse_command(line: &str) -> Option<Command> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    lang::init();
     let mut config_path = "config.toml".to_string();
     let mut verbose = false;
     let mut provision_only = false;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
-            "-c" | "--config" => config_path = args.next().ok_or_else(|| anyhow::anyhow!("--config braucht einen Pfad"))?,
+            "-c" | "--config" => config_path = args.next().ok_or_else(|| anyhow::anyhow!(tr!("--config braucht einen Pfad", "--config needs a path")))?,
             "-v" | "--verbose" => verbose = true,
             "--provision-only" => provision_only = true,
             _ => {
-                println!("miphone [--config <datei>] [--verbose] [--provision-only]\n\n  --provision-only  nur das SIP-Konto vom MiCollab-Server abrufen und anzeigen, nicht registrieren\n\n{HELP}");
+                println!(
+                    "{}\n\n{}",
+                    tr!(
+                        "miphone [--config <datei>] [--verbose] [--provision-only]\n\n  --provision-only  nur das SIP-Konto vom MiCollab-Server abrufen und anzeigen, nicht registrieren",
+                        "miphone [--config <file>] [--verbose] [--provision-only]\n\n  --provision-only  only fetch the SIP account from the MiCollab server and show it, do not register"
+                    ),
+                    help()
+                );
                 return Ok(());
             }
         }
@@ -56,21 +77,22 @@ async fn main() -> Result<()> {
         // The MiCollab password is only held in memory for the download.
         let login = match std::env::var("MIPHONE_MICOLLAB_PASSWORD") {
             Ok(p) if !p.is_empty() => p,
-            _ => rpassword::prompt_password(format!("Kennwort fuer {} am MiCollab-Server {}: ", mc.user, mc.server))?,
+            _ => rpassword::prompt_password(trf!("Kennwort fuer {} am MiCollab-Server {}: ", "Password for {} at the MiCollab server {}: ", mc.user, mc.server))?,
         };
-        println!("Rufe Bereitstellung von {} ab ...", mc.server);
+        println!("{}", trf!("Rufe Bereitstellung von {} ab ...", "Fetching the deployment from {} ...", mc.server));
         let profile = provision::fetch(mc, &login, verbose).await?;
         println!(
-            "SIP-Konto: {} an {}:{}{} ({}{}{}{})",
+            "{}: {} @ {}:{}{} ({}{}{}{})",
+            tr!("SIP-Konto", "SIP account"),
             profile.account.user,
             profile.account.server,
             profile.account.port,
-            profile.account.outbound_proxy.as_ref().map(|(host, port)| format!(" ueber {host}:{port}")).unwrap_or_default(),
-            if profile.teleworker { "Teleworker, ueber MBG" } else { "direkt an der Anlage" },
-            if profile.acd { ", ACD-Agent" } else { "" },
-            profile.number.as_ref().map(|n| format!(", Nummer {n}")).unwrap_or_default(),
+            profile.account.outbound_proxy.as_ref().map(|(host, port)| trf!(" ueber {host}:{port}", " via {host}:{port}")).unwrap_or_default(),
+            if profile.teleworker { tr!("Teleworker, ueber MBG", "teleworker, via MBG") } else { tr!("direkt an der Anlage", "directly at the PBX") },
+            if profile.acd { tr!(", ACD-Agent", ", ACD agent") } else { "" },
+            profile.number.as_ref().map(|n| trf!(", Nummer {n}", ", number {n}")).unwrap_or_default(),
             match &profile.other {
-                Some(other) => format!("; umschaltbar mit micollab.teleworker = {} auf {}", !profile.teleworker, other.server),
+                Some(other) => trf!("; umschaltbar mit micollab.teleworker = {} auf {}", "; micollab.teleworker = {} switches to {}", !profile.teleworker, other.server),
                 None => String::new(),
             }
         );
@@ -92,13 +114,13 @@ async fn main() -> Result<()> {
         password = password.or(Some(account.password));
     }
     if provision_only {
-        println!("SIP-Kennwort erhalten: {}", if password.is_some() { "ja" } else { "nein" });
+        println!("{}", trf!("SIP-Kennwort erhalten: {}", "Received a SIP password: {}", if password.is_some() { tr!("ja", "yes") } else { tr!("nein", "no") }));
         return Ok(());
     }
     let password = password
-        .ok_or_else(|| anyhow::anyhow!("Kein SIP-Kennwort: [micollab] angeben, sip.password setzen oder MIPHONE_SIP_PASSWORD verwenden"))?;
+        .ok_or_else(|| anyhow::anyhow!(tr!("Kein SIP-Kennwort: [micollab] angeben, sip.password setzen oder MIPHONE_SIP_PASSWORD verwenden", "No SIP password: give [micollab], set sip.password or use MIPHONE_SIP_PASSWORD")))?;
     if cfg.server.is_empty() || cfg.user.is_empty() {
-        anyhow::bail!("SIP-Server und SIP-Benutzer sind nicht bekannt");
+        anyhow::bail!(tr!("SIP-Server und SIP-Benutzer sind nicht bekannt", "SIP server and SIP user are not known"));
     }
     let (tx, mut rx) = mpsc::channel::<Command>(16);
     std::thread::spawn(move || {
@@ -113,13 +135,13 @@ async fn main() -> Result<()> {
                         break;
                     }
                 }
-                None => println!("{HELP}"),
+                None => println!("{}", help()),
             }
         }
         // End of input: tx is dropped here, which ends the program like `quit`.
     });
 
-    println!("{HELP}\n");
+    println!("{}\n", help());
     let (events, mut log) = mpsc::unbounded_channel();
     tokio::spawn(async move {
         while let Some(event) = log.recv().await {
@@ -133,7 +155,7 @@ async fn main() -> Result<()> {
         match ua::run(&cfg, &password, verbose, Some(audio.clone()), &events, &mut rx).await {
             Ok(()) => return Ok(()),
             Err(e) => {
-                eprintln!("Verbindung verloren: {e:#}. Neuer Versuch in 5 s.");
+                eprintln!("{}", trf!("Verbindung verloren: {e:#}. Neuer Versuch in 5 s.", "Connection lost: {e:#}. Next attempt in 5 s."));
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             }
         }

@@ -8,7 +8,8 @@ This is an independent project. It is not affiliated with, endorsed by or suppor
 Mitel. "Mitel" and "MiCollab" are trademarks of their owner. The program contains no code or
 assets from the original client; it talks to the server over the same network protocols.
 
-Windows only. The user interface is in German.
+Windows only. The user interface is in German on a German Windows and in English on every
+other; it follows the display language of Windows.
 
 ## What it does
 

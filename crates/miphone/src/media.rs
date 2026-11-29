@@ -4,6 +4,7 @@
 //! every 20 ms and one receiving. The buffers between sound card and network hold mono
 //! samples at the codec's rate: 8 kHz for G.711, 16 kHz for G.722 and Opus.
 
+use crate::{tr, trf};
 use nanoaudio_g722::{G722_SAMPLE_RATE, G722BitRate, G722Decoder, G722Encoder};
 use nnnoiseless::DenoiseState;
 use std::collections::VecDeque;
@@ -373,14 +374,14 @@ fn audio_thread(sh: Arc<Shared>, settings: AudioSettings) {
     let output = match open_output(&host, sh.clone(), devices.output.as_deref()) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("Audioausgabe nicht verfuegbar: {e}");
+            eprintln!("{}", trf!("Audioausgabe nicht verfuegbar: {e}", "Audio output not available: {e}"));
             None
         }
     };
     let input = match open_input(&host, sh.clone(), devices.input.as_deref(), settings) {
         Ok(s) => Some(s),
         Err(e) => {
-            eprintln!("Mikrofon nicht verfuegbar: {e}");
+            eprintln!("{}", trf!("Mikrofon nicht verfuegbar: {e}", "Microphone not available: {e}"));
             None
         }
     };
@@ -394,7 +395,7 @@ fn audio_thread(sh: Arc<Shared>, settings: AudioSettings) {
 fn open_output(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>) -> anyhow::Result<cpal::Stream> {
     // A chosen device that has disappeared (unplugged headset) falls back to the default.
     let chosen = name.and_then(|n| host.output_devices().ok()?.find(|d| device_name(d).as_deref() == Some(n)));
-    let device = chosen.or_else(|| host.default_output_device()).ok_or_else(|| anyhow::anyhow!("kein Ausgabegeraet"))?;
+    let device = chosen.or_else(|| host.default_output_device()).ok_or_else(|| anyhow::anyhow!(tr!("kein Ausgabegeraet", "no output device")))?;
     let supported = device.default_output_config()?;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -402,7 +403,7 @@ fn open_output(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>) -> anyhow
         cpal::SampleFormat::F32 => build_output::<f32>(&device, &config, sh)?,
         cpal::SampleFormat::I16 => build_output::<i16>(&device, &config, sh)?,
         cpal::SampleFormat::U16 => build_output::<u16>(&device, &config, sh)?,
-        other => anyhow::bail!("nicht unterstuetztes Ausgabeformat {other:?}"),
+        other => anyhow::bail!(trf!("nicht unterstuetztes Ausgabeformat {other:?}", "unsupported output format {other:?}")),
     };
     stream.play()?;
     Ok(stream)
@@ -410,7 +411,7 @@ fn open_output(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>) -> anyhow
 
 fn open_input(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>, settings: AudioSettings) -> anyhow::Result<cpal::Stream> {
     let chosen = name.and_then(|n| host.input_devices().ok()?.find(|d| device_name(d).as_deref() == Some(n)));
-    let device = chosen.or_else(|| host.default_input_device()).ok_or_else(|| anyhow::anyhow!("kein Eingabegeraet"))?;
+    let device = chosen.or_else(|| host.default_input_device()).ok_or_else(|| anyhow::anyhow!(tr!("kein Eingabegeraet", "no input device")))?;
     let supported = device.default_input_config()?;
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
@@ -418,7 +419,7 @@ fn open_input(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>, settings: 
         cpal::SampleFormat::F32 => build_input::<f32>(&device, &config, sh, settings)?,
         cpal::SampleFormat::I16 => build_input::<i16>(&device, &config, sh, settings)?,
         cpal::SampleFormat::U16 => build_input::<u16>(&device, &config, sh, settings)?,
-        other => anyhow::bail!("nicht unterstuetztes Eingabeformat {other:?}"),
+        other => anyhow::bail!(trf!("nicht unterstuetztes Eingabeformat {other:?}", "unsupported input format {other:?}")),
     };
     stream.play()?;
     Ok(stream)
@@ -558,7 +559,7 @@ where
                 }
             }
         },
-        |e| eprintln!("Audioausgabe: {e}"),
+        |e| eprintln!("{}", trf!("Audioausgabe: {e}", "Audio output: {e}")),
         None,
     )?;
     Ok(stream)
@@ -654,7 +655,7 @@ where
                 capture.feed(f32::from_sample(frame[0]), rate, suppress_noise, &mut cap);
             }
         },
-        |e| eprintln!("Mikrofon: {e}"),
+        |e| eprintln!("{}", trf!("Mikrofon: {e}", "Microphone: {e}")),
         None,
     )?;
     Ok(stream)
