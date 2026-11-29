@@ -766,7 +766,10 @@ fn external_badge(ui: &egui::Ui, avatar: egui::Rect) {
     let painter = ui.painter();
     painter.circle_filled(centre, size * 0.22, ui.visuals().panel_fill);
     let font = egui::FontId::new(size * 0.44, ICON_PUBLIC.font_family());
-    painter.text(centre, egui::Align2::CENTER_CENTER, ICON_PUBLIC.codepoint, font, ui.visuals().text_color());
+    let globe = painter.layout_no_wrap(ICON_PUBLIC.codepoint.to_string(), font, ui.visuals().text_color());
+    // Placed by what is drawn of the glyph: the line it stands in is not centred on it.
+    let corner = centre - globe.mesh_bounds.center().to_vec2();
+    painter.galley(corner, globe, ui.visuals().text_color());
 }
 
 /// How many calls of the stored history are shown.
