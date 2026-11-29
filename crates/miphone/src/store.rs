@@ -8,6 +8,7 @@
 //! * `settings.dat` - the settings, one encrypted JSON document.
 //! * `contacts.dat` - the corporate directory as last loaded from the server, one encrypted
 //!   JSON document.
+//! * `carddav.dat` - the phone book as last loaded from a CardDAV server, in the same form.
 //! * `history.db` - the call history, an SQLite database in which each row holds one
 //!   encrypted call record. Only the number of calls and the order they were made in are
 //!   visible without decryption. The contacts the user created are kept in the same
@@ -147,6 +148,23 @@ impl Store {
         let tmp = self.dir.join("contacts.tmp");
         std::fs::write(&tmp, blob)?;
         std::fs::rename(&tmp, self.dir.join("contacts.dat")).context(tr!("Verzeichnis kann nicht gespeichert werden", "The directory cannot be saved"))?;
+        Ok(())
+    }
+
+    /// The cached CardDAV phone book; its `owner` is the address it was loaded from.
+    pub fn load_phone_book(&self) -> DirectoryCache {
+        std::fs::read(self.dir.join("carddav.dat"))
+            .ok()
+            .and_then(|blob| dpapi::unprotect(&blob).ok())
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_phone_book(&self, phone_book: &DirectoryCache) -> Result<()> {
+        let blob = dpapi::protect(&serde_json::to_vec(phone_book)?)?;
+        let tmp = self.dir.join("carddav.tmp");
+        std::fs::write(&tmp, blob)?;
+        std::fs::rename(&tmp, self.dir.join("carddav.dat")).context(tr!("Telefonbuch kann nicht gespeichert werden", "The phone book cannot be saved"))?;
         Ok(())
     }
 

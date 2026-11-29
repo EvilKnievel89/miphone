@@ -17,6 +17,7 @@ use egui_material_icons::icons::{
     ICON_REFRESH, ICON_SETTINGS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
+use miphone::carddav;
 use miphone::config::{MicollabConfig, SipConfig};
 use miphone::lang;
 use miphone::headset::{self, Button, CallLights, Headset};
@@ -58,7 +59,22 @@ fn profile_argument() -> Option<String> {
 }
 
 fn profile_in(args: impl Iterator<Item = String>) -> Option<String> {
-    args.into_iter().find_map(|a| a.strip_prefix("--profile:").or_else(|| a.strip_prefix("--profile=")).map(|name| name.trim().to_string()))
+    argument_in(args, "--profile")
+}
+
+/// The address of a CardDAV phone book named on the command line with `--carddav:<url>`.
+/// Its contacts are loaded at every start and found by the search in the company contacts.
+fn carddav_argument() -> Option<String> {
+    carddav_in(std::env::args().skip(1))
+}
+
+fn carddav_in(args: impl Iterator<Item = String>) -> Option<String> {
+    argument_in(args, "--carddav").map(|url| url.trim_matches('"').to_string()).filter(|url| !url.is_empty())
+}
+
+/// The value of the first argument written as `<name>:<value>` or `<name>=<value>`.
+fn argument_in(args: impl Iterator<Item = String>, name: &str) -> Option<String> {
+    args.into_iter().find_map(|a| a.strip_prefix(name).and_then(|rest| rest.strip_prefix([':', '='])).map(|value| value.trim().to_string()))
 }
 
 /// Everything (texts, icons, spacing) is drawn this much larger than egui's default size.
@@ -626,6 +642,11 @@ struct App {
     directory_loading: bool,
     /// The contacts the user created, sorted by name.
     own_contacts: Vec<Contact>,
+    /// The contacts of the CardDAV phone book, sorted by name. They are not listed; a
+    /// search in the company contacts finds them.
+    phone_book: Vec<Contact>,
+    /// The phone book as downloaded in the background, or why that failed.
+    phone_book_results: (std_mpsc::Sender<Result<Vec<Contact>, String>>, std_mpsc::Receiver<Result<Vec<Contact>, String>>),
     contact_tab: ContactTab,
     /// The form shown in place of the contact list while a contact is created or changed.
     contact_form: Option<ContactForm>,
@@ -854,6 +875,8 @@ impl App {
             directory_timestamp: serde_json::Value::Null,
             directory_loading: false,
             own_contacts: Vec::new(),
+            phone_book: Vec::new(),
+            phone_book_results: std_mpsc::channel(),
             contact_tab: ContactTab::Company,
             contact_form: None,
             save_offer: None,
@@ -870,7 +893,10 @@ impl App {
         // and without any network connection, for working on the layout.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
             Some(demo) => app.enter_demo(demo.trim_start_matches('=')),
-            None => app.restore(&cc.egui_ctx),
+            None => {
+                app.restore(&cc.egui_ctx);
+                app.load_phone_book(&cc.egui_ctx);
+            }
         }
         app
     }
@@ -915,6 +941,36 @@ impl App {
                 self.login.password = password;
                 self.start_login(ctx);
             }
+        }
+    }
+
+    /// Starts with the phone book as last downloaded and downloads it anew in the background.
+    fn load_phone_book(&mut self, ctx: &egui::Context) {
+        let Some(url) = carddav_argument() else { return };
+        let cache = self.store.as_ref().map(Store::load_phone_book).filter(|cache| cache.owner == url).unwrap_or_default();
+        self.set_phone_book(cache.contacts);
+        let (tx, ctx) = (self.phone_book_results.0.clone(), ctx.clone());
+        self.runtime.spawn(async move {
+            let _ = tx.send(carddav::fetch(&url).await.map_err(|e| format!("{e:#}")));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Takes in the phone book when its download is through and stores it encrypted.
+    fn update_phone_book(&mut self) {
+        let Ok(result) = self.phone_book_results.1.try_recv() else { return };
+        match result {
+            Ok(contacts) => {
+                self.set_phone_book(contacts);
+                self.status_line = trf!("Telefonbuch geladen: {} Kontakte.", "Phone book loaded: {} contacts.", self.phone_book.len());
+                self.ensure_store();
+                let cache = DirectoryCache { owner: carddav_argument().unwrap_or_default(), timestamp: serde_json::Value::Null, contacts: self.phone_book.clone() };
+                if let Some(Err(e)) = self.store.as_ref().map(|s| s.save_phone_book(&cache)) {
+                    self.status_line = trf!("Telefonbuch konnte nicht gespeichert werden: {e:#}", "The phone book could not be saved: {e:#}");
+                }
+            }
+            // What was loaded the last time stays in use.
+            Err(error) => self.status_line = error,
         }
     }
 
@@ -1197,12 +1253,20 @@ impl App {
         self.rebuild_names();
     }
 
-    /// Rebuilds the lookup of names by number. For a number in both lists the user's own
-    /// contact names it.
+    /// Replaces the phone book, keeping it sorted and the number lookup up to date.
+    fn set_phone_book(&mut self, mut contacts: Vec<Contact>) {
+        sort_contacts(&mut contacts, self.last_name_first);
+        self.phone_book = contacts;
+        self.rebuild_names();
+    }
+
+    /// Rebuilds the lookup of names by number. A number in several lists is named by the
+    /// user's own contact, then by the directory, then by the phone book.
     fn rebuild_names(&mut self) {
         self.names_by_number = self
-            .contacts
+            .phone_book
             .iter()
+            .chain(&self.contacts)
             .chain(&self.own_contacts)
             .filter(|c| !c.name().is_empty())
             .flat_map(|c| c.phones.iter().map(|p| (number_key(&p.number), c.name())))
@@ -2159,7 +2223,11 @@ impl App {
             .filter(|(_, c)| members.is_none_or(|m| m.contains(&c.id)) && contact_matches(c, &needle))
             .map(|(index, _)| index)
             .collect();
-        if matching.is_empty() {
+        // The phone book is not listed: only a search in all company contacts brings up its
+        // entries, after those of the directory.
+        let searched = !own && members.is_none() && !needle.is_empty();
+        let extra: Vec<usize> = self.phone_book.iter().enumerate().filter(|(_, c)| searched && contact_matches(c, &needle)).map(|(index, _)| index).collect();
+        if matching.is_empty() && extra.is_empty() {
             ui.add_space(8.0);
             ui.label(match (list.is_empty(), own, self.directory_loading) {
                 (true, true, _) => tr!("Noch keine eigenen Kontakte. Mit dem Plus oben legst du einen an.", "No contacts of your own yet. The plus above creates one."),
@@ -2177,8 +2245,8 @@ impl App {
         let mut dial = None;
         let mut edit = None;
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            for index in matching.iter().take(CONTACTS_SHOWN) {
-                let contact = &list[*index];
+            let found = matching.iter().map(|index| &list[*index]).chain(extra.iter().map(|index| &self.phone_book[*index]));
+            for contact in found.take(CONTACTS_SHOWN) {
                 let presence = contact.presence_id.as_ref().and_then(|id| self.contact_presence.get(&id.to_lowercase()));
                 ui.horizontal(|ui| {
                     let name = if self.last_name_first { contact.name_last_first() } else { contact.name() };
@@ -2219,8 +2287,8 @@ impl App {
                 });
                 ui.separator();
             }
-            if matching.len() > CONTACTS_SHOWN {
-                ui.label(egui::RichText::new(trf!("{} weitere Kontakte – Suche verfeinern.", "{} more contacts – refine the search.", matching.len() - CONTACTS_SHOWN)).weak());
+            if matching.len() + extra.len() > CONTACTS_SHOWN {
+                ui.label(egui::RichText::new(trf!("{} weitere Kontakte – Suche verfeinern.", "{} more contacts – refine the search.", matching.len() + extra.len() - CONTACTS_SHOWN)).weak());
             }
         });
         if edit.is_some() {
@@ -2392,6 +2460,7 @@ impl App {
             if self.last_name_first != before {
                 sort_contacts(&mut self.contacts, self.last_name_first);
                 sort_contacts(&mut self.own_contacts, self.last_name_first);
+                sort_contacts(&mut self.phone_book, self.last_name_first);
                 self.persist();
             }
         });
@@ -2610,6 +2679,7 @@ fn number_of(peer: &str) -> String {
 impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_backend(ctx);
+        self.update_phone_book();
         self.handle_close(ctx);
         self.update_ringer();
         self.update_headset(ctx);
@@ -2735,6 +2805,11 @@ mod tests {
         assert_eq!(profile_in(args(&["--demo", "profile:x"])), None);
         // An empty name is passed on and refused when the store is opened.
         assert_eq!(profile_in(args(&["--profile:"])).as_deref(), Some(""));
+        assert_eq!(profile_in(args(&["--profiles:x", "--carddav:https://example.org/dav"])), None);
+        // The address of the phone book has colons of its own and may come in quotes.
+        assert_eq!(carddav_in(args(&["--profile:buero", "--carddav:https://example.org:8443/dav/"])).as_deref(), Some("https://example.org:8443/dav/"));
+        assert_eq!(carddav_in(args(&["--carddav=\"https://example.org/.well-known/carddav\""])).as_deref(), Some("https://example.org/.well-known/carddav"));
+        assert_eq!(carddav_in(args(&["--carddav:", "--profile:x"])), None);
     }
 
     #[test]
