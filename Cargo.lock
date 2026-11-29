@@ -2322,7 +2322,7 @@ dependencies = [
 
 [[package]]
 name = "miphone"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -2354,7 +2354,7 @@ dependencies = [
 
 [[package]]
 name = "miphone-gui"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2369,7 +2369,7 @@ dependencies = [
 
 [[package]]
 name = "misip"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "md-5",
  "rand",
