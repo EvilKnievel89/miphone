@@ -25,6 +25,10 @@ const WORK: &str = "Geschäftlich";
 const MOBILE: &str = "Mobil";
 const HOME: &str = "Privat";
 
+/// The ids of contacts from a phone book start like this, so they cannot meet those of the
+/// directory or of the user's own contacts and tell where a contact is from.
+pub const ID_PREFIX: &str = "carddav:";
+
 /// Downloads all contacts of the address books found at `url`.
 pub async fn fetch(url: &str) -> Result<Vec<Contact>> {
     let start = Url::parse(url.trim()).map_err(|e| anyhow!(trf!("CardDAV: ungültige Adresse ({e})", "CardDAV: invalid address ({e})")))?;
@@ -262,9 +266,8 @@ fn parse_card(lines: &[&str]) -> Option<Contact> {
     if contact.name().is_empty() && contact.company.is_empty() && contact.phones.is_empty() {
         return None;
     }
-    // Ids of this kind cannot meet those of the directory or of the user's own contacts.
     let key = if uid.is_empty() { format!("{}|{}", contact.name(), contact.phones.first().map_or("", |p| p.number.as_str())) } else { uid };
-    contact.id = format!("carddav:{key}");
+    contact.id = format!("{ID_PREFIX}{key}");
     Some(contact)
 }
 

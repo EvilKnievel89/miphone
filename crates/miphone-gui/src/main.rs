@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui_material_icons::icons::{
     ICON_ADD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_CONTACTS, ICON_EDIT, ICON_HISTORY, ICON_LOGOUT,
-    ICON_REFRESH, ICON_SETTINGS,
+    ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::carddav;
@@ -756,6 +756,17 @@ fn avatar_widget(ui: &mut egui::Ui, size: f32, text: &str, dot: Option<(egui::Co
         painter.circle_filled(centre, size * 0.145, if lit { colour } else { colour.gamma_multiply(0.25) });
     }
     response
+}
+
+/// Marks the avatar of a contact from the phone book as one from outside: a small globe in
+/// the corner where the others have their status dot.
+fn external_badge(ui: &egui::Ui, avatar: egui::Rect) {
+    let size = avatar.width();
+    let centre = avatar.right_bottom() - egui::vec2(size * 0.15, size * 0.15);
+    let painter = ui.painter();
+    painter.circle_filled(centre, size * 0.22, ui.visuals().panel_fill);
+    let font = egui::FontId::new(size * 0.44, ICON_PUBLIC.font_family());
+    painter.text(centre, egui::Align2::CENTER_CENTER, ICON_PUBLIC.codepoint, font, ui.visuals().text_color());
 }
 
 /// How many calls of the stored history are shown.
@@ -2250,7 +2261,11 @@ impl App {
                 let presence = contact.presence_id.as_ref().and_then(|id| self.contact_presence.get(&id.to_lowercase()));
                 ui.horizontal(|ui| {
                     let name = if self.last_name_first { contact.name_last_first() } else { contact.name() };
-                    avatar_widget(ui, 30.0, &initials(&contact.name()), presence.map(|p| indicator_dot(p.indicator())), egui::Sense::hover());
+                    let avatar = avatar_widget(ui, 30.0, &initials(&contact.name()), presence.map(|p| indicator_dot(p.indicator())), egui::Sense::hover());
+                    if contact.id.starts_with(carddav::ID_PREFIX) {
+                        external_badge(ui, avatar.rect);
+                        avatar.on_hover_text(tr!("Aus dem Telefonbuch", "From the phone book"));
+                    }
                     ui.vertical(|ui| {
                         ui.label(egui::RichText::new(if name.is_empty() { tr!("(ohne Namen)", "(no name)") } else { &name }).strong());
                         let details: Vec<&str> = [contact.department.as_str(), contact.company.as_str()].into_iter().filter(|d| !d.is_empty()).collect();
