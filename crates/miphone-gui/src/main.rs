@@ -1555,6 +1555,8 @@ impl App {
         let number = self.dial.trim().to_string();
         if !number.is_empty() && self.state.registered && self.state.call.is_none() {
             self.send(Command::Call(number));
+            // The field is free again, e.g. for the number to transfer the call to.
+            self.dial.clear();
         }
     }
 
