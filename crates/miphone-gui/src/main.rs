@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui_material_icons::icons::{
     ICON_ADD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_CONTACTS, ICON_EDIT, ICON_HISTORY, ICON_LOGOUT,
-    ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
+    ICON_PERSON_ADD, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::carddav;
@@ -2386,6 +2386,7 @@ impl App {
             return;
         }
         let mut redial = None;
+        let mut save = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             for entry in self.history.iter().rev() {
                 ui.horizontal(|ui| {
@@ -2405,6 +2406,11 @@ impl App {
                         if ui.button(icon_text(ICON_CALL).size(18.0)).on_hover_text(tr!("Anrufen", "Call")).clicked() {
                             redial = Some(number_of(&entry.peer));
                         }
+                        // A number that came without a name and that no contact has can be saved.
+                        let nameless = !entry.peer.contains('(') && self.unknown_number(&entry.peer);
+                        if nameless && ui.button(icon_text(ICON_PERSON_ADD).size(18.0)).on_hover_text(tr!("Als Kontakt speichern", "Save as contact")).clicked() {
+                            save = Some(entry.peer.clone());
+                        }
                     });
                 });
                 ui.separator();
@@ -2414,6 +2420,10 @@ impl App {
             self.dial = number;
             self.page = Page::Phone;
             self.place_call();
+        }
+        if let Some(number) = save {
+            self.contact_form = Some(ContactForm::for_number(&number));
+            self.page = Page::Contacts;
         }
     }
 
