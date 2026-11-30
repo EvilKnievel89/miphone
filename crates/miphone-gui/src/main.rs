@@ -590,6 +590,8 @@ enum BookState {
 struct App {
     runtime: tokio::runtime::Runtime,
     theme: egui::ThemePreference,
+    /// What draws the window: the graphics interface and the adapter behind it.
+    renderer: String,
     login: LoginForm,
     /// Channel from the running session; `None` while logged out.
     backend: Option<std_mpsc::Receiver<Backend>>,
@@ -879,7 +881,9 @@ impl App {
         egui_material_icons::initialize(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(UI_SCALE);
         let (inputs, outputs) = media::list_devices();
+        let renderer = cc.wgpu_render_state.as_ref().map(|state| state.adapter.get_info()).map_or_else(|| "?".to_string(), |info| format!("{:?}, {} ({:?})", info.backend, info.name, info.device_type));
         let mut app = App {
+            renderer,
             runtime: tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime"),
             theme,
             login: LoginForm::default(),
@@ -2906,6 +2910,9 @@ impl App {
         self.ringtone_settings(ui);
         ui.add_space(16.0);
         self.update_settings(ui);
+        ui.add_space(16.0);
+        // Tells a slow window apart: `Cpu` means the picture is computed without a graphics card.
+        ui.label(egui::RichText::new(trf!("Darstellung: {}", "Rendering: {}", self.renderer)).weak().small());
     }
 
     /// Whether the program looks for updates, and what it found.
