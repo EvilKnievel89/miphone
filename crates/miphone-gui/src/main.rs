@@ -881,7 +881,13 @@ impl App {
         egui_material_icons::initialize(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(UI_SCALE);
         let (inputs, outputs) = media::list_devices();
-        let renderer = cc.wgpu_render_state.as_ref().map(|state| state.adapter.get_info()).map_or_else(|| "?".to_string(), |info| format!("{:?}, {} ({:?})", info.backend, info.name, info.device_type));
+        let adapter = cc.wgpu_render_state.as_ref().map(|state| state.adapter.get_info());
+        // Without a graphics card (as in most Remote Desktop sessions) every picture is computed
+        // by the processor and sent over the line. A fade takes a dozen of them, so there are none.
+        if adapter.as_ref().is_some_and(|info| info.device_type == eframe::wgpu::DeviceType::Cpu) {
+            cc.egui_ctx.all_styles_mut(|style| style.animation_time = 0.0);
+        }
+        let renderer = adapter.map_or_else(|| "?".to_string(), |info| format!("{:?}, {} ({:?})", info.backend, info.name, info.device_type));
         let mut app = App {
             renderer,
             runtime: tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime"),
