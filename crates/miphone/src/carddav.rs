@@ -2,7 +2,9 @@
 //!
 //! The address given may be an address book, the folder that holds address books or the
 //! server's `/.well-known/carddav`; the server is asked where its address books are. Each
-//! of them is then downloaded in one request and its vCards become contacts.
+//! of them is then downloaded in one request and its vCards become contacts. A server that
+//! does not hand out a whole book that way (SOGo) is asked for the list of its cards and
+//! then for the cards by name.
 
 use std::time::Duration;
 
@@ -17,7 +19,13 @@ use crate::{tr, trf};
 const PROPFIND: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:resourcetype/><d:current-user-principal/><c:addressbook-home-set/></d:prop></d:propfind>"#;
 
 /// Asks for every card of an address book.
-const REPORT: &str = r#"<?xml version="1.0" encoding="utf-8"?><c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop></c:addressbook-query>"#;
+const REPORT: &str = r#"<?xml version="1.0" encoding="utf-8"?><c:addressbook-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop><c:filter/></c:addressbook-query>"#;
+
+/// Asks what an address book holds.
+const LIST: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/></d:prop></d:propfind>"#;
+
+/// How many cards are asked for by name in one request.
+const CARDS_PER_REQUEST: usize = 100;
 
 /// Kinds of number as the contacts name them; the same names the user's own contacts are
 /// stored with, so the front end shows both alike.
@@ -51,46 +59,98 @@ pub async fn fetch(url: &str, login: Option<(&str, &str)>) -> Result<Vec<Contact
     let login = login.filter(|(user, _)| !user.is_empty()).map(|(user, password)| (user.to_string(), password.to_string()));
     let http = &Access { http, login, start: start.clone() };
     let mut contacts: Vec<Contact> = Vec::new();
+    // A book that cannot be read (one the server only lets the user search, say) does not
+    // keep the others from being read.
+    let (mut read, mut failure) = (false, None);
     for book in address_books(http, start).await? {
-        let (_, answer) = dav(http, "REPORT", book, REPORT).await?;
-        for response in elements(&answer, "response") {
-            for data in elements(response, "address-data") {
-                for contact in parse_cards(&unescape(data)) {
-                    if !contacts.iter().any(|known| known.id == contact.id) {
-                        contacts.push(contact);
+        match cards(http, book).await {
+            Ok(answers) => {
+                read = true;
+                for data in answers.iter().flat_map(|answer| elements(answer, "address-data")) {
+                    for contact in parse_cards(&unescape(data)) {
+                        if !contacts.iter().any(|known| known.id == contact.id) {
+                            contacts.push(contact);
+                        }
                     }
                 }
             }
+            Err(error) => failure = failure.or(Some(error)),
         }
     }
-    Ok(contacts)
+    match failure {
+        Some(error) if !read => Err(error),
+        _ => Ok(contacts),
+    }
+}
+
+/// The answers that hold the cards of an address book.
+async fn cards(http: &Access, book: Url) -> Result<Vec<String>> {
+    // Most servers hand out the whole book when asked for it.
+    if let Ok((_, answer)) = dav(http, "REPORT", book.clone(), "1", REPORT.to_string()).await {
+        if !elements(&answer, "address-data").is_empty() {
+            return Ok(vec![answer]);
+        }
+    }
+    // SOGo answers that with nothing: it wants to be asked for the cards by name.
+    let (at, list) = dav(http, "PROPFIND", book, "1", LIST.to_string()).await?;
+    let is_folder = |response: &str| elements(response, "resourcetype").iter().any(|kind| !elements(kind, "collection").is_empty());
+    let paths: Vec<String> = elements(&list, "response")
+        .into_iter()
+        .filter(|response| !is_folder(response))
+        .filter_map(|response| href(response, &at))
+        .filter(|card| *card != at)
+        .map(|card| card.path().to_string())
+        .collect();
+    let mut answers = Vec::new();
+    for paths in paths.chunks(CARDS_PER_REQUEST) {
+        answers.push(dav(http, "REPORT", at.clone(), "1", multiget(paths)).await?.1);
+    }
+    Ok(answers)
+}
+
+/// Asks for the cards at these paths.
+fn multiget(paths: &[String]) -> String {
+    let hrefs: String = paths.iter().map(|path| format!("<d:href>{}</d:href>", path.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"))).collect();
+    format!(r#"<?xml version="1.0" encoding="utf-8"?><c:addressbook-multiget xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><d:prop><d:getetag/><c:address-data/></d:prop>{hrefs}</c:addressbook-multiget>"#)
 }
 
 /// Finds the address books at a place, or at the place the server points to from there.
 async fn address_books(http: &Access, start: Url) -> Result<Vec<Url>> {
+    let is_book = |response: &str| elements(response, "resourcetype").iter().any(|kind| !elements(kind, "addressbook").is_empty());
     let mut place = start;
     // At most: the address given, the user it stands for, the folder of that user's books.
+    // Each is asked about itself only: a server need not list what is below its root.
     for _ in 0..3 {
-        let (at, answer) = dav(http, "PROPFIND", place, PROPFIND).await?;
+        let (at, answer) = dav(http, "PROPFIND", place, "0", PROPFIND.to_string()).await?;
         let responses = elements(&answer, "response");
-        let is_book = |response: &str| elements(response, "resourcetype").iter().any(|kind| !elements(kind, "addressbook").is_empty());
-        let books: Vec<Url> = responses.iter().filter(|response| is_book(response)).filter_map(|response| href(response, &at)).collect();
+        if responses.iter().any(|response| is_book(response)) {
+            return Ok(vec![at]);
+        }
+        let pointer = |name: &str| responses.iter().find_map(|response| elements(response, name).first().and_then(|inner| href(inner, &at)));
+        let principal = pointer("current-user-principal").filter(|next| *next != at);
+        // The folder of the books, or else the place itself if it points nowhere.
+        let folder = match (pointer("addressbook-home-set"), principal) {
+            (Some(home), _) => home,
+            (None, Some(principal)) => {
+                place = principal;
+                continue;
+            }
+            (None, None) => at,
+        };
+        let (at, answer) = dav(http, "PROPFIND", folder, "1", PROPFIND.to_string()).await?;
+        let books: Vec<Url> = elements(&answer, "response").iter().filter(|response| is_book(response)).filter_map(|response| href(response, &at)).collect();
         if !books.is_empty() {
             return Ok(books);
         }
-        let pointer = |name: &str| responses.iter().find_map(|response| elements(response, name).first().and_then(|inner| href(inner, &at)));
-        match pointer("addressbook-home-set").or_else(|| pointer("current-user-principal")).filter(|next| *next != at) {
-            Some(next) => place = next,
-            None => break,
-        }
+        break;
     }
     bail!(tr!("CardDAV: unter der Adresse gibt es kein Adressbuch", "CardDAV: there is no address book at the address"))
 }
 
 /// Sends a WebDAV request and returns the answer with the address it finally came from.
-async fn dav(access: &Access, method: &str, mut url: Url, body: &'static str) -> Result<(Url, String)> {
+async fn dav(access: &Access, method: &str, mut url: Url, depth: &'static str, body: String) -> Result<(Url, String)> {
     for _ in 0..5 {
-        let mut request = access.http.request(Method::from_bytes(method.as_bytes())?, url.clone()).header("Depth", "1").header(CONTENT_TYPE, "application/xml; charset=utf-8").body(body);
+        let mut request = access.http.request(Method::from_bytes(method.as_bytes())?, url.clone()).header("Depth", depth).header(CONTENT_TYPE, "application/xml; charset=utf-8").body(body.clone());
         if let Some((user, password)) = access.login.as_ref().filter(|_| url.origin() == access.start.origin()) {
             request = request.basic_auth(user, Some(password));
         }
@@ -335,6 +395,12 @@ mod tests {
         assert!(!is_book(responses[0]) && is_book(responses[1]));
         assert_eq!(elements(responses[0], "addressbook-home-set"), ["<d:href>/dav/books/</d:href>"]);
         assert!(elements("<a><b>open", "b").is_empty() && elements("", "b").is_empty());
+    }
+
+    #[test]
+    fn asks_for_cards_by_name() {
+        let body = multiget(&["/dav/books/a%20b/1.vcf".to_string(), "/dav/books/a%20b/x&y.vcf".to_string()]);
+        assert_eq!(elements(&body, "href"), ["/dav/books/a%20b/1.vcf", "/dav/books/a%20b/x&amp;y.vcf"]);
     }
 
     #[test]
