@@ -587,11 +587,18 @@ enum BookState {
     Failed(String),
 }
 
+/// The least time between two pictures where the processor draws them.
+const SOFTWARE_FRAME: Duration = Duration::from_millis(8);
+
 struct App {
     runtime: tokio::runtime::Runtime,
     theme: egui::ThemePreference,
     /// What draws the window: the graphics interface and the adapter behind it.
     renderer: String,
+    /// Whether the processor draws the window, for want of a graphics card.
+    software: bool,
+    /// When the last picture was begun; only kept where the processor draws.
+    last_frame: Option<Instant>,
     login: LoginForm,
     /// Channel from the running session; `None` while logged out.
     backend: Option<std_mpsc::Receiver<Backend>>,
@@ -884,12 +891,15 @@ impl App {
         let adapter = cc.wgpu_render_state.as_ref().map(|state| state.adapter.get_info());
         // Without a graphics card (as in most Remote Desktop sessions) every picture is computed
         // by the processor and sent over the line. A fade takes a dozen of them, so there are none.
-        if adapter.as_ref().is_some_and(|info| info.device_type == eframe::wgpu::DeviceType::Cpu) {
+        let software = adapter.as_ref().is_some_and(|info| info.device_type == eframe::wgpu::DeviceType::Cpu);
+        if software {
             cc.egui_ctx.all_styles_mut(|style| style.animation_time = 0.0);
         }
         let renderer = adapter.map_or_else(|| "?".to_string(), |info| format!("{:?}, {} ({:?})", info.backend, info.name, info.device_type));
         let mut app = App {
             renderer,
+            software,
+            last_frame: None,
             runtime: tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio runtime"),
             theme,
             login: LoginForm::default(),
@@ -3125,7 +3135,20 @@ fn number_of(peer: &str) -> String {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if self.software {
+            // Waiting for the screen with each picture holds up the window while it is moved or
+            // resized, and a Remote Desktop session's screen is slow. So nothing waits for it ...
+            let unsynced = eframe::SurfaceConfig { present_mode: eframe::wgpu::PresentMode::AutoNoVsync, desired_maximum_frame_latency: Some(1) };
+            if frame.wgpu_surface_config().is_some_and(|config| config != unsynced) {
+                frame.set_wgpu_surface_config(unsynced);
+            }
+            // ... and what repaints all the time (a spinner) is slowed down here instead.
+            if let Some(wait) = self.last_frame.and_then(|last| SOFTWARE_FRAME.checked_sub(last.elapsed())) {
+                std::thread::sleep(wait);
+            }
+            self.last_frame = Some(Instant::now());
+        }
         self.poll_backend(ctx);
         self.update_address_books();
         self.handle_close(ctx);
