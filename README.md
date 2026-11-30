@@ -31,6 +31,9 @@ other; it follows the display language of Windows.
 - **Headset buttons**: answer, hang up and mute with the buttons of a USB headset, which
   shows ringing and the call in progress (standard USB HID telephony, no software of the
   maker needed). Off until switched on in the settings.
+- **Presence light**: shows ringing and calls on a Kuando Busylight, by telling the program
+  that drives the light (BusylightRust, over its named pipe). Off until switched on in the
+  settings; does nothing if that program does not run.
 - **Noise suppression** for the microphone (RNNoise), to be switched off in the settings.
 - **Ringback and busy tone** on outgoing calls, made by the program (425 Hz in the German
   rhythm) unless the other end sends sound of its own.

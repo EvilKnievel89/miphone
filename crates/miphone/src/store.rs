@@ -55,6 +55,9 @@ pub struct Settings {
     pub noise_suppression: Option<bool>,
     /// The buttons and lights of USB headsets are used; `None` is the program's default (off).
     pub headset: Option<bool>,
+    /// Calls are shown on a presence light through the program driving it; `None` is the
+    /// program's default (off).
+    pub busylight: Option<bool>,
     /// The program looks for updates by itself; `None` is the program's default (on).
     pub update_check: Option<bool>,
     /// The version of an update the user does not want to be asked about again.
@@ -382,6 +385,7 @@ mod tests {
             ring_volume: Some(40),
             noise_suppression: Some(false),
             headset: Some(true),
+            busylight: Some(true),
             update_check: Some(false),
             skipped_update: Some("1.2.3".into()),
             address_books: vec![AddressBook { id: "b1".into(), kind: AddressBook::CARDDAV.into(), name: "Kunden".into(), url: "https://dav.example.org/".into(), user: "bob".into(), password: "Hunter2!".into() }],

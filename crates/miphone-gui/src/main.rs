@@ -20,6 +20,7 @@ use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::carddav;
 use miphone::config::{MicollabConfig, SipConfig};
 use miphone::lang;
+use miphone::busylight::{Busylight, Light};
 use miphone::headset::{self, Button, CallLights, Headset};
 use miphone::media::{self, AudioSettings};
 use miphone::micollab::{self, Contact, Status};
@@ -668,6 +669,10 @@ struct App {
     headset: Option<(Headset, std_mpsc::Receiver<Button>)>,
     /// The headsets found, to show in the settings.
     headsets: Vec<String>,
+    /// Calls are shown on a presence light, through the program driving it.
+    busylight_enabled: bool,
+    /// The connection to that program while that is on.
+    busylight: Option<Busylight>,
     /// The program looks for updates by itself.
     update_check: bool,
     /// The version of an update the user does not want to be asked about again.
@@ -944,6 +949,8 @@ impl App {
             headset_enabled: false,
             headset: None,
             headsets: headset::describe(),
+            busylight_enabled: false,
+            busylight: None,
             update_check: true,
             skipped_update: None,
             update: UpdateState::Unknown,
@@ -1013,6 +1020,7 @@ impl App {
         self.saved_password = settings.password;
         self.last_name_first = settings.last_name_first;
         self.headset_enabled = settings.headset.unwrap_or(false);
+        self.busylight_enabled = settings.busylight.unwrap_or(false);
         self.update_check = settings.update_check.unwrap_or(true);
         self.skipped_update = settings.skipped_update;
         self.address_books = settings.address_books;
@@ -1357,6 +1365,7 @@ impl App {
         self.directory_timestamp = serde_json::Value::Null;
         *self.audio.lock().unwrap() = Default::default();
         self.headset_enabled = false;
+        self.busylight_enabled = false;
         self.update_check = true;
         self.skipped_update = None;
         self.ring_outputs.clear();
@@ -1388,6 +1397,7 @@ impl App {
             ring_volume: Some(self.ring_volume),
             noise_suppression: Some(devices.noise_suppression),
             headset: Some(self.headset_enabled),
+            busylight: Some(self.busylight_enabled),
             update_check: Some(self.update_check),
             skipped_update: self.skipped_update.clone(),
             address_books: self.address_books.clone(),
@@ -1914,6 +1924,21 @@ impl App {
                 _ => {}
             }
         }
+    }
+
+    /// Keeps the program driving the presence light informed about the call.
+    fn update_busylight(&mut self) {
+        if !(self.busylight_enabled && self.logged_in && !self.demo) {
+            self.busylight = None;
+            return;
+        }
+        let light = match self.state.call.as_ref().map(|call| call.phase) {
+            // A call still ringing while the window closes is about to be declined.
+            Some(CallPhase::Incoming) if self.closing.is_none() => Light::Ringing,
+            Some(CallPhase::Incoming) | None => Light::Idle,
+            Some(CallPhase::Dialing | CallPhase::Active | CallPhase::Held) => Light::InCall,
+        };
+        self.busylight.get_or_insert_with(Busylight::start).set(light);
     }
 
     /// Starts and stops the ringtone: it plays while a call rings here and while the user
@@ -2922,6 +2947,11 @@ impl App {
         };
         ui.label(egui::RichText::new(tr!("Annehmen, Auflegen und Stumm per Taste am USB-Headset; es zeigt Klingeln und Gespräch an.", "Answer, hang up and mute with the buttons of the USB headset; it shows ringing and calls.")).weak().small());
         ui.label(egui::RichText::new(found).weak().small());
+        ui.add_space(6.0);
+        if ui.checkbox(&mut self.busylight_enabled, tr!("Anrufe am Busylight anzeigen", "Show calls on the Busylight")).changed() {
+            self.persist();
+        }
+        ui.label(egui::RichText::new(tr!("Meldet Klingeln und Gespräch an das Programm BusylightRust, wenn es läuft.", "Tells the program BusylightRust about ringing and calls, if it runs.")).weak().small());
         ui.add_space(16.0);
         self.ringtone_settings(ui);
         ui.add_space(16.0);
@@ -3154,6 +3184,7 @@ impl eframe::App for App {
         self.handle_close(ctx);
         self.update_ringer();
         self.update_headset(ctx);
+        self.update_busylight();
         self.update_updates(ctx);
     }
 
