@@ -2254,7 +2254,7 @@ impl App {
                 );
                 ui.add_space(8.0);
                 ui.add_enabled(enabled, egui::Checkbox::new(&mut self.login.stay_logged_in, tr!("Angemeldet bleiben", "Stay signed in")))
-                    .on_hover_text(tr!("Speichert das Kennwort verschlüsselt für dieses Windows-Konto und meldet beim nächsten Start automatisch an.", "Stores the password encrypted for this Windows account and signs in automatically at the next start."));
+                    .on_hover_text(tr!("Speichert das Kennwort verschlüsselt für dieses Benutzerkonto und meldet beim nächsten Start automatisch an.", "Stores the password encrypted for this user account and signs in automatically at the next start."));
                 ui.add_space(10.0);
                 let complete = !self.login.server.trim().is_empty() && !self.login.user.trim().is_empty() && !self.login.password.is_empty();
                 let enter = password.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -2959,6 +2959,15 @@ impl App {
         ui.add_space(16.0);
         self.update_settings(ui);
         ui.add_space(16.0);
+        if self.store.as_ref().is_some_and(Store::key_in_file) {
+            ui.label(egui::RichText::new(tr!("Gespeicherte Daten", "Saved data")).strong());
+            let text = tr!(
+                "Es wurde kein Schlüsselbund gefunden (KWallet, GNOME Keyring). Der Schlüssel der gespeicherten Daten liegt deshalb als Datei im Datenordner und ist nur durch die Dateirechte geschützt.",
+                "No keyring was found (KWallet, GNOME Keyring). So the key of the saved data lies in a file in the data folder and is protected by the file's permissions only."
+            );
+            ui.label(egui::RichText::new(text).weak().small());
+            ui.add_space(16.0);
+        }
         // Tells a slow window apart: `Cpu` means the picture is computed without a graphics card.
         ui.label(egui::RichText::new(trf!("Darstellung: {}", "Rendering: {}", self.renderer)).weak().small());
     }
