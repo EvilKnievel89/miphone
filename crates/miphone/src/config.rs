@@ -206,13 +206,30 @@ impl SipConfig {
         }
     }
 
-    /// Twelve hex digits that identify this installation: stable per computer, Windows user
-    /// and SIP account, without revealing any of them.
+    /// Twelve hex digits that identify this installation: stable per computer, user of the
+    /// computer and SIP account, without revealing any of them.
     fn device_id(&self) -> String {
-        let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
-        let windows_user = std::env::var("USERNAME").unwrap_or_default();
-        misip::digest::md5_hex(format!("miphone|{computer}|{windows_user}|{}", self.user).as_bytes())[..12].to_string()
+        let (computer, computer_user) = computer_and_user();
+        misip::digest::md5_hex(format!("miphone|{computer}|{computer_user}|{}", self.user).as_bytes())[..12].to_string()
     }
+}
+
+/// What tells this computer and its logged-in user from others.
+#[cfg(windows)]
+fn computer_and_user() -> (String, String) {
+    (std::env::var("COMPUTERNAME").unwrap_or_default(), std::env::var("USERNAME").unwrap_or_default())
+}
+
+/// What tells this computer and its logged-in user from others: the id the system made up
+/// for itself when it was installed, or else its name.
+#[cfg(not(windows))]
+fn computer_and_user() -> (String, String) {
+    let computer = ["/etc/machine-id", "/var/lib/dbus/machine-id", "/etc/hostname"]
+        .iter()
+        .find_map(|file| std::fs::read_to_string(file).ok().map(|text| text.trim().to_string()).filter(|text| !text.is_empty()))
+        .unwrap_or_default();
+    let user = ["USER", "LOGNAME"].iter().find_map(|name| std::env::var(name).ok().filter(|user| !user.is_empty())).unwrap_or_default();
+    (computer, user)
 }
 
 #[cfg(test)]

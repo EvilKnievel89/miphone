@@ -1894,7 +1894,7 @@ impl App {
 
     /// Keeps the headsets informed about the call and acts on their buttons.
     fn update_headset(&mut self, ctx: &egui::Context) {
-        let wanted = self.headset_enabled && self.logged_in && !self.demo;
+        let wanted = headset::SUPPORTED && self.headset_enabled && self.logged_in && !self.demo;
         if !wanted {
             self.headset = None;
             return;
@@ -2937,17 +2937,19 @@ impl App {
         }
         ui.label(egui::RichText::new(tr!("Nimmt Hintergrundgeräusche heraus. Wirkt sofort, auch im Gespräch.", "Takes out background noise. Works at once, also during a call.")).weak().small());
         ui.add_space(6.0);
-        if ui.checkbox(&mut self.headset_enabled, tr!("Headset-Tasten verwenden", "Use headset buttons")).changed() {
-            self.headsets = headset::describe();
-            self.persist();
+        if headset::SUPPORTED {
+            if ui.checkbox(&mut self.headset_enabled, tr!("Headset-Tasten verwenden", "Use headset buttons")).changed() {
+                self.headsets = headset::describe();
+                self.persist();
+            }
+            let found = match self.headsets.as_slice() {
+                [] => tr!("Kein USB-Headset mit Ruftaste gefunden.", "No USB headset with a call button found.").to_string(),
+                headsets => trf!("Gefunden: {}", "Found: {}", headsets.join("; ")),
+            };
+            ui.label(egui::RichText::new(tr!("Annehmen, Auflegen und Stumm per Taste am USB-Headset; es zeigt Klingeln und Gespräch an.", "Answer, hang up and mute with the buttons of the USB headset; it shows ringing and calls.")).weak().small());
+            ui.label(egui::RichText::new(found).weak().small());
+            ui.add_space(6.0);
         }
-        let found = match self.headsets.as_slice() {
-            [] => tr!("Kein USB-Headset mit Ruftaste gefunden.", "No USB headset with a call button found.").to_string(),
-            headsets => trf!("Gefunden: {}", "Found: {}", headsets.join("; ")),
-        };
-        ui.label(egui::RichText::new(tr!("Annehmen, Auflegen und Stumm per Taste am USB-Headset; es zeigt Klingeln und Gespräch an.", "Answer, hang up and mute with the buttons of the USB headset; it shows ringing and calls.")).weak().small());
-        ui.label(egui::RichText::new(found).weak().small());
-        ui.add_space(6.0);
         if ui.checkbox(&mut self.busylight_enabled, tr!("Anrufe am Busylight anzeigen", "Show calls on the Busylight")).changed() {
             self.persist();
         }
