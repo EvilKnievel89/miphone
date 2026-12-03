@@ -456,14 +456,16 @@ mod tests {
 
     #[test]
     fn tone_settings_roundtrip() {
-        for tone in [Tone::Builtin(0), Tone::Builtin(1), Tone::File(PathBuf::from(r"C:\Musik\ring.wav"))] {
+        // Written as this system writes its paths.
+        let file = Path::new("Musik").join("ring.wav");
+        for tone in [Tone::Builtin(0), Tone::Builtin(1), Tone::File(file.clone())] {
             assert_eq!(Tone::from_setting(&tone.to_setting()), tone);
         }
         // Settings of an older version, or a tone that no longer exists.
         assert_eq!(Tone::from_setting(""), Tone::Builtin(0));
         assert_eq!(Tone::from_setting("builtin:9"), Tone::Builtin(0));
         assert_eq!(Tone::Builtin(1).label(), "Klingelton 2");
-        assert_eq!(Tone::File(PathBuf::from(r"C:\Musik\ring.wav")).label(), "ring.wav");
+        assert_eq!(Tone::File(file).label(), "ring.wav");
         assert!(is_sound_file(Path::new("a/Ring.MP3")) && !is_sound_file(Path::new("a/ring.txt")) && !is_sound_file(Path::new("mp3")));
     }
 
