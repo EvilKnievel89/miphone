@@ -2,9 +2,10 @@
 //! `%APPDATA%\miphone.<profile>` when the program was started with a profile name. Where there
 //! is no `%APPDATA%` the folder lies in `$XDG_DATA_HOME`, which is `~/.local/share` unless set.
 //!
-//! Everything written is encrypted with the Windows data protection API (DPAPI) for the
-//! logged-in Windows user, so the files are useless to other users and on other machines
-//! that do not have the user's profile:
+//! Everything written is encrypted for the logged-in user, so the files are useless to other
+//! users and on other machines that do not have the user's profile. On Windows that is done
+//! by its data protection API (DPAPI), elsewhere with a key the desktop's keyring holds; see
+//! `protect`.
 //!
 //! * `settings.dat` - the settings, one encrypted JSON document.
 //! * `contacts.dat` - the corporate directory as last loaded from the server, one encrypted
@@ -23,6 +24,9 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::micollab::Contact;
+
+mod protect;
+use protect::Protection;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -120,6 +124,7 @@ pub struct DirectoryCache {
 pub struct Store {
     dir: PathBuf,
     db: Connection,
+    protection: Protection,
 }
 
 impl Store {
@@ -139,18 +144,27 @@ impl Store {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }
+        let protection = Protection::open(dir)?;
         let db = Connection::open(dir.join("history.db")).context(tr!("Verlaufsdatenbank kann nicht geöffnet werden", "The history database cannot be opened"))?;
         db.execute("CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, record BLOB NOT NULL)", [])?;
         db.execute("CREATE TABLE IF NOT EXISTS own_contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, record BLOB NOT NULL)", [])?;
-        Ok(Store { dir: dir.to_path_buf(), db })
+        Ok(Store { dir: dir.to_path_buf(), db, protection })
     }
 
     /// Deletes the whole store folder with everything in it. The store is consumed, because
     /// the open database would keep its file locked.
     pub fn reset(self) -> Result<()> {
-        let Store { dir, db } = self;
+        let Store { dir, db, protection } = self;
         drop(db);
-        std::fs::remove_dir_all(&dir).with_context(|| trf!("Ordner {} kann nicht gelöscht werden", "The folder {} cannot be deleted", dir.display()))
+        std::fs::remove_dir_all(&dir).with_context(|| trf!("Ordner {} kann nicht gelöscht werden", "The folder {} cannot be deleted", dir.display()))?;
+        protection.forget(&dir);
+        Ok(())
+    }
+
+    /// The key everything is encrypted with lies in a file in the store folder, because the
+    /// system has no keyring to hold it. What is stored is then only as safe as that file.
+    pub fn key_in_file(&self) -> bool {
+        self.protection.key_in_file()
     }
 
     fn settings_path(&self) -> PathBuf {
@@ -162,13 +176,13 @@ impl Store {
     pub fn load_settings(&self) -> Settings {
         std::fs::read(self.settings_path())
             .ok()
-            .and_then(|blob| dpapi::unprotect(&blob).ok())
+            .and_then(|blob| self.protection.unprotect(&blob).ok())
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default()
     }
 
     pub fn save_settings(&self, settings: &Settings) -> Result<()> {
-        let blob = dpapi::protect(&serde_json::to_vec(settings)?)?;
+        let blob = self.protection.protect(&serde_json::to_vec(settings)?)?;
         // Write to a temporary file first so a crash cannot leave half a file behind.
         let tmp = self.dir.join("settings.tmp");
         std::fs::write(&tmp, blob)?;
@@ -180,13 +194,13 @@ impl Store {
     pub fn load_directory(&self) -> DirectoryCache {
         std::fs::read(self.dir.join("contacts.dat"))
             .ok()
-            .and_then(|blob| dpapi::unprotect(&blob).ok())
+            .and_then(|blob| self.protection.unprotect(&blob).ok())
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default()
     }
 
     pub fn save_directory(&self, directory: &DirectoryCache) -> Result<()> {
-        let blob = dpapi::protect(&serde_json::to_vec(directory)?)?;
+        let blob = self.protection.protect(&serde_json::to_vec(directory)?)?;
         let tmp = self.dir.join("contacts.tmp");
         std::fs::write(&tmp, blob)?;
         std::fs::rename(&tmp, self.dir.join("contacts.dat")).context(tr!("Verzeichnis kann nicht gespeichert werden", "The directory cannot be saved"))?;
@@ -198,13 +212,13 @@ impl Store {
     pub fn load_address_books(&self) -> Vec<DirectoryCache> {
         std::fs::read(self.dir.join("carddav.dat"))
             .ok()
-            .and_then(|blob| dpapi::unprotect(&blob).ok())
+            .and_then(|blob| self.protection.unprotect(&blob).ok())
             .and_then(|json| serde_json::from_slice(&json).ok())
             .unwrap_or_default()
     }
 
     pub fn save_address_books(&self, books: &[DirectoryCache]) -> Result<()> {
-        let blob = dpapi::protect(&serde_json::to_vec(books)?)?;
+        let blob = self.protection.protect(&serde_json::to_vec(books)?)?;
         let tmp = self.dir.join("carddav.tmp");
         std::fs::write(&tmp, blob)?;
         std::fs::rename(&tmp, self.dir.join("carddav.dat")).context(tr!("Adressbücher können nicht gespeichert werden", "The address books cannot be saved"))?;
@@ -212,7 +226,7 @@ impl Store {
     }
 
     pub fn add_call(&self, record: &CallRecord) -> Result<()> {
-        let blob = dpapi::protect(&serde_json::to_vec(record)?)?;
+        let blob = self.protection.protect(&serde_json::to_vec(record)?)?;
         self.db.execute("INSERT INTO calls (record) VALUES (?1)", [blob])?;
         Ok(())
     }
@@ -223,7 +237,7 @@ impl Store {
         let blobs = stmt.query_map([limit as i64], |row| row.get::<_, Vec<u8>>(0))?;
         let mut calls: Vec<CallRecord> = blobs
             .filter_map(|blob| blob.ok())
-            .filter_map(|blob| dpapi::unprotect(&blob).ok())
+            .filter_map(|blob| self.protection.unprotect(&blob).ok())
             .filter_map(|json| serde_json::from_slice(&json).ok())
             .collect();
         calls.reverse();
@@ -241,7 +255,7 @@ impl Store {
     /// an id it replaces the saved contact of that id.
     pub fn save_own_contact(&self, contact: &mut Contact) -> Result<()> {
         // The id is the row's key and not part of the stored record.
-        let blob = dpapi::protect(&serde_json::to_vec(&Contact { id: String::new(), ..contact.clone() })?)?;
+        let blob = self.protection.protect(&serde_json::to_vec(&Contact { id: String::new(), ..contact.clone() })?)?;
         match own_contact_row(&contact.id) {
             Some(row) => {
                 if self.db.execute("UPDATE own_contacts SET record = ?1 WHERE id = ?2", (blob, row))? == 0 {
@@ -270,7 +284,7 @@ impl Store {
         Ok(rows
             .filter_map(|row| row.ok())
             .filter_map(|(id, blob)| {
-                let contact: Contact = serde_json::from_slice(&dpapi::unprotect(&blob).ok()?).ok()?;
+                let contact: Contact = serde_json::from_slice(&self.protection.unprotect(&blob).ok()?).ok()?;
                 Some(Contact { id: format!("{OWN_CONTACT_PREFIX}{id}"), ..contact })
             })
             .collect())
@@ -317,49 +331,6 @@ fn own_contact_row(id: &str) -> Option<i64> {
     id.strip_prefix(OWN_CONTACT_PREFIX)?.parse().ok()
 }
 
-/// Windows data protection for the current user.
-mod dpapi {
-    use anyhow::{bail, Result};
-
-    #[cfg(windows)]
-    fn crypt(data: &[u8], protect: bool) -> Result<Vec<u8>> {
-        use windows_sys::Win32::Foundation::LocalFree;
-        use windows_sys::Win32::Security::Cryptography::{CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB};
-
-        let input = CRYPT_INTEGER_BLOB { cbData: data.len() as u32, pbData: data.as_ptr() as *mut u8 };
-        let mut output = CRYPT_INTEGER_BLOB { cbData: 0, pbData: std::ptr::null_mut() };
-        // SAFETY: `input` points to `data`, which outlives the call and is only read. On
-        // success the system allocates `output.pbData` with `cbData` valid bytes; we copy
-        // them and release the buffer with `LocalFree` as the API requires.
-        unsafe {
-            let ok = if protect {
-                CryptProtectData(&input, std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
-            } else {
-                CryptUnprotectData(&input, std::ptr::null_mut(), std::ptr::null(), std::ptr::null(), std::ptr::null(), CRYPTPROTECT_UI_FORBIDDEN, &mut output)
-            };
-            if ok == 0 || output.pbData.is_null() {
-                bail!(crate::trf!("{} mit DPAPI fehlgeschlagen", "{} with DPAPI failed", if protect { crate::tr!("Verschlüsseln", "Encrypting") } else { crate::tr!("Entschlüsseln", "Decrypting") }));
-            }
-            let result = std::slice::from_raw_parts(output.pbData, output.cbData as usize).to_vec();
-            LocalFree(output.pbData as _);
-            Ok(result)
-        }
-    }
-
-    #[cfg(not(windows))]
-    fn crypt(_data: &[u8], _protect: bool) -> Result<Vec<u8>> {
-        bail!(crate::tr!("Die verschlüsselte Ablage gibt es nur unter Windows", "The encrypted storage exists on Windows only"));
-    }
-
-    pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
-        crypt(data, true)
-    }
-
-    pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
-        crypt(data, false)
-    }
-}
-
 #[cfg(test)]
 mod folder_tests {
     use super::*;
@@ -375,7 +346,7 @@ mod folder_tests {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -384,17 +355,19 @@ mod tests {
     }
 
     #[test]
-    fn dpapi_roundtrip() {
+    fn protection_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let protection = Protection::open(dir.path()).unwrap();
         let secret = b"geheimes Kennwort \xc3\xa4";
-        let blob = dpapi::protect(secret).unwrap();
+        let blob = protection.protect(secret).unwrap();
         assert!(!contains(&blob, b"geheim"));
-        assert_eq!(dpapi::unprotect(&blob).unwrap(), secret);
-        assert_eq!(dpapi::unprotect(&dpapi::protect(b"").unwrap()).unwrap(), b"");
+        assert_eq!(protection.unprotect(&blob).unwrap(), secret);
+        assert_eq!(protection.unprotect(&protection.protect(b"").unwrap()).unwrap(), b"");
         let mut damaged = blob.clone();
         let last = damaged.len() - 1;
         damaged[last] ^= 0xff;
-        assert!(dpapi::unprotect(&damaged).is_err());
-        assert!(dpapi::unprotect(b"not a blob").is_err());
+        assert!(protection.unprotect(&damaged).is_err());
+        assert!(protection.unprotect(b"not a blob").is_err());
     }
 
     #[test]
@@ -450,7 +423,7 @@ mod tests {
         std::fs::write(dir.path().join("settings.dat"), b"{\"server\":\"plain\"}").unwrap();
         assert_eq!(store.load_settings(), Settings::default());
         // Settings from an older version without newer fields still load.
-        std::fs::write(dir.path().join("settings.dat"), dpapi::protect(br#"{"server":"s","user":"u"}"#).unwrap()).unwrap();
+        std::fs::write(dir.path().join("settings.dat"), store.protection.protect(br#"{"server":"s","user":"u"}"#).unwrap()).unwrap();
         let s = store.load_settings();
         assert_eq!((s.server.as_str(), s.user.as_str(), s.password, s.stay_logged_in), ("s", "u", None, false));
     }
