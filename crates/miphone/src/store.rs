@@ -1,5 +1,6 @@
 //! Persistent data of the softphone under `%APPDATA%\miphone` (roaming profile), or under
-//! `%APPDATA%\miphone.<profile>` when the program was started with a profile name.
+//! `%APPDATA%\miphone.<profile>` when the program was started with a profile name. Where there
+//! is no `%APPDATA%` the folder lies in `$XDG_DATA_HOME`, which is `~/.local/share` unless set.
 //!
 //! Everything written is encrypted with the Windows data protection API (DPAPI) for the
 //! logged-in Windows user, so the files are useless to other users and on other machines
@@ -122,16 +123,22 @@ pub struct Store {
 }
 
 impl Store {
-    /// Opens the store in the user's roaming application data folder, creating it if needed.
+    /// Opens the store in the user's folder for application data, creating it if needed.
     /// A profile has a store of its own beside the one used without a profile.
     pub fn open(profile: Option<&str>) -> Result<Store> {
         let folder = folder_name(profile)?;
-        let appdata = std::env::var_os("APPDATA").ok_or_else(|| anyhow!(tr!("Umgebungsvariable APPDATA fehlt", "The environment variable APPDATA is missing")))?;
-        Store::open_in(&PathBuf::from(appdata).join(folder))
+        Store::open_in(&data_dir()?.join(folder))
     }
 
     pub fn open_in(dir: &Path) -> Result<Store> {
         std::fs::create_dir_all(dir).with_context(|| trf!("Ordner {} kann nicht angelegt werden", "The folder {} cannot be created", dir.display()))?;
+        // Where the system does not keep the users' folders apart by itself, this one is closed
+        // to the others.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
         let db = Connection::open(dir.join("history.db")).context(tr!("Verlaufsdatenbank kann nicht geöffnet werden", "The history database cannot be opened"))?;
         db.execute("CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY AUTOINCREMENT, record BLOB NOT NULL)", [])?;
         db.execute("CREATE TABLE IF NOT EXISTS own_contacts (id INTEGER PRIMARY KEY AUTOINCREMENT, record BLOB NOT NULL)", [])?;
@@ -282,6 +289,27 @@ pub fn folder_name(profile: Option<&str>) -> Result<String> {
 
 /// Ids of the user's own contacts start with this, so they cannot collide with ids of the
 /// corporate directory.
+/// The user's roaming application data folder.
+#[cfg(windows)]
+fn data_dir() -> Result<PathBuf> {
+    let appdata = std::env::var_os("APPDATA").ok_or_else(|| anyhow!(tr!("Umgebungsvariable APPDATA fehlt", "The environment variable APPDATA is missing")))?;
+    Ok(PathBuf::from(appdata))
+}
+
+/// The user's folder for the data of programs, as the desktops agree on it.
+#[cfg(not(windows))]
+fn data_dir() -> Result<PathBuf> {
+    xdg_data_dir(std::env::var_os("XDG_DATA_HOME"), std::env::var_os("HOME"))
+        .ok_or_else(|| anyhow!(tr!("Umgebungsvariable HOME fehlt", "The environment variable HOME is missing")))
+}
+
+/// `$XDG_DATA_HOME`, which counts only as a full path, and `~/.local/share` without it.
+#[cfg(any(not(windows), test))]
+fn xdg_data_dir(xdg_data_home: Option<std::ffi::OsString>, home: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let full = |folder: Option<std::ffi::OsString>| folder.map(PathBuf::from).filter(|folder| folder.has_root());
+    full(xdg_data_home).or_else(|| Some(full(home)?.join(".local").join("share")))
+}
+
 const OWN_CONTACT_PREFIX: &str = "own-";
 
 /// The database row of an own contact's id; `None` for a contact not saved yet.
@@ -329,6 +357,21 @@ mod dpapi {
 
     pub fn unprotect(data: &[u8]) -> Result<Vec<u8>> {
         crypt(data, false)
+    }
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    #[test]
+    fn the_data_folder_follows_the_desktop_convention() {
+        let dir = |xdg: Option<&str>, home: Option<&str>| xdg_data_dir(xdg.map(Into::into), home.map(Into::into));
+        assert_eq!(dir(Some("/data"), Some("/home/u")), Some(PathBuf::from("/data")));
+        assert_eq!(dir(None, Some("/home/u")), Some(Path::new("/home/u").join(".local").join("share")));
+        // A path that is not a full one is to be ignored.
+        assert_eq!(dir(Some("data"), Some("/home/u")), Some(Path::new("/home/u").join(".local").join("share")));
+        assert_eq!(dir(Some(""), None), None);
     }
 }
 

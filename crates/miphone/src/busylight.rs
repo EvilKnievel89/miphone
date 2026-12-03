@@ -1,21 +1,19 @@
 //! Shows calls on a presence light (Kuando Busylight) by telling the program that drives the
 //! light, "BusylightRust", what the softphone is doing.
 //!
-//! That program offers the named pipe `\\.\pipe\BusylightRust`. A client opens it for writing
-//! and sends lines of text: `ringing`, `incall` or `idle`, and `name <text>` to say who it is.
+//! That program offers the named pipe `\\.\pipe\BusylightRust` on Windows and the socket
+//! `$XDG_RUNTIME_DIR/BusylightRust.sock` elsewhere. A client opens it for writing and sends
+//! lines of text: `ringing`, `incall` or `idle`, and `name <text>` to say who it is.
 //! The state holds only as long as the connection is open, so the light goes back to idle by
 //! itself should this program end without saying so.
 //!
-//! The pipe is only opened while a call rings or is in progress. If the other program does not
+//! The connection is only made while a call rings or is in progress. If the other program does not
 //! run, nothing happens; it is looked for again every few seconds for as long as the call lasts,
 //! so the light also comes on if that program is started or restarted during a call.
 
-use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
-
-const PIPE: &str = r"\\.\pipe\BusylightRust";
 
 /// While a call is shown, the state is sent again this often. This is how a lost connection
 /// is noticed and made anew.
@@ -59,7 +57,7 @@ impl Busylight {
         let shared = wanted.clone();
         // Not joined on drop: should the other end ever stop reading, a write could block, and
         // that must not keep this program from closing. The thread ends by itself.
-        let spawned = std::thread::Builder::new().name("busylight".into()).spawn(move || run(&shared, PIPE));
+        let spawned = std::thread::Builder::new().name("busylight".into()).spawn(move || run(&shared, connect));
         if spawned.is_err() {
             wanted.0.lock().unwrap().stop = true;
         }
@@ -83,8 +81,9 @@ impl Drop for Busylight {
     }
 }
 
-fn run(shared: &(Mutex<Wanted>, Condvar), pipe_name: &str) {
-    let mut pipe: Option<File> = None;
+/// `connect` makes the connection to the other program, if that runs.
+fn run<C: Write>(shared: &(Mutex<Wanted>, Condvar), connect: impl Fn() -> Option<C>) {
+    let mut pipe: Option<C> = None;
     let mut shown = Light::Idle;
     loop {
         let light = {
@@ -104,15 +103,15 @@ fn run(shared: &(Mutex<Wanted>, Condvar), pipe_name: &str) {
                 let _ = pipe.write_all(light.line().as_bytes());
             }
         } else {
-            send(&mut pipe, pipe_name, light);
+            send(&mut pipe, &connect, light);
         }
     }
-    // Dropping the pipe here closes it, which the other end takes as idle.
+    // Dropping the connection here closes it, which the other end takes as idle.
 }
 
 /// Sends the state, over the open connection or a new one. Without the other program running
 /// this does nothing; the next repeat tries again.
-fn send(pipe: &mut Option<File>, pipe_name: &str, light: Light) {
+fn send<C: Write>(pipe: &mut Option<C>, connect: &impl Fn() -> Option<C>, light: Light) {
     if let Some(open) = pipe {
         if open.write_all(light.line().as_bytes()).is_ok() {
             return;
@@ -120,7 +119,7 @@ fn send(pipe: &mut Option<File>, pipe_name: &str, light: Light) {
         // The other end is gone, perhaps restarted: try a new connection right away.
         *pipe = None;
     }
-    let Some(mut fresh) = open(pipe_name) else { return };
+    let Some(mut fresh) = connect() else { return };
     if fresh.write_all(format!("name miphone\n{}", light.line()).as_bytes()).is_ok() {
         *pipe = Some(fresh);
     }
@@ -129,16 +128,29 @@ fn send(pipe: &mut Option<File>, pipe_name: &str, light: Light) {
 /// Opens the pipe. It is busy for a moment whenever another program has just connected, which
 /// is worth a few quick tries; any other failure means the program driving the light does not
 /// run.
-fn open(pipe_name: &str) -> Option<File> {
+#[cfg(windows)]
+fn connect() -> Option<std::fs::File> {
+    const PIPE: &str = r"\\.\pipe\BusylightRust";
     const ERROR_PIPE_BUSY: i32 = 231;
     for _ in 0..10 {
-        match OpenOptions::new().write(true).open(pipe_name) {
+        match std::fs::OpenOptions::new().write(true).open(PIPE) {
             Ok(pipe) => return Some(pipe),
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => return None,
         }
     }
     None
+}
+
+/// Connects to the socket in the folder the system keeps for the logged-in user. Any failure
+/// means the program driving the light does not run.
+#[cfg(unix)]
+fn connect() -> Option<std::os::unix::net::UnixStream> {
+    let folder = std::env::var_os("XDG_RUNTIME_DIR").filter(|folder| !folder.is_empty())?;
+    let socket = std::os::unix::net::UnixStream::connect(std::path::Path::new(&folder).join("BusylightRust.sock")).ok()?;
+    // Should the other end stop reading, this gives up rather than wait for it.
+    socket.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
+    Some(socket)
 }
 
 #[cfg(test)]
@@ -150,11 +162,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("pipe");
         std::fs::write(&path, "").unwrap();
-        let name = path.to_str().unwrap().to_string();
+        let file = path.clone();
 
         let wanted = Arc::new((Mutex::new(Wanted::default()), Condvar::new()));
         let shared = wanted.clone();
-        let thread = std::thread::spawn(move || run(&shared, &name));
+        let thread = std::thread::spawn(move || run(&shared, || std::fs::OpenOptions::new().write(true).open(&file).ok()));
         let light = Busylight { wanted };
         steps(&light);
         drop(light);
@@ -189,10 +201,10 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_pipe_is_no_error() {
+    fn a_program_that_does_not_run_is_no_error() {
         let wanted = Arc::new((Mutex::new(Wanted::default()), Condvar::new()));
         let shared = wanted.clone();
-        let thread = std::thread::spawn(move || run(&shared, r"\\.\pipe\miphone-test-not-there"));
+        let thread = std::thread::spawn(move || run(&shared, || None::<std::fs::File>));
         let light = Busylight { wanted };
         light.set(Light::InCall);
         settle();
