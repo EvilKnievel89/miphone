@@ -19,8 +19,13 @@ pub const REPOSITORY: Option<&str> = option_env!("GITHUB_REPOSITORY");
 /// The version of the running program.
 pub const CURRENT: &str = env!("CARGO_PKG_VERSION");
 
-/// The end of the name of the archive a release carries for this system.
+/// The end of the name of the archive a release carries for this system. A release without
+/// such an archive is not offered, so a program never replaces itself with one for another
+/// system.
+#[cfg(windows)]
 const ARCHIVE_SUFFIX: &str = "-windows-x64.zip";
+#[cfg(not(windows))]
+const ARCHIVE_SUFFIX: &str = "-linux-x64.zip";
 /// The programs in the archive: the one with the window, which is the one that updates
 /// itself, and the one for the console, which is replaced if it lies next to it.
 const WINDOW_PROGRAM: &str = "miphone-gui.exe";
@@ -271,8 +276,8 @@ mod tests {
             "assets": [
                 { "name": "notes.txt", "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/notes.txt") },
                 {
-                    "name": format!("miphone-{tag}-windows-x64.zip"),
-                    "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/miphone-{tag}-windows-x64.zip"),
+                    "name": format!("miphone-{tag}{ARCHIVE_SUFFIX}"),
+                    "browser_download_url": format!("https://github.com/{REPO}/releases/download/{tag}/miphone-{tag}{ARCHIVE_SUFFIX}"),
                     "size": 1234,
                     "digest": "sha256:ABCDEF",
                 },
@@ -297,7 +302,7 @@ mod tests {
         let found = choose(all(), REPO, "0.2.0").unwrap();
         assert_eq!((found.version.as_str(), found.size, found.sha256.as_deref()), ("0.2.1", 1234, Some("abcdef")));
         assert_eq!(found.page, format!("https://github.com/{REPO}/releases/tag/v0.2.1"));
-        assert!(found.archive.ends_with("/v0.2.1/miphone-v0.2.1-windows-x64.zip"));
+        assert!(found.archive.ends_with(&format!("/v0.2.1/miphone-v0.2.1{ARCHIVE_SUFFIX}")));
         // Pre-releases are for those who run one; they also get the release that follows.
         assert_eq!(choose(all(), REPO, "0.2.1-pre.1").unwrap().version, "0.3.0-pre.2");
         assert_eq!(choose(vec![published("v0.2.1", false)], REPO, "0.2.1-pre.3").unwrap().version, "0.2.1");
@@ -313,7 +318,7 @@ mod tests {
         let mut empty = published("v9.0.1", false);
         empty.assets.clear();
         let mut elsewhere = published("v9.0.2", false);
-        elsewhere.assets[1].browser_download_url = "https://example.org/miphone-v9.0.2-windows-x64.zip".into();
+        elsewhere.assets[1].browser_download_url = format!("https://example.org/miphone-v9.0.2{ARCHIVE_SUFFIX}");
         assert_eq!(choose(vec![draft, empty, elsewhere], REPO, "0.1.0"), None);
         // Releases of another repository are not ours either.
         assert_eq!(choose(vec![published("v9.0.3", false)], "someone/else", "0.1.0"), None);
