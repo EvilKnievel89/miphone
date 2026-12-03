@@ -14,7 +14,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
+        # The older Ubuntu, so that what is built there also runs on systems with an older C library.
+        os: [windows-latest, ubuntu-22.04]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -33,3 +34,24 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      # The programs as they are at this commit, to try out on Linux. GitHub's own packing of
+      # the files forgets that they are programs, hence the archive.
+      - name: Build the programs for Linux
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        run: |
+          cargo build --release --workspace --locked
+          name="miphone-linux-x64-${GITHUB_SHA::7}"
+          mkdir "$name"
+          cp target/release/miphone-gui target/release/miphone README.md LICENSE config.example.toml "$name"
+          cp crates/miphone/assets/ringtones/NOTICE.txt "$name/ringtones-NOTICE.txt"
+          tar -czf "$name.tar.gz" "$name"
+          echo "ARCHIVE=$name" >> "$GITHUB_ENV"
+
+      - name: Keep the programs for Linux
+        if: runner.os == 'Linux' && github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ARCHIVE }}
+          path: ${{ env.ARCHIVE }}.tar.gz
+          retention-days: 30
