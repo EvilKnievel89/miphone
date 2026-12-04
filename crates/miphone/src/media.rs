@@ -53,7 +53,13 @@ pub fn list_devices() -> (Vec<String>, Vec<String>) {
         names.dedup();
         names
     };
-    (names(host.input_devices().ok().map(Iterator::collect)), names(host.output_devices().ok().map(Iterator::collect)))
+    (names(host.input_devices().ok().map(|inputs| inputs.filter(|input| !is_monitor(input)).collect())), names(host.output_devices().ok().map(Iterator::collect)))
+}
+
+/// A sound server lists, beside the microphones, an input for each speaker that hands over
+/// what the speaker plays. That is nothing to offer as a microphone.
+fn is_monitor(device: &cpal::Device) -> bool {
+    device.id().is_ok_and(|id| id.to_string().ends_with(".monitor"))
 }
 
 pub(crate) fn device_name(device: &cpal::Device) -> Option<String> {
@@ -388,17 +394,44 @@ fn audio_thread(sh: Arc<Shared>, settings: AudioSettings) {
     drop(output);
 }
 
+/// How much sound the device takes or hands over at a time where the program says so.
+const BUFFER: Duration = Duration::from_millis(20);
+
+/// What a stream is opened with: the device's own format, and a buffer that keeps the delay
+/// short. The sound servers of Linux buffer up to seconds unless told otherwise; Windows
+/// chooses well by itself.
+pub(crate) fn stream_config(supported: cpal::SupportedStreamConfig) -> cpal::StreamConfig {
+    let sizes = *supported.buffer_size();
+    let mut config: cpal::StreamConfig = supported.into();
+    if cfg!(not(windows)) {
+        config.buffer_size = buffer_size(config.sample_rate, sizes);
+    }
+    config
+}
+
+/// `BUFFER` in frames at this rate, within what the device allows.
+fn buffer_size(rate: u32, sizes: cpal::SupportedBufferSize) -> cpal::BufferSize {
+    let wanted = (rate as u64 * BUFFER.as_millis() as u64 / 1000) as u32;
+    match sizes {
+        cpal::SupportedBufferSize::Range { min, max } if min <= max => cpal::BufferSize::Fixed(wanted.clamp(min, max)),
+        _ => cpal::BufferSize::Default,
+    }
+}
+
 fn open_output(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>) -> anyhow::Result<cpal::Stream> {
     // A chosen device that has disappeared (unplugged headset) falls back to the default.
     let chosen = name.and_then(|n| host.output_devices().ok()?.find(|d| device_name(d).as_deref() == Some(n)));
     let device = chosen.or_else(|| host.default_output_device()).ok_or_else(|| anyhow::anyhow!(tr!("kein Ausgabegeraet", "no output device")))?;
     let supported = device.default_output_config()?;
     let format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
+    let config = stream_config(supported);
     let stream = match format {
         cpal::SampleFormat::F32 => build_output::<f32>(&device, &config, sh)?,
         cpal::SampleFormat::I16 => build_output::<i16>(&device, &config, sh)?,
         cpal::SampleFormat::U16 => build_output::<u16>(&device, &config, sh)?,
+        cpal::SampleFormat::I32 => build_output::<i32>(&device, &config, sh)?,
+        cpal::SampleFormat::I24 => build_output::<cpal::I24>(&device, &config, sh)?,
+        cpal::SampleFormat::U8 => build_output::<u8>(&device, &config, sh)?,
         other => anyhow::bail!(trf!("nicht unterstuetztes Ausgabeformat {other:?}", "unsupported output format {other:?}")),
     };
     stream.play()?;
@@ -410,11 +443,14 @@ fn open_input(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>, settings: 
     let device = chosen.or_else(|| host.default_input_device()).ok_or_else(|| anyhow::anyhow!(tr!("kein Eingabegeraet", "no input device")))?;
     let supported = device.default_input_config()?;
     let format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
+    let config = stream_config(supported);
     let stream = match format {
         cpal::SampleFormat::F32 => build_input::<f32>(&device, &config, sh, settings)?,
         cpal::SampleFormat::I16 => build_input::<i16>(&device, &config, sh, settings)?,
         cpal::SampleFormat::U16 => build_input::<u16>(&device, &config, sh, settings)?,
+        cpal::SampleFormat::I32 => build_input::<i32>(&device, &config, sh, settings)?,
+        cpal::SampleFormat::I24 => build_input::<cpal::I24>(&device, &config, sh, settings)?,
+        cpal::SampleFormat::U8 => build_input::<u8>(&device, &config, sh, settings)?,
         other => anyhow::bail!(trf!("nicht unterstuetztes Eingabeformat {other:?}", "unsupported input format {other:?}")),
     };
     stream.play()?;
@@ -664,6 +700,15 @@ fn sample_rate_hz(config: &cpal::StreamConfig) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_buffer_is_short_and_within_what_the_device_allows() {
+        use cpal::{BufferSize, SupportedBufferSize};
+        assert_eq!(buffer_size(48_000, SupportedBufferSize::Range { min: 1, max: 100_000 }), BufferSize::Fixed(960));
+        assert_eq!(buffer_size(44_100, SupportedBufferSize::Range { min: 1024, max: 8192 }), BufferSize::Fixed(1024));
+        assert_eq!(buffer_size(48_000, SupportedBufferSize::Range { min: 16, max: 512 }), BufferSize::Fixed(512));
+        assert_eq!(buffer_size(48_000, SupportedBufferSize::Unknown), BufferSize::Default);
+    }
 
     fn config(remote: SocketAddr, codec: AudioCodec, pt: u8) -> MediaConfig {
         MediaConfig { remote: Some(remote), codec, payload_type: pt, dtmf_payload_type: Some(101), send: true, recv: true }
