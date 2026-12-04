@@ -1,6 +1,6 @@
 [package]
 name = "misip"
-version = "0.5.3"
+version = "0.5.4-pre.1"
 edition = "2024"
 license = "MIT"
 
