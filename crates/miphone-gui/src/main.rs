@@ -2959,13 +2959,16 @@ impl App {
         ui.add_space(16.0);
         self.update_settings(ui);
         ui.add_space(16.0);
-        if self.store.as_ref().is_some_and(Store::key_in_file) {
+        if let Some(store) = self.store.as_ref().filter(|store| store.key_in_file()) {
             ui.label(egui::RichText::new(tr!("Gespeicherte Daten", "Saved data")).strong());
             let text = tr!(
-                "Es wurde kein Schlüsselbund gefunden (KWallet, GNOME Keyring). Der Schlüssel der gespeicherten Daten liegt deshalb als Datei im Datenordner und ist nur durch die Dateirechte geschützt.",
-                "No keyring was found (KWallet, GNOME Keyring). So the key of the saved data lies in a file in the data folder and is protected by the file's permissions only."
+                "Der Schlüssel der gespeicherten Daten liegt als Datei im Datenordner und ist nur durch die Dateirechte geschützt, weil er nicht im Schlüsselbund (KWallet, GNOME Keyring) abgelegt werden konnte.",
+                "The key of the saved data lies in a file in the data folder and is protected by the file's permissions only, because it could not be put into the keyring (KWallet, GNOME Keyring)."
             );
             ui.label(egui::RichText::new(text).weak().small());
+            if let Some(problem) = store.keyring_problem() {
+                ui.label(egui::RichText::new(trf!("Meldung des Schlüsselbunds: {problem}", "The keyring said: {problem}")).weak().small());
+            }
             ui.add_space(16.0);
         }
         // Tells a slow window apart: `Cpu` means the picture is computed without a graphics card.
