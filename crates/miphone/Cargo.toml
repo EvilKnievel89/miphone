@@ -34,6 +34,8 @@ windows-sys = { version = "0.61.2", features = ["Win32_Security_Cryptography", "
 
 [target.'cfg(not(windows))'.dependencies]
 aes-gcm = "0.11.1"
+# Sound goes through the desktop's sound server (PulseAudio, or PipeWire speaking its protocol).
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
 hickory-resolver = "0.26.4"
 secret-service = { version = "6.0.0", features = ["crypto-rust"] }
 

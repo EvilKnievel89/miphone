@@ -310,11 +310,14 @@ fn play(shared: Arc<Shared>, sound: Sound, outputs: Vec<String>, what: &str, lim
 fn open_stream(device: &cpal::Device, sound: Arc<Sound>, shared: Arc<Shared>) -> Result<cpal::Stream> {
     let supported = device.default_output_config()?;
     let format = supported.sample_format();
-    let config: cpal::StreamConfig = supported.into();
+    let config = crate::media::stream_config(supported);
     let stream = match format {
         cpal::SampleFormat::F32 => build_stream::<f32>(device, &config, sound, shared)?,
         cpal::SampleFormat::I16 => build_stream::<i16>(device, &config, sound, shared)?,
         cpal::SampleFormat::U16 => build_stream::<u16>(device, &config, sound, shared)?,
+        cpal::SampleFormat::I32 => build_stream::<i32>(device, &config, sound, shared)?,
+        cpal::SampleFormat::I24 => build_stream::<cpal::I24>(device, &config, sound, shared)?,
+        cpal::SampleFormat::U8 => build_stream::<u8>(device, &config, sound, shared)?,
         other => bail!(trf!("nicht unterstütztes Ausgabeformat {other:?}", "unsupported output format {other:?}")),
     };
     stream.play()?;
