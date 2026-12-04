@@ -28,8 +28,14 @@ const ARCHIVE_SUFFIX: &str = "-windows-x64.zip";
 const ARCHIVE_SUFFIX: &str = "-linux-x64.zip";
 /// The programs in the archive: the one with the window, which is the one that updates
 /// itself, and the one for the console, which is replaced if it lies next to it.
+#[cfg(windows)]
 const WINDOW_PROGRAM: &str = "miphone-gui.exe";
+#[cfg(windows)]
 const CONSOLE_PROGRAM: &str = "miphone.exe";
+#[cfg(not(windows))]
+const WINDOW_PROGRAM: &str = "miphone-gui";
+#[cfg(not(windows))]
+const CONSOLE_PROGRAM: &str = "miphone";
 /// Nothing larger than this is downloaded or unpacked.
 const MAX_SIZE: u64 = 200 * 1024 * 1024;
 
@@ -145,6 +151,19 @@ pub async fn check(repository: &str, current: &str) -> Result<Option<Release>> {
     Ok(choose(response.json().await?, repository, current))
 }
 
+/// Whether the program can be replaced where it lies. It cannot where the system's package
+/// manager or an administrator put it; there the updates come the way the program came.
+pub fn can_install() -> bool {
+    static FOUND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FOUND.get_or_init(|| {
+        let Ok(program) = std::env::current_exe() else { return false };
+        let trial = beside(&program, "new");
+        let writable = std::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&trial).is_ok();
+        let _ = std::fs::remove_file(&trial);
+        writable
+    })
+}
+
 /// Downloads the release and puts its programs in the place of the running ones. Returns
 /// the path of the program to start again; the running one goes on until it is closed.
 pub async fn install(release: &Release) -> Result<PathBuf> {
@@ -204,6 +223,18 @@ fn unpack(zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str) -> Resu
     Ok(None)
 }
 
+/// Writes a program of the download beside the one it is to replace.
+fn write_program(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    std::fs::write(path, data)?;
+    // An archive need not say that its files are programs.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
 /// Puts the new file in the place of the old one. A program that runs cannot be written
 /// to, but it can be renamed: it stays beside as `.old` until `clean_up` removes it.
 fn swap(new: &Path, place: &Path) -> Result<()> {
@@ -228,11 +259,11 @@ fn replace(program: &Path, archive: &[u8]) -> Result<()> {
 
     // Everything is written before anything is replaced.
     let new = beside(program, "new");
-    std::fs::write(&new, window).with_context(|| format!("the folder {} cannot be written to", folder.display()))?;
+    write_program(&new, &window).with_context(|| format!("the folder {} cannot be written to", folder.display()))?;
     let console = match console {
         Some(data) => {
             let new = beside(&console_place, "new");
-            std::fs::write(&new, data).is_ok().then_some(new)
+            write_program(&new, &data).is_ok().then_some(new)
         }
         None => None,
     };
@@ -342,16 +373,22 @@ mod tests {
         for path in [&program, &console, &other] {
             std::fs::write(path, b"old").unwrap();
         }
-        let new = archive(&[("miphone-v9/README.md", b"new readme"), ("miphone-v9/miphone-gui.exe", b"new window"), ("miphone-v9/miphone.exe", b"new console")]);
+        let in_folder = |name: &str| format!("miphone-v9/{name}");
+        let new = archive(&[("miphone-v9/README.md", b"new readme"), (&in_folder(WINDOW_PROGRAM), b"new window"), (&in_folder(CONSOLE_PROGRAM), b"new console")]);
         replace(&program, &new).unwrap();
         assert_eq!(std::fs::read(&program).unwrap(), b"new window");
         assert_eq!(std::fs::read(&console).unwrap(), b"new console");
         assert_eq!(std::fs::read(&other).unwrap(), b"old");
         assert_eq!(std::fs::read(beside(&program, "old")).unwrap(), b"old");
         assert!(!beside(&program, "new").exists() && !beside(&console, "new").exists());
+        #[cfg(unix)]
+        for path in [&program, &console] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o755, "{}", path.display());
+        }
 
         // An archive without the program changes nothing.
-        let error = replace(&program, &archive(&[("miphone-v9/miphone.exe", b"newer console")])).unwrap_err();
+        let error = replace(&program, &archive(&[(&in_folder(CONSOLE_PROGRAM), b"newer console")])).unwrap_err();
         assert!(error.to_string().contains(WINDOW_PROGRAM), "{error}");
         assert!(replace(&program, b"not an archive").is_err());
         assert_eq!(std::fs::read(&program).unwrap(), b"new window");
@@ -363,7 +400,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let program = dir.path().join(WINDOW_PROGRAM);
         std::fs::write(&program, b"old").unwrap();
-        replace(&program, &archive(&[("miphone-gui.exe", b"new window"), ("miphone.exe", b"new console")])).unwrap();
+        replace(&program, &archive(&[(WINDOW_PROGRAM, b"new window"), (CONSOLE_PROGRAM, b"new console")])).unwrap();
         assert_eq!(std::fs::read(&program).unwrap(), b"new window");
         assert!(!dir.path().join(CONSOLE_PROGRAM).exists());
     }

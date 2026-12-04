@@ -6,12 +6,19 @@ on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: write
-
 jobs:
-  release:
-    runs-on: windows-latest
+  build:
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - os: windows-latest
+            system: windows-x64
+          # The older Ubuntu, so that what is built there also runs on systems with an older C library.
+          - os: ubuntu-22.04
+            system: linux-x64
+    runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: pwsh
@@ -26,6 +33,11 @@ jobs:
             throw "Tag $env:GITHUB_REF_NAME does not match the version in crates/miphone-gui/Cargo.toml"
           }
 
+      - name: Install the libraries the build needs
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config libasound2-dev libssl-dev zip
+
       - name: Install Rust
         run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
 
@@ -34,20 +46,50 @@ jobs:
       - name: Build
         run: cargo build --release --workspace --locked
 
-      - name: Pack
+      - name: Pack for Windows
+        if: runner.os == 'Windows'
         run: |
-          $name = "miphone-$env:GITHUB_REF_NAME-windows-x64"
+          $name = "miphone-$env:GITHUB_REF_NAME-${{ matrix.system }}"
           New-Item -ItemType Directory $name | Out-Null
           Copy-Item target/release/miphone-gui.exe, target/release/miphone.exe, README.md, LICENSE, config.example.toml $name
           Copy-Item crates/miphone/assets/ringtones/NOTICE.txt "$name/ringtones-NOTICE.txt"
           Compress-Archive -Path $name -DestinationPath "$name.zip"
-          "ASSET=$name.zip" >> $env:GITHUB_ENV
+
+      # zip, because it keeps in the archive that the files are programs.
+      - name: Pack for Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          name="miphone-$GITHUB_REF_NAME-${{ matrix.system }}"
+          mkdir "$name"
+          cp target/release/miphone-gui target/release/miphone README.md LICENSE config.example.toml "$name"
+          cp crates/miphone/assets/ringtones/NOTICE.txt "$name/ringtones-NOTICE.txt"
+          zip -r "$name.zip" "$name"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.system }}
+          path: miphone-${{ github.ref_name }}-${{ matrix.system }}.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  # Only when the programs for every system are there: a program that finds the release
+  # looks in it for the archive of its own system.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
 
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $options = @('--title', "miphone $env:GITHUB_REF_NAME", '--generate-notes', '--verify-tag')
-          if ($env:GITHUB_REF_NAME -match '-') { $options += '--prerelease' }
-          gh release create $env:GITHUB_REF_NAME $env:ASSET @options
-          if ($LASTEXITCODE -ne 0) { throw "gh release create failed with exit code $LASTEXITCODE" }
+          options=(--title "miphone $GITHUB_REF_NAME" --generate-notes --verify-tag)
+          case "$GITHUB_REF_NAME" in *-*) options+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" miphone-"$GITHUB_REF_NAME"-*.zip "${options[@]}"

@@ -1761,6 +1761,9 @@ impl App {
     /// Asks GitHub for a newer version, if this build knows where its releases are.
     fn look_for_update(&mut self, ctx: &egui::Context, asked: bool) {
         let Some(repository) = update::REPOSITORY else { return };
+        if !update::can_install() {
+            return;
+        }
         if matches!(self.update, UpdateState::Checking | UpdateState::Installing(_) | UpdateState::Restarting) {
             return;
         }
@@ -2980,6 +2983,15 @@ impl App {
         ui.label(egui::RichText::new("Updates").strong());
         if update::REPOSITORY.is_none() {
             let text = trf!("Version {}, selbst gebaut. Updates gibt es nur für die veröffentlichten Versionen.", "Version {}, self-built. Updates exist for the published versions only.", update::CURRENT);
+            ui.label(egui::RichText::new(text).weak().small());
+            return;
+        }
+        if !update::can_install() {
+            let text = trf!(
+                "Version {}. Der Ordner des Programms ist nicht beschreibbar; dort kann es sich nicht selbst aktualisieren.",
+                "Version {}. The folder of the program cannot be written to; there it cannot update itself.",
+                update::CURRENT
+            );
             ui.label(egui::RichText::new(text).weak().small());
             return;
         }
