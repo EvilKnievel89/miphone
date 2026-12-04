@@ -167,6 +167,12 @@ impl Store {
         self.protection.key_in_file()
     }
 
+    /// What the keyring said when it was asked for the key and did not hand it over or take
+    /// it, to tell a missing keyring from one that does not work.
+    pub fn keyring_problem(&self) -> Option<&str> {
+        self.protection.keyring_problem()
+    }
+
     fn settings_path(&self) -> PathBuf {
         self.dir.join("settings.dat")
     }

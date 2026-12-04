@@ -35,6 +35,10 @@ mod dpapi {
             false
         }
 
+        pub fn keyring_problem(&self) -> Option<&str> {
+            None
+        }
+
         /// Nothing is kept outside the folder.
         pub fn forget(&self, _dir: &Path) {}
 
@@ -90,6 +94,8 @@ mod own_key {
     pub struct Protection {
         cipher: Aes256Gcm,
         in_file: bool,
+        /// Why the keyring does not hold the key, if it was asked and that failed.
+        keyring_problem: Option<String>,
     }
 
     impl Protection {
@@ -104,14 +110,19 @@ mod own_key {
         }
 
         fn open_with(dir: &Path, keyring: &dyn Keyring) -> Result<Protection> {
-            let (key, in_file) = key(dir, keyring)?;
+            let Key { key, in_file, keyring_problem } = key(dir, keyring)?;
             let cipher = Aes256Gcm::new_from_slice(&key).map_err(|_| anyhow!("the key has the wrong length"))?;
-            Ok(Protection { cipher, in_file })
+            Ok(Protection { cipher, in_file, keyring_problem })
         }
 
         /// The key lies in a file in the store folder, because there is no keyring.
         pub fn key_in_file(&self) -> bool {
             self.in_file
+        }
+
+        /// What the keyring said when it was asked to hand over or keep the key and did not.
+        pub fn keyring_problem(&self) -> Option<&str> {
+            self.keyring_problem.as_deref()
         }
 
         /// Takes the key of the store in `dir` out of the keyring, when the store is deleted.
@@ -157,35 +168,48 @@ mod own_key {
         dir.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()
     }
 
-    /// The key of the store in `dir`, and whether it lies in the file there.
-    fn key(dir: &Path, keyring: &dyn Keyring) -> Result<(Vec<u8>, bool)> {
+    /// The key of a store and where it is kept.
+    struct Key {
+        key: Vec<u8>,
+        in_file: bool,
+        keyring_problem: Option<String>,
+    }
+
+    /// The key of the store in `dir`.
+    fn key(dir: &Path, keyring: &dyn Keyring) -> Result<Key> {
         let name = name(dir);
         let asked = keyring.lookup(&name);
         if let Ok(Some(key)) = &asked {
             if key.len() == KEY_LEN {
-                return Ok((key.clone(), false));
+                return Ok(Key { key: key.clone(), in_file: false, keyring_problem: None });
             }
         }
+        let reachable = asked.is_ok();
+        let mut keyring_problem = asked.err().map(|e| format!("{e:#}"));
         let file = dir.join(KEY_FILE);
         if let Ok(key) = std::fs::read(&file) {
             if key.len() == KEY_LEN {
-                return Ok((key, true));
+                return Ok(Key { key, in_file: true, keyring_problem });
             }
         }
-        if asked.is_err() && dir.join("settings.dat").exists() {
+        if !reachable && dir.join("settings.dat").exists() {
             // The key of what is stored here is in the keyring. A new one would put the data
             // out of reach for good as soon as something is saved.
-            bail!(crate::tr!(
-                "Der Schlüsselbund mit dem Schlüssel der gespeicherten Daten ist nicht erreichbar",
-                "The keyring with the key of the saved data cannot be reached"
+            bail!(crate::trf!(
+                "Der Schlüsselbund mit dem Schlüssel der gespeicherten Daten ist nicht erreichbar ({})",
+                "The keyring with the key of the saved data cannot be reached ({})",
+                keyring_problem.unwrap_or_default()
             ));
         }
         let key: [u8; KEY_LEN] = aes_gcm::Key::<Aes256Gcm>::generate().into();
-        if asked.is_ok() && keyring.store(&name, &key).is_ok() {
-            return Ok((key.to_vec(), false));
+        if reachable {
+            match keyring.store(&name, &key) {
+                Ok(()) => return Ok(Key { key: key.to_vec(), in_file: false, keyring_problem: None }),
+                Err(e) => keyring_problem = Some(format!("{e:#}")),
+            }
         }
         write_key_file(&file, &key).with_context(|| crate::trf!("Die Schlüsseldatei {} kann nicht geschrieben werden", "The key file {} cannot be written", file.display()))?;
-        Ok((key.to_vec(), true))
+        Ok(Key { key: key.to_vec(), in_file: true, keyring_problem })
     }
 
     /// Writes the file so that it is the user's alone from the start.
@@ -219,18 +243,23 @@ mod own_key {
             std::thread::spawn(work).join().map_err(|_| anyhow!("the keyring gave no answer"))?
         }
 
-        fn error(e: ::secret_service::Error) -> anyhow::Error {
-            anyhow!("{e}")
+        /// The error of the library, with the step it happened at.
+        fn at(step: &'static str) -> impl Fn(::secret_service::Error) -> anyhow::Error {
+            move |e| anyhow!("{step}: {e}")
+        }
+
+        fn connect() -> Result<SecretService<'static>> {
+            SecretService::connect(EncryptionType::Dh).map_err(at("connecting to the keyring (org.freedesktop.secrets)"))
         }
 
         impl Desktop {
             pub fn delete(&self, name: &str) -> Result<()> {
                 let name = name.to_string();
                 on_a_thread(move || {
-                    let service = SecretService::connect(EncryptionType::Dh).map_err(error)?;
-                    let found = service.search_items(HashMap::from([("application", APPLICATION), ("store", name.as_str())])).map_err(error)?;
+                    let service = connect()?;
+                    let found = service.search_items(HashMap::from([("application", APPLICATION), ("store", name.as_str())])).map_err(at("searching the keyring"))?;
                     for item in found.unlocked.iter().chain(&found.locked) {
-                        item.delete().map_err(error)?;
+                        item.delete().map_err(at("deleting the key"))?;
                     }
                     Ok(())
                 })
@@ -241,24 +270,24 @@ mod own_key {
             fn lookup(&self, name: &str) -> Result<Option<Vec<u8>>> {
                 let name = name.to_string();
                 on_a_thread(move || {
-                    let service = SecretService::connect(EncryptionType::Dh).map_err(error)?;
-                    let found = service.search_items(HashMap::from([("application", APPLICATION), ("store", name.as_str())])).map_err(error)?;
+                    let service = connect()?;
+                    let found = service.search_items(HashMap::from([("application", APPLICATION), ("store", name.as_str())])).map_err(at("searching the keyring"))?;
                     let Some(item) = found.unlocked.first().or(found.locked.first()) else { return Ok(None) };
                     // Asks the user for the password of the keyring, if it is locked.
-                    item.ensure_unlocked().map_err(error)?;
-                    Ok(Some(item.get_secret().map_err(error)?))
+                    item.ensure_unlocked().map_err(at("unlocking the key"))?;
+                    Ok(Some(item.get_secret().map_err(at("reading the key"))?))
                 })
             }
 
             fn store(&self, name: &str, key: &[u8]) -> Result<()> {
                 let (name, key) = (name.to_string(), key.to_vec());
                 on_a_thread(move || {
-                    let service = SecretService::connect(EncryptionType::Dh).map_err(error)?;
-                    let collection = service.get_default_collection().or_else(|_| service.get_any_collection()).map_err(error)?;
-                    collection.ensure_unlocked().map_err(error)?;
+                    let service = connect()?;
+                    let collection = service.get_default_collection().or_else(|_| service.get_any_collection()).map_err(at("opening the default keyring"))?;
+                    collection.ensure_unlocked().map_err(at("unlocking the keyring"))?;
                     let label = format!("miphone ({name})");
                     let attributes = HashMap::from([("application", APPLICATION), ("store", name.as_str())]);
-                    collection.create_item(&label, attributes, &key, true, "application/octet-stream").map_err(error)?;
+                    collection.create_item(&label, attributes, &key, true, "application/octet-stream").map_err(at("saving the key in the keyring"))?;
                     Ok(())
                 })
             }
@@ -320,6 +349,7 @@ mod own_key {
             let dir = tempfile::tempdir().unwrap();
             let first = Protection::open_with(dir.path(), &NoKeyring).unwrap();
             assert!(first.key_in_file());
+            assert_eq!(first.keyring_problem(), Some("no keyring"));
             assert_eq!(std::fs::read(dir.path().join(KEY_FILE)).unwrap().len(), KEY_LEN);
             #[cfg(unix)]
             {
@@ -330,7 +360,7 @@ mod own_key {
             assert_eq!(Protection::open_with(dir.path(), &NoKeyring).unwrap().unprotect(&blob).unwrap(), b"geheim");
             // The file stays what counts when a keyring turns up later.
             let later = Protection::open_with(dir.path(), &Kept::default()).unwrap();
-            assert!(later.key_in_file());
+            assert!(later.key_in_file() && later.keyring_problem().is_none());
             assert_eq!(later.unprotect(&blob).unwrap(), b"geheim");
         }
 
