@@ -8,8 +8,9 @@ This is an independent project. It is not affiliated with, endorsed by or suppor
 Mitel. "Mitel" and "MiCollab" are trademarks of their owner. The program contains no code or
 assets from the original client; it talks to the server over the same network protocols.
 
-Windows only. The user interface is in German on a German Windows and in English on every
-other; it follows the display language of Windows.
+For Windows and Linux (x86_64). The user interface is in German on a German system and in
+English on every other; it follows the display language of Windows, or `LC_ALL`,
+`LC_MESSAGES` and `LANG` on Linux.
 
 ## What it does
 
@@ -30,55 +31,74 @@ other; it follows the display language of Windows.
   devices, with its own volume.
 - **Headset buttons**: answer, hang up and mute with the buttons of a USB headset, which
   shows ringing and the call in progress (standard USB HID telephony, no software of the
-  maker needed). Off until switched on in the settings.
+  maker needed). Off until switched on in the settings. Windows only so far.
 - **Presence light**: shows ringing and calls on a Kuando Busylight, by telling the program
-  that drives the light (BusylightRust, over its named pipe). Off until switched on in the
-  settings; does nothing if that program does not run.
+  that drives the light (BusylightRust, over its named pipe; on Linux over the socket
+  `$XDG_RUNTIME_DIR/BusylightRust.sock`). Off until switched on in the settings; does
+  nothing if that program does not run.
 - **Noise suppression** for the microphone (RNNoise), to be switched off in the settings.
 - **Ringback and busy tone** on outgoing calls, made by the program (425 Hz in the German
   rhythm) unless the other end sends sound of its own.
 - **A short tone when a call is connected and when it ends**, as on mobile phones.
 - **Updates**: the released program looks for a newer release on GitHub, asks, and then
   replaces itself and starts again. Those who run a pre-release are offered pre-releases
-  too. To be switched off in the settings.
+  too. To be switched off in the settings. A program in a folder it cannot write to does
+  not update itself.
 - **External address books**: any number of CardDAV address books, found by the search.
 - **Own contacts**: contacts the user creates, stored encrypted on the computer only.
 - **Call history**, kept locally.
 - **Local data is encrypted** with the Windows account (DPAPI) under `%APPDATA%\miphone`.
-  The password is stored only if "stay signed in" is ticked.
+  On Linux it lies under `$XDG_DATA_HOME/miphone` (usually `~/.local/share/miphone`),
+  encrypted with a key that is kept in the keyring of the desktop (KWallet, GNOME Keyring
+  or another Secret Service). Without a keyring the key lies in a file beside the data,
+  readable for the user only, and the settings say so. The password is stored only if
+  "stay signed in" is ticked.
 
 Not implemented: attended transfer, conference and a second call, echo cancellation,
 video, chat, voicemail, SRTP, CloudLink and OIDC sign-in.
 
 ## Building
 
-Requirements: a current Rust toolchain (edition 2024) with the MSVC target, and CMake for
-the bundled Opus library.
+Requirements: a current Rust toolchain (edition 2024), on Windows with the MSVC target, and
+CMake for the bundled Opus library. On Linux also a C compiler, `pkg-config` and the
+development files of ALSA and OpenSSL:
+
+```
+sudo apt install build-essential cmake pkg-config libasound2-dev libssl-dev   # Debian, Ubuntu
+sudo pacman -S --needed base-devel cmake pkgconf alsa-lib openssl             # Arch, CachyOS
+```
 
 ```
 cargo build --release
 ```
 
-This produces two programs in `target\release`:
+This produces two programs in `target/release` (on Windows with `.exe` at the end):
 
 | Program | Purpose |
 |---|---|
-| `miphone-gui.exe` | The softphone with its window. |
-| `miphone.exe` | A command line version for testing, configured through a file. |
+| `miphone-gui` | The softphone with its window. |
+| `miphone` | A command line version for testing, configured through a file. |
 
 Run the tests with `cargo test --workspace`. They need no server.
 
+## Running on Linux
+
+The released archive `miphone-<version>-linux-x64.zip` holds both programs; unpack it into a
+folder of your own and start `miphone-gui`. It needs a desktop with Wayland or X11, OpenSSL 3
+and a sound server that speaks the PulseAudio protocol (PipeWire with `pipewire-pulse`, or
+PulseAudio), as the usual desktops have them.
+
 ## Using the window
 
-Start `miphone-gui.exe` and enter the MiCollab server, user name and password. After
+Start `miphone-gui` and enter the MiCollab server, user name and password. After
 sign-in the window has four pages: phone, contacts, history and settings.
 
 Only one softphone can be registered for an extension at a time. Switch the softphone of
 the original client off before using this one.
 
-`miphone-gui.exe --profile:<name>` uses a profile: settings, contacts and history are then
-kept in `%APPDATA%\miphone.<name>` instead of `%APPDATA%\miphone`, so several accounts can be
-used side by side. The name may contain letters, digits, `-` and `_`.
+`miphone-gui --profile:<name>` uses a profile: settings, contacts and history are then
+kept in `%APPDATA%\miphone.<name>` instead of `%APPDATA%\miphone` (on Linux in
+`miphone.<name>` beside `miphone`), so several accounts can be used side by side. The name may contain letters, digits, `-` and `_`.
 
 External address books are added in the settings under "External address books", which
 opens a window of its own with a table of them. So far these are CardDAV servers, with or
@@ -86,7 +106,7 @@ without a login (HTTPS only; the password is stored encrypted like everything el
 book is downloaded at every start and kept encrypted for the next one. Their contacts are
 not listed; a search in the company contacts finds them, and they give callers their names.
 
-`miphone-gui.exe --demo` opens the window with sample data and without any network
+`miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=call`,
 `incoming`, `history`, `settings`, `status`, `update`, `contacts`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
 `login`, `reset`.
