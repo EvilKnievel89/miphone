@@ -33,6 +33,17 @@ use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
 use tokio::sync::mpsc;
 
+/// The debug build has a console window: there it shows the SIP traffic, the provisioning
+/// and every status message, like `miphone --verbose`.
+const VERBOSE: bool = cfg!(debug_assertions);
+
+/// Writes a line to the console of the debug build, with the time.
+fn console(text: &str) {
+    if VERBOSE {
+        eprintln!("[{}] {text}", chrono::Local::now().format("%H:%M:%S%.3f"));
+    }
+}
+
 fn main() -> eframe::Result {
     lang::init();
     update::clean_up();
@@ -353,7 +364,7 @@ async fn session(
     // Like the Mitel client, drop a trailing "@<server>" from the login name.
     let user = provision::login_name(&server, &user);
     let login = MicollabConfig { server, user, user_agent: None, number, teleworker, tls_insecure: false };
-    let mut profile = match provision::fetch(&login, &password, false).await {
+    let mut profile = match provision::fetch(&login, &password, VERBOSE).await {
         Ok(p) => p,
         Err(e) => {
             return notify.send(match e.downcast_ref::<provision::MultipleDeployments>() {
@@ -383,7 +394,7 @@ async fn session(
         }
     });
     loop {
-        let quit = match ua::run(&cfg, &profile.account.password, false, Some(audio.clone()), &events, &mut cmds).await {
+        let quit = match ua::run(&cfg, &profile.account.password, VERBOSE, Some(audio.clone()), &events, &mut cmds).await {
             Ok(()) => true,
             Err(e) => {
                 let via = if profile.teleworker { tr!("Teleworker", "teleworker") } else { tr!("Telefonanlage", "PBX") };
@@ -627,6 +638,8 @@ struct App {
     status_choice: Option<mpsc::Sender<serde_json::Value>>,
     state: Snapshot,
     status_line: String,
+    /// The status line last written to the console of the debug build.
+    echoed_status: String,
     /// Dial pad keys typed on the keyboard, with the time until which they are drawn as pressed.
     typed_keys: Vec<(char, f64)>,
     page: Page,
@@ -930,6 +943,7 @@ impl App {
             status_choice: None,
             state: Snapshot::default(),
             status_line: String::new(),
+            echoed_status: String::new(),
             typed_keys: Vec::new(),
             page: Page::Phone,
             dial: String::new(),
@@ -2046,6 +2060,7 @@ impl App {
                     self.commands = None;
                 }
                 Backend::LoginFailed(error) => {
+                    console(&trf!("Anmeldung fehlgeschlagen: {error}", "Login failed: {error}"));
                     self.pending_password = None;
                     // A stored extension may no longer exist; ask again next time.
                     self.login.number = None;
@@ -2102,7 +2117,12 @@ impl App {
                     }
                     self.presence = Some(p);
                 }
-                Backend::Ua(Event::Log(line)) => self.status_line = line,
+                Backend::Ua(Event::Log(line)) => {
+                    // Written at once, so that a message that comes twice is shown twice.
+                    console(&line);
+                    self.echoed_status = line.clone();
+                    self.status_line = line;
+                }
                 Backend::Ua(Event::State(state)) => self.on_state(state, ctx),
             }
         }
@@ -3422,6 +3442,13 @@ impl eframe::App for App {
         }
         self.poll_backend(ctx);
         self.update_address_books();
+        // Whatever set the status line, the console of the debug build gets it too.
+        if VERBOSE && self.status_line != self.echoed_status {
+            self.echoed_status = self.status_line.clone();
+            if !self.status_line.is_empty() {
+                console(&self.status_line);
+            }
+        }
         self.handle_close(ctx);
         self.update_ringer();
         self.update_headset(ctx);
