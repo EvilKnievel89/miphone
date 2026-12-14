@@ -14,6 +14,9 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 pub use misip::g711::Law;
+
+mod compressor;
+use compressor::Compressor;
 use misip::g722;
 use misip::rtp::{dtmf_event, dtmf_payload, RtpPacket};
 use misip::sdp::Codec;
@@ -34,11 +37,14 @@ pub struct AudioDevices {
     /// Background noise is taken out of the microphone's sound. Unlike the devices, this
     /// also takes effect during a call.
     pub noise_suppression: bool,
+    /// The loudness of the other side is evened out (compressor). Also takes effect during
+    /// a call.
+    pub compressor: bool,
 }
 
 impl Default for AudioDevices {
     fn default() -> AudioDevices {
-        AudioDevices { input: None, output: None, noise_suppression: true }
+        AudioDevices { input: None, output: None, noise_suppression: true, compressor: false }
     }
 }
 
@@ -422,7 +428,7 @@ fn receive_thread(sh: Arc<Shared>) {
 fn audio_thread(sh: Arc<Shared>, settings: AudioSettings) {
     let devices = settings.lock().unwrap().clone();
     let host = cpal::default_host();
-    let output = match open_output(&host, sh.clone(), devices.output.as_deref()) {
+    let output = match open_output(&host, sh.clone(), devices.output.as_deref(), settings.clone()) {
         Ok(s) => Some(s),
         Err(e) => {
             eprintln!("{}", trf!("Audioausgabe nicht verfuegbar: {e}", "Audio output not available: {e}"));
@@ -467,7 +473,7 @@ fn buffer_size(rate: u32, sizes: cpal::SupportedBufferSize) -> cpal::BufferSize 
     }
 }
 
-fn open_output(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>) -> anyhow::Result<cpal::Stream> {
+fn open_output(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>, settings: AudioSettings) -> anyhow::Result<cpal::Stream> {
     // A chosen device that has disappeared (unplugged headset) falls back to the default.
     let chosen = name.and_then(|n| host.output_devices().ok()?.find(|d| device_name(d).as_deref() == Some(n)));
     let device = chosen.or_else(|| host.default_output_device()).ok_or_else(|| anyhow::anyhow!(tr!("kein Ausgabegeraet", "no output device")))?;
@@ -475,12 +481,12 @@ fn open_output(host: &cpal::Host, sh: Arc<Shared>, name: Option<&str>) -> anyhow
     let format = supported.sample_format();
     let config = stream_config(supported);
     let stream = match format {
-        cpal::SampleFormat::F32 => build_output::<f32>(&device, &config, sh)?,
-        cpal::SampleFormat::I16 => build_output::<i16>(&device, &config, sh)?,
-        cpal::SampleFormat::U16 => build_output::<u16>(&device, &config, sh)?,
-        cpal::SampleFormat::I32 => build_output::<i32>(&device, &config, sh)?,
-        cpal::SampleFormat::I24 => build_output::<cpal::I24>(&device, &config, sh)?,
-        cpal::SampleFormat::U8 => build_output::<u8>(&device, &config, sh)?,
+        cpal::SampleFormat::F32 => build_output::<f32>(&device, &config, sh, settings)?,
+        cpal::SampleFormat::I16 => build_output::<i16>(&device, &config, sh, settings)?,
+        cpal::SampleFormat::U16 => build_output::<u16>(&device, &config, sh, settings)?,
+        cpal::SampleFormat::I32 => build_output::<i32>(&device, &config, sh, settings)?,
+        cpal::SampleFormat::I24 => build_output::<cpal::I24>(&device, &config, sh, settings)?,
+        cpal::SampleFormat::U8 => build_output::<u8>(&device, &config, sh, settings)?,
         other => anyhow::bail!(trf!("nicht unterstuetztes Ausgabeformat {other:?}", "unsupported output format {other:?}")),
     };
     stream.play()?;
@@ -600,14 +606,17 @@ impl Resampler {
     }
 }
 
-/// Playback: samples at the codec rate are converted to the rate of the device.
-fn build_output<T>(device: &cpal::Device, config: &cpal::StreamConfig, sh: Arc<Shared>) -> anyhow::Result<cpal::Stream>
+/// Playback: samples at the codec rate are converted to the rate of the device and, if the
+/// user wants it, evened out by the compressor.
+fn build_output<T>(device: &cpal::Device, config: &cpal::StreamConfig, sh: Arc<Shared>, settings: AudioSettings) -> anyhow::Result<cpal::Stream>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = config.channels as usize;
     let device_rate = sample_rate_hz(config);
     let mut resampler = Resampler::new(sh.rate.load(Ordering::Relaxed), device_rate);
+    let mut compressor = Compressor::new(device_rate);
+    let mut compress = settings.lock().unwrap().compressor;
     // Nothing plays until the cushion is there.
     let mut filling = true;
     let stream = device.build_output_stream(
@@ -617,6 +626,14 @@ where
             if resampler.from != rate {
                 resampler = Resampler::new(rate, device_rate);
                 filling = true;
+            }
+            // As for the microphone: never wait for the user interface.
+            if let Ok(settings) = settings.try_lock() {
+                if settings.compressor && !compress {
+                    // Switched on: start from silence rather than from a stale level.
+                    compressor = Compressor::new(device_rate);
+                }
+                compress = settings.compressor;
             }
             let mut play = sh.playback.lock().unwrap();
             if filling && play.len() >= rate as usize * PLAYBACK_CUSHION_MS / 1000 {
@@ -635,8 +652,9 @@ where
                         }
                     }
                 });
+                let v = if compress { compressor.process(v) } else { v.clamp(-1.0, 1.0) };
                 for out in frame.iter_mut() {
-                    *out = T::from_sample(v.clamp(-1.0, 1.0));
+                    *out = T::from_sample(v);
                 }
             }
         },

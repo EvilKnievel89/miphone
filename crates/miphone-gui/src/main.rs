@@ -1085,6 +1085,7 @@ impl App {
             devices.input = settings.audio_input;
             devices.output = settings.audio_output;
             devices.noise_suppression = settings.noise_suppression.unwrap_or(true);
+            devices.compressor = settings.compressor.unwrap_or(false);
         }
         match settings.codecs {
             Some(names) => self.choose_codecs(codec_rows(&names)),
@@ -1518,6 +1519,7 @@ impl App {
             ringtone: self.ring_tone.to_setting(),
             ring_volume: Some(self.ring_volume),
             noise_suppression: Some(devices.noise_suppression),
+            compressor: Some(devices.compressor),
             headset: Some(self.headset_enabled),
             busylight: Some(self.busylight_enabled),
             update_check: Some(self.update_check),
@@ -3072,6 +3074,20 @@ impl App {
             self.persist();
         }
         ui.label(egui::RichText::new(tr!("Nimmt Hintergrundgeräusche heraus. Wirkt sofort, auch im Gespräch.", "Takes out background noise. Works at once, also during a call.")).weak().small());
+        ui.add_space(6.0);
+        let mut compressor = before.compressor;
+        if ui.checkbox(&mut compressor, tr!("Lautstärke der Gegenstelle angleichen", "Even out the loudness of the other side")).changed() {
+            self.audio.lock().unwrap().compressor = compressor;
+            self.persist();
+        }
+        ui.label(
+            egui::RichText::new(tr!(
+                "Kompressor: hebt leise Gesprächspartner an und dämpft laute Spitzen. Wirkt sofort, auch im Gespräch.",
+                "Compressor: lifts quiet callers and softens loud peaks. Works at once, also during a call."
+            ))
+            .weak()
+            .small(),
+        );
         ui.add_space(6.0);
         if headset::SUPPORTED {
             if ui.checkbox(&mut self.headset_enabled, tr!("Headset-Tasten verwenden", "Use headset buttons")).changed() {

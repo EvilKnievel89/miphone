@@ -37,6 +37,7 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
   `$XDG_RUNTIME_DIR/BusylightRust.sock`). Off until switched on in the settings; does
   nothing if that program does not run.
 - **Noise suppression** for the microphone (RNNoise), to be switched off in the settings.
+- **Compressor** for what the other side says: evens out quiet and loud callers and softens peaks; off by default, to be switched on in the settings (`[audio] compressor = true` for the command line version).
 - **Ringback and busy tone** on outgoing calls, made by the program (425 Hz in the German
   rhythm) unless the other end sends sound of its own.
 - **A short tone when a call is connected and when it ends**, as on mobile phones.

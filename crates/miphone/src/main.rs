@@ -156,6 +156,7 @@ async fn main() -> Result<()> {
         }
     });
     let audio = media::AudioSettings::default();
+    audio.lock().unwrap().compressor = config.audio.compressor;
     loop {
         match ua::run(&cfg, &password, verbose, Some(audio.clone()), &events, &mut rx).await {
             Ok(()) => return Ok(()),

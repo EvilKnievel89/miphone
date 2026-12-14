@@ -11,6 +11,17 @@ pub struct Config {
     /// SIP settings. Server, user and password may be left out when `[micollab]` is given.
     #[serde(default)]
     pub sip: SipConfig,
+    #[serde(default)]
+    pub audio: AudioConfig,
+}
+
+/// How calls sound.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioConfig {
+    /// Even out the loudness of the other side with a compressor. Default: off.
+    #[serde(default)]
+    pub compressor: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -316,5 +327,7 @@ teleworker = false
         let c = Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\ncodecs = [\"opus\", \"PCMA\"]\n").unwrap();
         assert_eq!(c.sip.codecs, vec!["opus", "PCMA"]);
         assert!(c.sip.codecs_configured);
+        assert!(!c.audio.compressor);
+        assert!(Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\n[audio]\ncompressor = true\n").unwrap().audio.compressor);
     }
 }

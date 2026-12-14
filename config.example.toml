@@ -48,3 +48,8 @@ user = "vorname.nachname@example.org"
 
 # Nur zum Testen: ungueltige TLS-Zertifikate akzeptieren.
 # tls_insecure = false
+
+[audio]
+# Lautstaerke der Gegenstelle angleichen (Kompressor): hebt leise Gespraechspartner an und
+# daempft laute Spitzen.
+# compressor = false

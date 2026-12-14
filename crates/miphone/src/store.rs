@@ -58,6 +58,8 @@ pub struct Settings {
     pub ring_volume: Option<u8>,
     /// Noise suppression for the microphone; `None` is the program's default (on).
     pub noise_suppression: Option<bool>,
+    /// The loudness of the other side is evened out; `None` is the program's default (off).
+    pub compressor: Option<bool>,
     /// The buttons and lights of USB headsets are used; `None` is the program's default (off).
     pub headset: Option<bool>,
     /// Calls are shown on a presence light through the program driving it; `None` is the
@@ -408,6 +410,7 @@ mod tests {
             ringtone: "builtin:1".into(),
             ring_volume: Some(40),
             noise_suppression: Some(false),
+            compressor: Some(true),
             headset: Some(true),
             busylight: Some(true),
             update_check: Some(false),
