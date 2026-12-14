@@ -23,7 +23,7 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
   phone system, as the profile says. If the profile leaves the choice to the user, it can be
   changed in the settings without signing in again.
 - **Calls**: outgoing and incoming audio calls, hold and resume, blind transfer, mute, DTMF.
-- **Audio**: G.722 (wideband), G.711 A-law and µ-law, offered in this order; Opus (wideband) on request. Codecs and their order can be chosen in the settings. Selectable microphone and speaker.
+- **Audio**: G.722 (wideband), G.711 A-law and µ-law, offered in this order; Opus (wideband) on request. The graphical version takes the codecs the MiCollab profile prefers (`sip_use_basic_codecs`) as the Mitel client does, unless they are chosen in the settings. Selectable microphone and speaker.
 - **Hot desking**: follows the server's hot desk login and logout.
 - **Presence**: shows and sets the own status, shows the status of contacts.
 - **Phone book**: the corporate directory and the user's contact groups, with search.

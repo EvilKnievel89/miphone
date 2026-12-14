@@ -87,6 +87,28 @@ impl AudioCodec {
         AudioCodec::DEFAULT.iter().map(|c| c.name().to_string()).collect()
     }
 
+    /// The codec list the Mitel client builds from the profile setting `sip_use_basic_codecs`
+    /// (e.g. "opus" or "g722, pcma"): the codecs named there first, then all others in the
+    /// client's own order: Opus, G.722, PCMU, PCMA. `None` if it names none we implement.
+    pub fn names_from_profile(value: &str) -> Option<Vec<String>> {
+        const MITEL_ORDER: [AudioCodec; 4] = [AudioCodec::Opus, AudioCodec::G722, AudioCodec::G711(Law::Mu), AudioCodec::G711(Law::A)];
+        let mut list: Vec<AudioCodec> = Vec::new();
+        for codec in value.split(',').filter_map(|name| AudioCodec::from_name(name.trim())) {
+            if !list.contains(&codec) {
+                list.push(codec);
+            }
+        }
+        if list.is_empty() {
+            return None;
+        }
+        for codec in MITEL_ORDER {
+            if !list.contains(&codec) {
+                list.push(codec);
+            }
+        }
+        Some(list.iter().map(|c| c.name().to_string()).collect())
+    }
+
     /// The SDP encoding name, as written in the configuration.
     pub fn name(self) -> &'static str {
         match self {
@@ -727,6 +749,16 @@ fn sample_rate_hz(config: &cpal::StreamConfig) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// As the Mitel client: the profile's codecs first, then the others in its order; codecs
+    /// we lack (G.729, G.722.1) are skipped.
+    #[test]
+    fn builds_the_codec_list_from_the_profile() {
+        assert_eq!(AudioCodec::names_from_profile("opus").unwrap(), ["opus", "G722", "PCMU", "PCMA"]);
+        assert_eq!(AudioCodec::names_from_profile(" G722 , pcma,g729").unwrap(), ["G722", "PCMA", "opus", "PCMU"]);
+        assert_eq!(AudioCodec::names_from_profile("g729, g722.1"), None);
+        assert_eq!(AudioCodec::names_from_profile(""), None);
+    }
 
     #[test]
     fn the_buffer_is_short_and_within_what_the_device_allows() {

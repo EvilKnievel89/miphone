@@ -37,8 +37,9 @@ use tokio::sync::mpsc;
 /// and every status message, like `miphone --verbose`.
 const VERBOSE: bool = cfg!(debug_assertions);
 
-/// The audio codecs in use by name, shared with the session.
-type SharedCodecs = Arc<std::sync::Mutex<Vec<String>>>;
+/// The audio codecs the user chose by name, shared with the session; `None` leaves the
+/// choice to the profile.
+type SharedCodecs = Arc<std::sync::Mutex<Option<Vec<String>>>>;
 
 /// Every codec with whether it is used: the used ones in the given order, then the others.
 fn codec_rows(names: &[String]) -> Vec<(AudioCodec, bool)> {
@@ -153,9 +154,10 @@ enum Backend {
     /// The account has several extensions; the user has to pick one.
     ChooseNumber(Vec<provision::Choice>),
     /// `can_switch`: the profile has a second SIP account the user may change over to.
-    LoggedIn { number: Option<String>, teleworker: bool, can_switch: bool },
+    /// `codecs` is the codec list the profile gives for the account, if it gives one.
+    LoggedIn { number: Option<String>, teleworker: bool, can_switch: bool, codecs: Option<Vec<String>> },
     /// The softphone changed over to the other SIP account.
-    AccountSwitched { teleworker: bool },
+    AccountSwitched { teleworker: bool, codecs: Option<Vec<String>> },
     Ua(Event),
     /// The connection dropped; a new attempt follows.
     ConnectionLost(String),
@@ -417,7 +419,7 @@ async fn session(
     drop(password);
     let mut cfg = SipConfig { acd: profile.acd, ..SipConfig::default() };
     cfg.use_account(&profile.account);
-    notify.send(Backend::LoggedIn { number: profile.number.clone(), teleworker: profile.teleworker, can_switch: profile.other.is_some() });
+    notify.send(Backend::LoggedIn { number: profile.number.clone(), teleworker: profile.teleworker, can_switch: profile.other.is_some(), codecs: profile.account.codecs.clone() });
 
     let (events, mut event_rx) = mpsc::unbounded_channel();
     let forward = notify.clone();
@@ -428,8 +430,9 @@ async fn session(
     });
     loop {
         // The codecs as chosen now: a change while connected reaches the running user agent
-        // as a command, but one made while reconnecting would be lost otherwise.
-        cfg.codecs = codecs.lock().unwrap().clone();
+        // as a command, but one made while reconnecting would be lost otherwise. Without a
+        // choice of the user, those of the profile apply, else the program's default.
+        cfg.codecs = codecs.lock().unwrap().clone().or_else(|| profile.account.codecs.clone()).unwrap_or_else(AudioCodec::default_names);
         let quit = match ua::run(&cfg,&profile.account.password, VERBOSE, Some(audio.clone()), &events, &mut cmds).await {
             Ok(()) => true,
             Err(e) => {
@@ -449,7 +452,7 @@ async fn session(
                 return;
             }
             cfg.use_account(&profile.account);
-            notify.send(Backend::AccountSwitched { teleworker: profile.teleworker });
+            notify.send(Backend::AccountSwitched { teleworker: profile.teleworker, codecs: profile.account.codecs.clone() });
         }
     }
 }
@@ -687,7 +690,11 @@ struct App {
     audio: AudioSettings,
     /// Every audio codec in the order of the offer, and whether it is used.
     codecs: Vec<(AudioCodec, bool)>,
-    /// The codecs in use by name, for the session when it (re)connects.
+    /// The user chose the codecs; otherwise they follow the profile or the default.
+    codecs_chosen: bool,
+    /// The codecs the profile gives for the account in use, known after the login.
+    profile_codecs: Option<Vec<String>>,
+    /// The user's choice of codecs, for the session when it (re)connects.
     shared_codecs: SharedCodecs,
     /// Output devices the ringtone plays on; none is the system default.
     ring_outputs: Vec<String>,
@@ -992,7 +999,9 @@ impl App {
             missed_calls: 0,
             audio: AudioSettings::default(),
             codecs: codec_rows(&AudioCodec::default_names()),
-            shared_codecs: Arc::new(std::sync::Mutex::new(AudioCodec::default_names())),
+            codecs_chosen: false,
+            profile_codecs: None,
+            shared_codecs: SharedCodecs::default(),
             ring_outputs: Vec::new(),
             ring_tone: Tone::default(),
             ring_volume: DEFAULT_RING_VOLUME,
@@ -1077,7 +1086,10 @@ impl App {
             devices.output = settings.audio_output;
             devices.noise_suppression = settings.noise_suppression.unwrap_or(true);
         }
-        self.set_codecs(codec_rows(&settings.codecs.unwrap_or_else(AudioCodec::default_names)));
+        match settings.codecs {
+            Some(names) => self.choose_codecs(codec_rows(&names)),
+            None => self.automatic_codecs_again(),
+        }
         self.login.server = settings.server;
         self.login.user = settings.user;
         self.login.stay_logged_in = settings.stay_logged_in;
@@ -1434,7 +1446,7 @@ impl App {
         self.set_phone_book(Vec::new());
         self.directory_timestamp = serde_json::Value::Null;
         *self.audio.lock().unwrap() = Default::default();
-        self.set_codecs(codec_rows(&AudioCodec::default_names()));
+        self.automatic_codecs_again();
         self.headset_enabled = false;
         self.busylight_enabled = false;
         self.update_check = true;
@@ -1452,12 +1464,38 @@ impl App {
         self.codecs.iter().filter(|(_, on)| *on).map(|(c, _)| c.name().to_string()).collect()
     }
 
-    /// Takes over the codecs and hands them to the session and the running user agent.
-    fn set_codecs(&mut self, rows: Vec<(AudioCodec, bool)>) {
+    /// The codecs without a choice of the user: those of the profile, else the default.
+    fn automatic_codecs(&self) -> Vec<(AudioCodec, bool)> {
+        codec_rows(&self.profile_codecs.clone().unwrap_or_else(AudioCodec::default_names))
+    }
+
+    /// Takes over the codecs the user chose.
+    fn choose_codecs(&mut self, rows: Vec<(AudioCodec, bool)>) {
         self.codecs = rows;
+        self.codecs_chosen = true;
+        self.apply_codecs();
+    }
+
+    /// Leaves the codecs to the profile or the default again.
+    fn automatic_codecs_again(&mut self) {
+        self.codecs = self.automatic_codecs();
+        self.codecs_chosen = false;
+        self.apply_codecs();
+    }
+
+    /// Hands the codecs to the session and the running user agent.
+    fn apply_codecs(&mut self) {
         let names = self.enabled_codecs();
-        *self.shared_codecs.lock().unwrap() = names.clone();
+        *self.shared_codecs.lock().unwrap() = self.codecs_chosen.then(|| names.clone());
         self.send(Command::SetCodecs(names));
+    }
+
+    /// The profile of the account in use is known: without a choice of the user its codecs apply.
+    fn take_profile_codecs(&mut self, codecs: Option<Vec<String>>) {
+        self.profile_codecs = codecs;
+        if !self.codecs_chosen {
+            self.automatic_codecs_again();
+        }
     }
 
     /// Writes the current settings to the encrypted store.
@@ -1485,8 +1523,8 @@ impl App {
             update_check: Some(self.update_check),
             skipped_update: self.skipped_update.clone(),
             address_books: self.address_books.clone(),
-            // The default list is not stored, so that a later change of it reaches the user.
-            codecs: Some(self.enabled_codecs()).filter(|names| *names != AudioCodec::default_names()),
+            // Only a choice of the user is stored; otherwise the profile or the default decides.
+            codecs: self.codecs_chosen.then(|| self.enabled_codecs()),
         };
         if let Err(e) = store.save_settings(&settings) {
             self.status_line = trf!("Speichern fehlgeschlagen: {e:#}", "Saving failed: {e:#}");
@@ -2129,7 +2167,8 @@ impl App {
                     self.backend = None;
                     self.commands = None;
                 }
-                Backend::LoggedIn { number, teleworker, can_switch } => {
+                Backend::LoggedIn { number, teleworker, can_switch, codecs } => {
+                    self.take_profile_codecs(codecs);
                     // The server accepted the login: now it is worth remembering.
                     self.saved_password = self.pending_password.take().filter(|_| self.login.stay_logged_in);
                     self.persist();
@@ -2140,7 +2179,8 @@ impl App {
                     self.can_switch_account = can_switch;
                     self.status_line = Self::connecting_text(teleworker).into();
                 }
-                Backend::AccountSwitched { teleworker } => {
+                Backend::AccountSwitched { teleworker, codecs } => {
+                    self.take_profile_codecs(codecs);
                     self.teleworker = teleworker;
                     self.status_line = Self::connecting_text(teleworker).into();
                     self.on_state(Snapshot::default(), ctx);
@@ -3100,15 +3140,24 @@ impl App {
             rows.swap(a, b);
         }
         if rows != self.codecs {
-            self.set_codecs(rows);
+            self.choose_codecs(rows);
             self.persist();
         }
         ui.add_space(4.0);
-        let default = codec_rows(&AudioCodec::default_names());
-        if ui.add_enabled(self.codecs != default, egui::Button::new(tr!("Voreinstellung", "Default"))).clicked() {
-            self.set_codecs(default);
-            self.persist();
-        }
+        let origin = if self.codecs_chosen {
+            tr!("Selbst gewählt.", "Chosen by you.")
+        } else if self.profile_codecs.is_some() {
+            tr!("Automatisch: wie vom MiCollab-Server vorgegeben.", "Automatic: as the MiCollab server gives them.")
+        } else {
+            tr!("Automatisch: Voreinstellung des Programms.", "Automatic: the program's default.")
+        };
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new(origin).small());
+            if self.codecs_chosen && ui.button(tr!("Automatisch", "Automatic")).on_hover_text(tr!("Codecs wieder vom Server übernehmen", "Take the codecs from the server again")).clicked() {
+                self.automatic_codecs_again();
+                self.persist();
+            }
+        });
         ui.label(
             egui::RichText::new(tr!(
                 "Angehakte Codecs werden in dieser Reihenfolge angeboten. Bietet die Gegenstelle an, gilt ihre Reihenfolge. Gilt ab dem nächsten Gespräch.",

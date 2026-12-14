@@ -36,6 +36,9 @@ pub struct Account {
     pub password: String,
     /// Certificates (PEM) the profile names as issuers of the SIP server's certificate.
     pub ca_chain: Option<String>,
+    /// The audio codecs as the Mitel client offers them for this account, built from the
+    /// profile setting `sip_use_basic_codecs`; `None` if the profile names none we have.
+    pub codecs: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -341,6 +344,10 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
     }
     let mut p = extract(&profile, cfg.teleworker)?;
     p.number = number;
+    if verbose {
+        let codecs = p.account.codecs.as_ref().map(|c| c.join(", ")).unwrap_or_else(|| tr!("keine Angabe", "none given").into());
+        eprintln!("{}", trf!("Codecs laut Profil (sip_use_basic_codecs): {codecs}", "Codecs according to the profile (sip_use_basic_codecs): {codecs}"));
+    }
     Ok(p)
 }
 
@@ -461,7 +468,8 @@ fn extract(profile: &Value, teleworker: Option<bool>) -> Result<Profile> {
             None => None,
         };
         let port = if outbound_proxy.is_some() { get(section, "sip_proxy_port").and_then(|p| p.trim().parse().ok()).unwrap_or(5060) } else { port_of("sip_proxy_port")? };
-        Ok(Account { server, port, outbound_proxy, user, password, ca_chain: get(section, "sip_tls_ca_chain") })
+        let codecs = get(section, "sip_use_basic_codecs").and_then(|v| crate::media::AudioCodec::names_from_profile(&v));
+        Ok(Account { server, port, outbound_proxy, user, password, ca_chain: get(section, "sip_tls_ca_chain"), codecs })
     };
     let by_profile = get("general", "use_teleworker").map(|v| truthy(Some(v))).unwrap_or(true);
     // Bits 2 and 8 of the access flags leave a setting to the user; without flags it is theirs.
@@ -680,7 +688,7 @@ mod tests {
     }"#;
 
     fn account(server: &str, port: u16, user: &str, password: &str) -> Account {
-        Account { server: server.into(), port, outbound_proxy: None, user: user.into(), password: password.into(), ca_chain: None }
+        Account { server: server.into(), port, outbound_proxy: None, user: user.into(), password: password.into(), ca_chain: None, codecs: None }
     }
 
     #[test]
@@ -698,7 +706,7 @@ mod tests {
     fn extracts_wrapped_values_and_honours_pbx_preference() {
         let text = r#"{"general": {"use_teleworker": {"access": ACCESS, "value": false}},
                 "accounts": {"name_of_account": {
-                  "pbx": {"sip_user_name": {"access": 1, "value": "1000"}, "sip_password": {"value": "pw"}, "sip_proxy_ip": {"value": "pbx.local"}, "sip_proxy_port": {"value": 5061}},
+                  "pbx": {"sip_user_name": {"access": 1, "value": "1000"}, "sip_password": {"value": "pw"}, "sip_proxy_ip": {"value": "pbx.local"}, "sip_proxy_port": {"value": 5061}, "sip_use_basic_codecs": {"access": 28, "value": "opus"}},
                   "teleworker": {"sip_user_name": {"value": "t"}, "sip_password": {"value": "tp"}, "sip_proxy_ip": {"value": "mbg"}, "sip_proxy_port": {"value": "5061"}}}}}"#;
         // Access flags without the user bits: the profile's choice stands, whatever the user wants.
         let fixed: Value = serde_json::from_str(&text.replace("ACCESS", "\"20\"")).unwrap();
@@ -710,6 +718,8 @@ mod tests {
         let open: Value = serde_json::from_str(&text.replace("ACCESS", "15")).unwrap();
         let mut p = extract(&open, None).unwrap();
         assert_eq!((p.account.server.as_str(), p.teleworker), ("pbx.local", false));
+        // The codecs of the PBX account, in the order the Mitel client offers them.
+        assert_eq!(p.account.codecs, Some(vec!["opus".into(), "G722".into(), "PCMU".into(), "PCMA".into()]));
         assert_eq!(p.other, Some(account("mbg", 5061, "t", "tp")));
         assert_eq!(extract(&open, Some(true)).unwrap().account, account("mbg", 5061, "t", "tp"));
         assert!(p.switch());
