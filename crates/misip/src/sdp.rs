@@ -296,6 +296,13 @@ impl AudioSdp {
     pub fn dtmf_pt(&self) -> Option<u8> {
         self.codecs.iter().find(|c| c.is("telephone-event")).map(|c| c.pt)
     }
+
+    /// One line for a log: the codecs with their payload types in order, the direction and
+    /// where the audio goes, e.g. `PCMA:8, telephone-event:101 (sendrecv, 10.0.0.1:20184)`.
+    pub fn summary(&self) -> String {
+        let codecs: Vec<String> = self.codecs.iter().map(|c| format!("{}:{}", c.name, c.pt)).collect();
+        format!("{} ({}, {}:{})", codecs.join(", "), self.direction.as_str(), self.addr, self.port)
+    }
 }
 
 #[cfg(test)]
@@ -323,6 +330,7 @@ m=video 0 RTP/AVP 119 120\r\na=rtpmap:119 H264/90000\r\na=sendonly\r\n";
         assert_eq!(o.codecs.iter().map(|c| c.pt).collect::<Vec<_>>(), vec![8, 0, 101]);
         assert_eq!(o.ptime, Some(20));
         assert_eq!((o.session_id, o.session_version), (2913, 2913));
+        assert_eq!(o.summary(), "PCMA:8, PCMU:0, telephone-event:101 (inactive, 10.0.0.1:20184)");
     }
 
     #[test]

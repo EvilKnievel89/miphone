@@ -752,7 +752,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 }
             }
             if let Some(sdp) = sdp_of(rsp) {
-                apply_remote_answer(&mut call, sdp);
+                apply_remote_answer(&mut call, sdp, self.verbose);
             }
             if !call.ringing_reported && code == 180 {
                 call.ringing_reported = true;
@@ -775,7 +775,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         say!(self, "Verbunden mit {}.", "Connected to {}.", call.peer);
         // The answer may already have arrived in a provisional response; then the 200 has no SDP.
         if let Some(sdp) = sdp_of(rsp) {
-            apply_remote_answer(&mut call, sdp);
+            apply_remote_answer(&mut call, sdp, self.verbose);
         }
         self.call = Some(call);
         Ok(())
@@ -827,7 +827,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             call.session = Some(t);
         }
         if let Some(sdp) = sdp_of(rsp) {
-            apply_remote_answer(&mut call, sdp);
+            apply_remote_answer(&mut call, sdp, self.verbose);
         }
         if call.held != call.held_confirmed {
             call.held_confirmed = call.held;
@@ -855,6 +855,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         m.add("Session-Expires", format!("{};refresher=uac", call.session.as_ref().map(|s| s.interval).unwrap_or(1800)));
         m.add("Min-SE", "90");
         m.set_body("application/sdp", sdp.build());
+        trace_sdp(self.verbose, SdpStep::OfferSent, &sdp);
         call.local_sdp = Some(sdp);
         self.decorate(&mut m);
         if let Some(b) = m.branch() {
@@ -914,7 +915,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             "ACK" => {
                 // Answer to an offer we made in a 200 (INVITE without SDP).
                 if let (true, Some(call), Some(sdp)) = (in_call, self.call.as_mut(), sdp_of(&req)) {
-                    apply_remote_answer(call, sdp);
+                    apply_remote_answer(call, sdp, self.verbose);
                 }
                 Ok(())
             }
@@ -1061,6 +1062,9 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             peer.clone(),
         );
         call.routes = req.headers_all("Record-Route").map(str::to_string).collect();
+        if let Ok(offer) = AudioSdp::parse(req.body_str()) {
+            trace_sdp(self.verbose, SdpStep::OfferReceived, &offer);
+        }
         self.call = Some(call);
         say!(self, "\x07Eingehender Anruf von {peer}. Mit 'answer' annehmen, mit 'hangup' abweisen.", "\x07Incoming call from {peer}. Take it with 'answer', reject it with 'hangup'.");
         Ok(())
@@ -1107,10 +1111,12 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                     call.session = Some(t);
                 }
                 rsp.set_body("application/sdp", offer.build());
+                trace_sdp(self.verbose, SdpStep::OfferSent, &offer);
                 call.local_sdp = Some(offer);
                 rsp
             }
             (Some(port), Ok(offer)) => {
+                trace_sdp(self.verbose, SdpStep::OfferReceived, &offer);
                 call.sdp_version += 1;
                 match AudioSdp::answer(&offer, &ip, port, call.sdp_id, call.sdp_version, &self.supported_codecs()) {
                     Some(mut answer) => {
@@ -1125,10 +1131,14 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                             call.session = Some(t);
                         }
                         rsp.set_body("application/sdp", answer.build());
+                        trace_sdp(self.verbose, SdpStep::AnswerSent, &answer);
                         update_media(&mut call, offer, &answer);
                         rsp
                     }
-                    None => self.reply(&req, 488, "Not Acceptable Here", None),
+                    None => {
+                        trace_no_codec(self.verbose, &self.supported_codecs());
+                        self.reply(&req, 488, "Not Acceptable Here", None)
+                    }
                 }
             }
             // Not answered yet or no usable SDP: we cannot renegotiate now.
@@ -1236,6 +1246,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         invite.add("Session-Expires", "1800");
         invite.add("Supported", "100rel, timer");
         invite.set_body("application/sdp", offer.build());
+        trace_sdp(self.verbose, SdpStep::OfferSent, &offer);
         self.decorate(&mut invite);
         if let Some(b) = invite.branch() {
             self.pending.insert(b.to_string(), Pending { msg: invite.clone(), retried: false });
@@ -1263,18 +1274,22 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             let codecs = self.offer_codecs();
             let offer = AudioSdp::offer(&ip, port, call.sdp_id, &codecs);
             let body = offer.build();
+            trace_sdp(self.verbose, SdpStep::OfferSent, &offer);
             call.local_sdp = Some(offer);
             body
         } else {
+            // The offer itself was already traced when the INVITE came in.
             let answer = AudioSdp::parse(call.invite.body_str())
                 .ok()
                 .and_then(|offer| AudioSdp::answer(&offer, &ip, port, call.sdp_id, call.sdp_version, &self.supported_codecs()).map(|a| (offer, a)));
             match answer {
                 Some((offer, answer)) => {
+                    trace_sdp(self.verbose, SdpStep::AnswerSent, &answer);
                     update_media(&mut call, offer, &answer);
                     answer.build()
                 }
                 None => {
+                    trace_no_codec(self.verbose, &self.supported_codecs());
                     let rsp = self.reply(&call.invite, 488, "Not Acceptable Here", Some(&call.local_tag));
                     say!(self, "Kein gemeinsamer Codec, Anruf abgewiesen.", "No common codec, call rejected.");
                     return self.send(&rsp).await;
@@ -1406,9 +1421,10 @@ fn session_from_response(rsp: &Message) -> Option<SessionTimer> {
 }
 
 /// Applies the peer's SDP answer to our offer.
-fn apply_remote_answer(call: &mut Call, sdp: &str) {
+fn apply_remote_answer(call: &mut Call, sdp: &str, verbose: bool) {
     match AudioSdp::parse(sdp) {
         Ok(remote) => {
+            trace_sdp(verbose, SdpStep::AnswerReceived, &remote);
             call.codec = remote.audio_codec().cloned();
             call.dtmf_pt = remote.dtmf_pt();
             call.remote_sdp = Some(remote);
@@ -1448,6 +1464,35 @@ fn refresh_media(call: &Call) {
         recv: !call.held && remote.direction.can_send(),
     });
 }
+/// Which step of the codec negotiation an SDP is, for `--verbose`.
+#[derive(Clone, Copy)]
+enum SdpStep {
+    OfferSent,
+    OfferReceived,
+    AnswerSent,
+    AnswerReceived,
+}
+
+/// Prints for `--verbose` what is offered and what is taken, one line per SDP.
+fn trace_sdp(verbose: bool, step: SdpStep, sdp: &AudioSdp) {
+    if verbose {
+        let what = match step {
+            SdpStep::OfferSent => tr!("Angebot gesendet", "Offer sent"),
+            SdpStep::OfferReceived => tr!("Angebot empfangen", "Offer received"),
+            SdpStep::AnswerSent => tr!("Antwort gesendet", "Answer sent"),
+            SdpStep::AnswerReceived => tr!("Antwort empfangen", "Answer received"),
+        };
+        eprintln!("*** SDP {what}: {}", sdp.summary());
+    }
+}
+
+/// Prints for `--verbose` that an offer had no codec we accept.
+fn trace_no_codec(verbose: bool, supported: &[&str]) {
+    if verbose {
+        eprintln!("{}", trf!("*** SDP: kein gemeinsamer Codec (erlaubt: {})", "*** SDP: no common codec (allowed: {})", supported.join(", ")));
+    }
+}
+
 /// Prints a message for `--verbose`, hiding credentials.
 fn dump(prefix: &str, m: &Message) {
     let text = String::from_utf8_lossy(&m.to_bytes()).into_owned();
