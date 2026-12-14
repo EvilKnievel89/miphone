@@ -16,6 +16,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use misip::g711::Law;
 use misip::g722;
 use misip::rtp::{dtmf_event, dtmf_payload, RtpPacket};
+use misip::sdp::Codec;
 
 /// Opus settings the Mitel client announces: wideband, 16 kbit/s average, in-band FEC.
 pub const OPUS_FMTP: &str =
@@ -74,14 +75,31 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
+    /// Every codec we implement, in the order we offer them by default.
+    pub const ALL: [AudioCodec; 4] = [AudioCodec::Opus, AudioCodec::G722, AudioCodec::G711(Law::A), AudioCodec::G711(Law::Mu)];
+
+    /// The SDP encoding name, as written in the configuration.
+    pub fn name(self) -> &'static str {
+        match self {
+            AudioCodec::Opus => "opus",
+            AudioCodec::G722 => "G722",
+            AudioCodec::G711(Law::A) => "PCMA",
+            AudioCodec::G711(Law::Mu) => "PCMU",
+        }
+    }
+
     /// Codec for an SDP encoding name, if we implement it.
     pub fn from_name(name: &str) -> Option<AudioCodec> {
-        if name.eq_ignore_ascii_case("opus") {
-            Some(AudioCodec::Opus)
-        } else if name.eq_ignore_ascii_case("G722") {
-            Some(AudioCodec::G722)
-        } else {
-            Law::from_name(name).map(AudioCodec::G711)
+        AudioCodec::ALL.into_iter().find(|c| c.name().eq_ignore_ascii_case(name))
+    }
+
+    /// The SDP entry we offer, with the payload types the Mitel client uses.
+    pub fn sdp(self) -> Codec {
+        match self {
+            AudioCodec::Opus => Codec::opus(124, OPUS_FMTP),
+            AudioCodec::G722 => Codec::new(9, self.name(), 8000),
+            AudioCodec::G711(Law::A) => Codec::new(8, self.name(), 8000),
+            AudioCodec::G711(Law::Mu) => Codec::new(0, self.name(), 8000),
         }
     }
 

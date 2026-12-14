@@ -1,3 +1,4 @@
+use crate::media::AudioCodec;
 use crate::{tr, trf};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -99,7 +100,7 @@ impl Default for SipConfig {
 }
 
 fn default_codecs() -> Vec<String> {
-    ["opus", "G722", "PCMA", "PCMU"].map(String::from).to_vec()
+    AudioCodec::ALL.iter().map(|c| c.name().to_string()).collect()
 }
 fn default_expires() -> u32 {
     1800
@@ -123,8 +124,9 @@ impl Config {
         } else if cfg.sip.server.is_empty() || cfg.sip.user.is_empty() {
             bail!(tr!("Entweder [micollab] angeben oder sip.server und sip.user setzen", "Either give [micollab] or set sip.server and sip.user"));
         }
-        if let Some(bad) = cfg.sip.codecs.iter().find(|c| crate::media::AudioCodec::from_name(c).is_none()) {
-            bail!(trf!("Unbekannter Codec \"{bad}\" in sip.codecs; moeglich sind opus, G722, PCMA, PCMU", "Unknown codec \"{bad}\" in sip.codecs; possible are opus, G722, PCMA, PCMU"));
+        if let Some(bad) = cfg.sip.codecs.iter().find(|c| AudioCodec::from_name(c).is_none()) {
+            let known = AudioCodec::ALL.map(AudioCodec::name).join(", ");
+            bail!(trf!("Unbekannter Codec \"{bad}\" in sip.codecs; moeglich sind {known}", "Unknown codec \"{bad}\" in sip.codecs; possible are {known}"));
         }
         if cfg.sip.codecs.is_empty() {
             bail!(tr!("sip.codecs darf nicht leer sein", "sip.codecs must not be empty"));

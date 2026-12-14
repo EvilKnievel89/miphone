@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::config::SipConfig;
-use crate::media::{AudioCodec, AudioSettings, Media, MediaConfig, OPUS_FMTP};
+use crate::media::{AudioCodec, AudioSettings, Media, MediaConfig};
 use crate::ringtone::{Ringer, Signal};
 
 /// Reports a line of text to the user (console or user interface), given in German and English.
@@ -483,18 +483,9 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         self.cfg.codecs.iter().map(String::as_str).collect()
     }
 
-    /// The codecs we put into an offer, with the payload types the Mitel client uses.
+    /// The codecs we put into an offer, in the configured order.
     fn offer_codecs(&self) -> Vec<Codec> {
-        self.cfg
-            .codecs
-            .iter()
-            .filter_map(|name| match AudioCodec::from_name(name)? {
-                AudioCodec::Opus => Some(Codec::opus(124, OPUS_FMTP)),
-                AudioCodec::G722 => Some(Codec::new(9, "G722", 8000)),
-                AudioCodec::G711(misip::g711::Law::A) => Some(Codec::new(8, "PCMA", 8000)),
-                AudioCodec::G711(misip::g711::Law::Mu) => Some(Codec::new(0, "PCMU", 8000)),
-            })
-            .collect()
+        self.cfg.codecs.iter().filter_map(|name| AudioCodec::from_name(name)).map(AudioCodec::sdp).collect()
     }
 
     // ----- sending ----------------------------------------------------------------------
@@ -1477,6 +1468,7 @@ mod tests {
     //! The flows mirror what the Mitel client and the MBG exchange.
 
     use super::*;
+    use crate::media::OPUS_FMTP;
     use tokio::io::DuplexStream;
     use tokio::task::JoinHandle;
 
