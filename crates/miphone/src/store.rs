@@ -69,6 +69,8 @@ pub struct Settings {
     pub skipped_update: Option<String>,
     /// Address books from other servers, whose contacts the search finds.
     pub address_books: Vec<AddressBook>,
+    /// Audio codecs by name, in the order they are offered; `None` is the program's default.
+    pub codecs: Option<Vec<String>>,
 }
 
 /// An address book on another server that the user added.
@@ -411,6 +413,7 @@ mod tests {
             update_check: Some(false),
             skipped_update: Some("1.2.3".into()),
             address_books: vec![AddressBook { id: "b1".into(), kind: AddressBook::CARDDAV.into(), name: "Kunden".into(), url: "https://dav.example.org/".into(), user: "bob".into(), password: "Hunter2!".into() }],
+            codecs: Some(vec!["opus".into(), "PCMA".into()]),
         };
         store.save_settings(&settings).unwrap();
         let raw = std::fs::read(dir.path().join("settings.dat")).unwrap();

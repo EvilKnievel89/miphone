@@ -59,7 +59,8 @@ pub struct SipConfig {
     /// The account is an ACD agent; the Mitel client then presents itself as single-line device.
     #[serde(default)]
     pub acd: bool,
-    /// Audio codecs to use, in the order we offer them: "opus", "G722", "PCMA", "PCMU".
+    /// Audio codecs to use, in the order we offer them: "G722", "PCMA", "PCMU" by default,
+    /// "opus" on request.
     #[serde(default = "default_codecs")]
     pub codecs: Vec<String>,
     /// Requested registration lifetime in seconds.
@@ -100,7 +101,7 @@ impl Default for SipConfig {
 }
 
 fn default_codecs() -> Vec<String> {
-    AudioCodec::ALL.iter().map(|c| c.name().to_string()).collect()
+    AudioCodec::default_names()
 }
 fn default_expires() -> u32 {
     1800
@@ -302,6 +303,8 @@ teleworker = false
         assert!(Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\ncodecs = []\n").is_err());
         let c = Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\ncodecs = [\"pcma\"]\n").unwrap();
         assert_eq!(c.sip.codecs, vec!["pcma"]);
-        assert_eq!(Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\n").unwrap().sip.codecs, vec!["opus", "G722", "PCMA", "PCMU"]);
+        assert_eq!(Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\n").unwrap().sip.codecs, vec!["G722", "PCMA", "PCMU"]);
+        let c = Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\ncodecs = [\"opus\", \"PCMA\"]\n").unwrap();
+        assert_eq!(c.sip.codecs, vec!["opus", "PCMA"]);
     }
 }

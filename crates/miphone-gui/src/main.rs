@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_CONTACTS, ICON_DELETE, ICON_EDIT, ICON_HISTORY, ICON_LOGOUT,
+    ICON_ADD, ICON_ARROW_DOWNWARD, ICON_ARROW_UPWARD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_CONTACTS, ICON_DELETE, ICON_EDIT, ICON_HISTORY, ICON_LOGOUT,
     ICON_PERSON_ADD, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
@@ -22,7 +22,7 @@ use miphone::config::{MicollabConfig, SipConfig};
 use miphone::lang;
 use miphone::busylight::{Busylight, Light};
 use miphone::headset::{self, Button, CallLights, Headset};
-use miphone::media::{self, AudioSettings};
+use miphone::media::{self, AudioCodec, AudioSettings, Law};
 use miphone::micollab::{self, Contact, Status};
 use miphone::provision;
 use miphone::ringtone::{self, Ringer, Tone};
@@ -36,6 +36,38 @@ use tokio::sync::mpsc;
 /// The debug build has a console window: there it shows the SIP traffic, the provisioning
 /// and every status message, like `miphone --verbose`.
 const VERBOSE: bool = cfg!(debug_assertions);
+
+/// The audio codecs in use by name, shared with the session.
+type SharedCodecs = Arc<std::sync::Mutex<Vec<String>>>;
+
+/// Every codec with whether it is used: the used ones in the given order, then the others.
+fn codec_rows(names: &[String]) -> Vec<(AudioCodec, bool)> {
+    let mut rows: Vec<(AudioCodec, bool)> = Vec::new();
+    for codec in names.iter().filter_map(|n| AudioCodec::from_name(n)) {
+        if !rows.iter().any(|(c, _)| *c == codec) {
+            rows.push((codec, true));
+        }
+    }
+    if rows.is_empty() {
+        rows = AudioCodec::DEFAULT.iter().map(|c| (*c, true)).collect();
+    }
+    for codec in AudioCodec::ALL {
+        if !rows.iter().any(|(c, _)| *c == codec) {
+            rows.push((codec, false));
+        }
+    }
+    rows
+}
+
+/// How a codec is shown in the settings: its usual name and what it is.
+fn codec_text(codec: AudioCodec) -> (&'static str, &'static str) {
+    match codec {
+        AudioCodec::G722 => ("G.722", tr!("HD-Sprache (16 kHz), im deutschen Festnetz verbreitet", "HD voice (16 kHz), common in German fixed networks")),
+        AudioCodec::G711(Law::A) => ("G.711 A-law (PCMA)", tr!("Standard in Europa (8 kHz)", "The standard in Europe (8 kHz)")),
+        AudioCodec::G711(Law::Mu) => ("G.711 µ-law (PCMU)", tr!("Standard in Nordamerika und Japan (8 kHz)", "The standard in North America and Japan (8 kHz)")),
+        AudioCodec::Opus => ("Opus", tr!("HD-Sprache, robust bei schlechtem Netz; vor allem innerhalb der Anlage", "HD voice, robust on poor networks; mainly inside the PBX")),
+    }
+}
 
 /// Writes a line to the console of the debug build, with the time.
 fn console(text: &str) {
@@ -356,6 +388,7 @@ async fn session(
     teleworker: Option<bool>,
     password: String,
     audio: AudioSettings,
+    codecs: SharedCodecs,
     notify: Notifier,
     mut cmds: mpsc::Receiver<Command>,
     links: ServerLinks,
@@ -394,7 +427,10 @@ async fn session(
         }
     });
     loop {
-        let quit = match ua::run(&cfg, &profile.account.password, VERBOSE, Some(audio.clone()), &events, &mut cmds).await {
+        // The codecs as chosen now: a change while connected reaches the running user agent
+        // as a command, but one made while reconnecting would be lost otherwise.
+        cfg.codecs = codecs.lock().unwrap().clone();
+        let quit = match ua::run(&cfg,&profile.account.password, VERBOSE, Some(audio.clone()), &events, &mut cmds).await {
             Ok(()) => true,
             Err(e) => {
                 let via = if profile.teleworker { tr!("Teleworker", "teleworker") } else { tr!("Telefonanlage", "PBX") };
@@ -649,6 +685,10 @@ struct App {
     /// Calls missed since the history page was last looked at, shown as a badge on its icon.
     missed_calls: usize,
     audio: AudioSettings,
+    /// Every audio codec in the order of the offer, and whether it is used.
+    codecs: Vec<(AudioCodec, bool)>,
+    /// The codecs in use by name, for the session when it (re)connects.
+    shared_codecs: SharedCodecs,
     /// Output devices the ringtone plays on; none is the system default.
     ring_outputs: Vec<String>,
     ring_tone: Tone,
@@ -951,6 +991,8 @@ impl App {
             history: Vec::new(),
             missed_calls: 0,
             audio: AudioSettings::default(),
+            codecs: codec_rows(&AudioCodec::default_names()),
+            shared_codecs: Arc::new(std::sync::Mutex::new(AudioCodec::default_names())),
             ring_outputs: Vec::new(),
             ring_tone: Tone::default(),
             ring_volume: DEFAULT_RING_VOLUME,
@@ -1035,6 +1077,7 @@ impl App {
             devices.output = settings.audio_output;
             devices.noise_suppression = settings.noise_suppression.unwrap_or(true);
         }
+        self.set_codecs(codec_rows(&settings.codecs.unwrap_or_else(AudioCodec::default_names)));
         self.login.server = settings.server;
         self.login.user = settings.user;
         self.login.stay_logged_in = settings.stay_logged_in;
@@ -1391,6 +1434,7 @@ impl App {
         self.set_phone_book(Vec::new());
         self.directory_timestamp = serde_json::Value::Null;
         *self.audio.lock().unwrap() = Default::default();
+        self.set_codecs(codec_rows(&AudioCodec::default_names()));
         self.headset_enabled = false;
         self.busylight_enabled = false;
         self.update_check = true;
@@ -1401,6 +1445,19 @@ impl App {
         self.ring_preview = false;
         self.theme = egui::ThemePreference::System;
         ctx.set_theme(self.theme);
+    }
+
+    /// The codecs in use by name, in the order of the offer.
+    fn enabled_codecs(&self) -> Vec<String> {
+        self.codecs.iter().filter(|(_, on)| *on).map(|(c, _)| c.name().to_string()).collect()
+    }
+
+    /// Takes over the codecs and hands them to the session and the running user agent.
+    fn set_codecs(&mut self, rows: Vec<(AudioCodec, bool)>) {
+        self.codecs = rows;
+        let names = self.enabled_codecs();
+        *self.shared_codecs.lock().unwrap() = names.clone();
+        self.send(Command::SetCodecs(names));
     }
 
     /// Writes the current settings to the encrypted store.
@@ -1428,6 +1485,8 @@ impl App {
             update_check: Some(self.update_check),
             skipped_update: self.skipped_update.clone(),
             address_books: self.address_books.clone(),
+            // The default list is not stored, so that a later change of it reaches the user.
+            codecs: Some(self.enabled_codecs()).filter(|names| *names != AudioCodec::default_names()),
         };
         if let Err(e) = store.save_settings(&settings) {
             self.status_line = trf!("Speichern fehlgeschlagen: {e:#}", "Saving failed: {e:#}");
@@ -1583,6 +1642,7 @@ impl App {
             self.login.teleworker,
             password,
             self.audio.clone(),
+            self.shared_codecs.clone(),
             notify,
             cmd_rx,
             links,
@@ -2991,6 +3051,8 @@ impl App {
         }
         ui.label(egui::RichText::new(tr!("Meldet Klingeln und Gespräch an das Programm BusylightRust, wenn es läuft.", "Tells the program BusylightRust about ringing and calls, if it runs.")).weak().small());
         ui.add_space(16.0);
+        self.codec_settings(ui);
+        ui.add_space(16.0);
         self.ringtone_settings(ui);
         ui.add_space(16.0);
         self.update_settings(ui);
@@ -3009,6 +3071,52 @@ impl App {
         }
         // Tells a slow window apart: `Cpu` means the picture is computed without a graphics card.
         ui.label(egui::RichText::new(trf!("Darstellung: {}", "Rendering: {}", self.renderer)).weak().small());
+    }
+
+    /// Which audio codecs are offered, and in which order.
+    fn codec_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(egui::RichText::new(tr!("Sprachcodecs", "Voice codecs")).strong());
+        let in_use = self.codecs.iter().filter(|(_, on)| *on).count();
+        let count = self.codecs.len();
+        let mut rows = self.codecs.clone();
+        let mut swap = None;
+        for (i, (codec, on)) in rows.iter_mut().enumerate() {
+            let (name, about) = codec_text(*codec);
+            ui.horizontal(|ui| {
+                // One codec at least stays in use.
+                ui.add_enabled(!(*on && in_use == 1), egui::Checkbox::new(on, name));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(i + 1 < count, egui::Button::new(icon_text(ICON_ARROW_DOWNWARD))).on_hover_text(tr!("Nach unten", "Move down")).clicked() {
+                        swap = Some((i, i + 1));
+                    }
+                    if ui.add_enabled(i > 0, egui::Button::new(icon_text(ICON_ARROW_UPWARD))).on_hover_text(tr!("Nach oben", "Move up")).clicked() {
+                        swap = Some((i - 1, i));
+                    }
+                });
+            });
+            ui.label(egui::RichText::new(about).weak().small());
+        }
+        if let Some((a, b)) = swap {
+            rows.swap(a, b);
+        }
+        if rows != self.codecs {
+            self.set_codecs(rows);
+            self.persist();
+        }
+        ui.add_space(4.0);
+        let default = codec_rows(&AudioCodec::default_names());
+        if ui.add_enabled(self.codecs != default, egui::Button::new(tr!("Voreinstellung", "Default"))).clicked() {
+            self.set_codecs(default);
+            self.persist();
+        }
+        ui.label(
+            egui::RichText::new(tr!(
+                "Angehakte Codecs werden in dieser Reihenfolge angeboten. Bietet die Gegenstelle an, gilt ihre Reihenfolge. Gilt ab dem nächsten Gespräch.",
+                "Ticked codecs are offered in this order. When the other side makes the offer, its order counts. Applies from the next call on."
+            ))
+            .weak()
+            .small(),
+        );
     }
 
     /// Whether the program looks for updates, and what it found.
@@ -3619,6 +3727,17 @@ mod tests {
         assert_eq!(order(&list), "321");
         sort_contacts(&mut list, true);
         assert_eq!(order(&list), "132");
+    }
+
+    /// The codecs in use keep their order, the others follow; doubles and unknown names are
+    /// dropped, and with none left the default list applies.
+    #[test]
+    fn orders_codec_rows() {
+        let names = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let rows = codec_rows(&names(&["opus", "pcmu", "G729", "PCMU"]));
+        assert_eq!(rows, vec![(AudioCodec::Opus, true), (AudioCodec::G711(Law::Mu), true), (AudioCodec::G722, false), (AudioCodec::G711(Law::A), false)]);
+        assert_eq!(codec_rows(&names(&["G729"])), codec_rows(&AudioCodec::default_names()));
+        assert_eq!(codec_rows(&AudioCodec::default_names()).last(), Some(&(AudioCodec::Opus, false)));
     }
 
     #[test]

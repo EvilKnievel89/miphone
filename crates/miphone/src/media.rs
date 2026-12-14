@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use misip::g711::Law;
+pub use misip::g711::Law;
 use misip::g722;
 use misip::rtp::{dtmf_event, dtmf_payload, RtpPacket};
 use misip::sdp::Codec;
@@ -75,8 +75,17 @@ pub enum AudioCodec {
 }
 
 impl AudioCodec {
-    /// Every codec we implement, in the order we offer them by default.
-    pub const ALL: [AudioCodec; 4] = [AudioCodec::Opus, AudioCodec::G722, AudioCodec::G711(Law::A), AudioCodec::G711(Law::Mu)];
+    /// Every codec we implement: those of the default list first, then the optional ones.
+    pub const ALL: [AudioCodec; 4] = [AudioCodec::G722, AudioCodec::G711(Law::A), AudioCodec::G711(Law::Mu), AudioCodec::Opus];
+
+    /// The codecs offered when nothing else is chosen, in this order: what German carriers
+    /// use. Opus is left out; it is rare outside apps and only helps inside the PBX.
+    pub const DEFAULT: [AudioCodec; 3] = [AudioCodec::G722, AudioCodec::G711(Law::A), AudioCodec::G711(Law::Mu)];
+
+    /// Names of the default list, as in the configuration.
+    pub fn default_names() -> Vec<String> {
+        AudioCodec::DEFAULT.iter().map(|c| c.name().to_string()).collect()
+    }
 
     /// The SDP encoding name, as written in the configuration.
     pub fn name(self) -> &'static str {

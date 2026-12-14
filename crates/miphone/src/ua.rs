@@ -79,6 +79,9 @@ pub enum Command {
     Hold,
     Resume,
     Transfer(String),
+    /// New audio codecs by name, in the order of the offer; they apply from the next offer
+    /// or answer on. Names we do not implement are dropped, an empty list is ignored.
+    SetCodecs(Vec<String>),
     Quit,
 }
 
@@ -196,6 +199,8 @@ struct Ua<'a, S> {
     cfg: &'a SipConfig,
     password: &'a str,
     verbose: bool,
+    /// Audio codecs by name, in the order we offer them; from the configuration at first.
+    codecs: Vec<String>,
     wr: WriteHalf<S>,
     local: SocketAddr,
     /// Sound devices for calls; `None` opens none (tests).
@@ -334,6 +339,7 @@ where
         cfg,
         password,
         verbose,
+        codecs: cfg.codecs.clone(),
         wr,
         local,
         audio,
@@ -480,12 +486,12 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
 
     /// Names of the audio codecs we accept; which one an answer takes follows the offer.
     fn supported_codecs(&self) -> Vec<&str> {
-        self.cfg.codecs.iter().map(String::as_str).collect()
+        self.codecs.iter().map(String::as_str).collect()
     }
 
     /// The codecs we put into an offer, in the configured order.
     fn offer_codecs(&self) -> Vec<Codec> {
-        self.cfg.codecs.iter().filter_map(|name| AudioCodec::from_name(name)).map(AudioCodec::sdp).collect()
+        self.codecs.iter().filter_map(|name| AudioCodec::from_name(name)).map(AudioCodec::sdp).collect()
     }
 
     // ----- sending ----------------------------------------------------------------------
@@ -1181,6 +1187,16 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                         say!(self, "Mikrofon {}.", "Microphone {}.", if on { tr!("stumm", "muted") } else { tr!("aktiv", "active") });
                     }
                     None => say!(self, "Kein aktives Gespraech.", "No active call."),
+                }
+                Ok(())
+            }
+            Command::SetCodecs(names) => {
+                let names: Vec<String> = names.into_iter().filter(|n| AudioCodec::from_name(n).is_some()).collect();
+                if !names.is_empty() {
+                    if self.verbose {
+                        eprintln!("{}", trf!("*** Codecs: {}", "*** Codecs: {}", names.join(", ")));
+                    }
+                    self.codecs = names;
                 }
                 Ok(())
             }
@@ -2177,7 +2193,24 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
         quit(&mut server, tx, handle).await;
     }
 
-    /// With the default codec list Opus is offered first and taken when the peer offers it,
+    /// Codecs chosen while running apply to the next offer; unknown names and an empty list
+    /// change nothing.
+    #[tokio::test]
+    async fn changes_codecs_while_running() {
+        let (mut server, tx, handle) = start();
+        register(&mut server).await;
+        tx.send(Command::SetCodecs(vec!["PCMU".into(), "G729".into(), "opus".into()])).await.unwrap();
+        tx.send(Command::SetCodecs(Vec::new())).await.unwrap();
+        tx.send(Command::Call("2000".into())).await.unwrap();
+        let invite = server.recv().await;
+        let offer = AudioSdp::parse(invite.body_str()).unwrap();
+        assert_eq!(offer.codecs.iter().map(|c| c.pt).collect::<Vec<_>>(), vec![0, 124, 101]);
+        server.reply(&invite, 486, None).await;
+        assert_eq!(server.recv().await.method(), Some("ACK"));
+        quit(&mut server, tx, handle).await;
+    }
+
+    /// With Opus first in the codec list it is offered first and taken when the peer offers it,
     /// and a later offer without Opus switches the call back to G.711.
     #[tokio::test]
     async fn negotiates_opus() {
