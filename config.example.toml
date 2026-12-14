@@ -32,6 +32,8 @@ user = "vorname.nachname@example.org"
 # aastra_id = 'type="32" model="02" version="10.3.8.0" mac="0123456789ab"'   # "" laesst den Header weg
 # Sprachcodecs in der Reihenfolge, in der miphone sie anbietet. Aus einem Angebot der
 # Gegenstelle wird der erste Codec in deren Reihenfolge genommen, der hier aufgefuehrt ist.
+# Ohne diese Angabe gelten mit [micollab] die Codecs aus dem Profil des Servers
+# (sip_use_basic_codecs, wie beim Mitel-Client), sonst die Voreinstellung.
 # G722 und opus uebertragen 16 kHz statt 8 kHz. opus ist nicht voreingestellt, kann aber
 # ergaenzt werden; bei Problemen auf G.711 beschraenken:
 # codecs = ["G722", "PCMA", "PCMU"]            # Voreinstellung

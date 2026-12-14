@@ -111,6 +111,11 @@ async fn main() -> Result<()> {
         }
         cfg.acd = cfg.acd || profile.acd;
         cfg.tls_ca_chain = cfg.tls_ca_chain.or(account.ca_chain);
+        // Like the Mitel client, the codecs the profile prefers, unless sip.codecs says otherwise.
+        if let (false, Some(codecs)) = (cfg.codecs_configured, account.codecs) {
+            cfg.codecs = codecs;
+        }
+        println!("{}", trf!("Codecs: {}", "Codecs: {}", cfg.codecs.join(", ")));
         password = password.or(Some(account.password));
     }
     if provision_only {

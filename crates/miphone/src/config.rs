@@ -63,6 +63,10 @@ pub struct SipConfig {
     /// "opus" on request.
     #[serde(default = "default_codecs")]
     pub codecs: Vec<String>,
+    /// `codecs` is written in the configuration file; otherwise the codecs of the
+    /// provisioning profile take its place.
+    #[serde(skip)]
+    pub codecs_configured: bool,
     /// Requested registration lifetime in seconds.
     #[serde(default = "default_expires")]
     pub expires: u32,
@@ -92,6 +96,7 @@ impl Default for SipConfig {
             aastra_id: None,
             acd: false,
             codecs: default_codecs(),
+            codecs_configured: false,
             expires: default_expires(),
             hotdesk_subscribe: true,
             tls_insecure: false,
@@ -117,7 +122,10 @@ impl Config {
     }
 
     fn parse(text: &str) -> Result<Config> {
-        let cfg: Config = toml::from_str(text)?;
+        let mut cfg: Config = toml::from_str(text)?;
+        // Whether the list is written down or only the default, serde does not tell.
+        let table: toml::Table = toml::from_str(text)?;
+        cfg.sip.codecs_configured = table.get("sip").and_then(|sip| sip.get("codecs")).is_some();
         if let Some(m) = &cfg.micollab {
             if m.server.is_empty() || m.user.is_empty() {
                 bail!(tr!("micollab.server und micollab.user muessen gesetzt sein", "micollab.server and micollab.user must be set"));
@@ -304,7 +312,9 @@ teleworker = false
         let c = Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\ncodecs = [\"pcma\"]\n").unwrap();
         assert_eq!(c.sip.codecs, vec!["pcma"]);
         assert_eq!(Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\n").unwrap().sip.codecs, vec!["G722", "PCMA", "PCMU"]);
+        assert!(!Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\n").unwrap().sip.codecs_configured);
         let c = Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\ncodecs = [\"opus\", \"PCMA\"]\n").unwrap();
         assert_eq!(c.sip.codecs, vec!["opus", "PCMA"]);
+        assert!(c.sip.codecs_configured);
     }
 }
