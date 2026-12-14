@@ -36,20 +36,26 @@ use tokio::sync::mpsc;
 fn main() -> eframe::Result {
     lang::init();
     update::clean_up();
-    // The profile is part of the title, to tell the windows of several profiles apart.
-    let title = match profile_argument() {
-        Some(profile) => format!("miphone {} – {profile}", env!("CARGO_PKG_VERSION")),
-        None => concat!("miphone ", env!("CARGO_PKG_VERSION")).to_string(),
-    };
     let options = eframe::NativeOptions {
+        // No frame from the system: the window draws its title bar itself, see `title_bar`.
         viewport: egui::ViewportBuilder::default()
-            .with_title(title)
+            .with_title(window_title())
+            .with_decorations(false)
             .with_inner_size([400.0 * UI_SCALE, 660.0 * UI_SCALE])
             .with_min_inner_size([360.0 * UI_SCALE, 560.0 * UI_SCALE])
             .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native("miphone", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+/// The title of the main window. The profile is part of it, to tell the windows of several
+/// profiles apart.
+fn window_title() -> String {
+    match profile_argument() {
+        Some(profile) => format!("miphone {} – {profile}", env!("CARGO_PKG_VERSION")),
+        None => concat!("miphone ", env!("CARGO_PKG_VERSION")).to_string(),
+    }
 }
 
 /// The profile named on the command line with `--profile:<name>`. Each profile keeps its
@@ -639,6 +645,8 @@ struct App {
     ringer: Option<Ringer>,
     /// The user is listening to the ringtone in the settings.
     ring_preview: bool,
+    /// What the title bar of the main window says.
+    title: String,
     /// Demo mode shows calls that are not there and does not ring for them.
     demo: bool,
     /// The window is closing: when the user asked for it, and when the softphone had signed
@@ -934,6 +942,7 @@ impl App {
             ring_volume: DEFAULT_RING_VOLUME,
             ringer: None,
             ring_preview: false,
+            title: window_title(),
             demo: false,
             closing: None,
             signed_off: None,
@@ -1143,12 +1152,16 @@ impl App {
         if !self.books_window {
             return;
         }
+        let title = tr!("Externe Adressbücher – miphone", "External address books – miphone");
         let builder = egui::ViewportBuilder::default()
-            .with_title(tr!("Externe Adressbücher – miphone", "External address books – miphone"))
-            .with_inner_size([760.0, 400.0])
-            .with_min_inner_size([520.0, 260.0])
+            .with_title(title)
+            .with_decorations(false)
+            .with_inner_size([760.0, 400.0 + TITLE_BAR_HEIGHT])
+            .with_min_inner_size([520.0, 260.0 + TITLE_BAR_HEIGHT])
             .with_icon(window_icon());
         ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("address_books"), builder, |ui, _class| {
+            title_bar(ui, title);
+            window_edges(ui.ctx());
             egui::CentralPanel::default().show(ui, |ui| {
                 if self.book_form.is_some() {
                     self.book_form_page(ui);
@@ -3117,6 +3130,208 @@ fn initials(name: &str) -> String {
     }
 }
 
+/// Height of the title bar the windows draw themselves.
+const TITLE_BAR_HEIGHT: f32 = 36.0;
+
+/// The title bar of a window, in place of the one the system would draw: icon and title,
+/// and the buttons to minimise, maximise and close. Dragging it moves the window, a double
+/// click maximises it. It has to be the first panel of the window.
+fn title_bar(ui: &mut egui::Ui, title: &str) {
+    // In the colour of the window itself, so the bar is part of it and not a frame around it.
+    let frame = egui::Frame::new().fill(ui.visuals().panel_fill);
+    egui::Panel::top("title_bar").exact_size(TITLE_BAR_HEIGHT).resizable(false).frame(frame).show(ui, |ui| {
+        let ctx = ui.ctx().clone();
+        let rect = ui.max_rect();
+        let (maximized, focused) = ui.input(|input| (input.viewport().maximized.unwrap_or(false), input.viewport().focused.unwrap_or(true)));
+
+        // Added first, so the buttons that follow lie on top of it.
+        let bar = ui.interact(rect, ui.scope_id().with("drag"), egui::Sense::click_and_drag());
+        if bar.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        } else if bar.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+        }
+
+        let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Vec2::splat(18.0));
+        ui.painter().image(title_icon(&ctx).id(), icon, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        // A window in the background has a paler title, as the system's title bars do.
+        let colour = if focused { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+        let buttons = 3.0 * TITLE_BUTTON_WIDTH;
+        let text = ui.painter().layout_no_wrap(title.to_owned(), egui::FontId::proportional(14.5), colour);
+        let clip = egui::Rect::from_min_max(egui::pos2(icon.right() + 8.0, rect.top()), egui::pos2(rect.right() - buttons - 8.0, rect.bottom()));
+        ui.painter().with_clip_rect(clip).galley(egui::pos2(clip.left(), rect.center().y - text.size().y / 2.0), text, colour);
+
+        let button = |index: f32| egui::Rect::from_min_max(egui::pos2(rect.right() - (index + 1.0) * TITLE_BUTTON_WIDTH, rect.top()), egui::pos2(rect.right() - index * TITLE_BUTTON_WIDTH, rect.bottom()));
+        if title_button(ui, button(0.0), TitleButton::Close, tr!("Schließen", "Close")).clicked() {
+            // Asks the window to close like the system's button does, see `handle_close`.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let (icon, label) = if maximized { (TitleButton::Restore, tr!("Verkleinern", "Restore")) } else { (TitleButton::Maximise, tr!("Maximieren", "Maximise")) };
+        if title_button(ui, button(1.0), icon, label).clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+        if title_button(ui, button(2.0), TitleButton::Minimise, tr!("Minimieren", "Minimise")).clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+    });
+}
+
+/// Width of a button in the title bar.
+const TITLE_BUTTON_WIDTH: f32 = 44.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum TitleButton {
+    Minimise,
+    Maximise,
+    Restore,
+    Close,
+}
+
+/// One button of the title bar: flat, as high as the bar, and filled only under the
+/// pointer; the one that closes the window turns red there. The signs are drawn as thin
+/// lines, which stay sharper at this size than the glyphs of the icon font.
+fn title_button(ui: &mut egui::Ui, rect: egui::Rect, kind: TitleButton, label: &str) -> egui::Response {
+    let response = ui.interact(rect, ui.scope_id().with(kind), egui::Sense::click());
+    let (hovered, pressed) = (response.hovered(), response.is_pointer_button_down_on());
+    let closes = kind == TitleButton::Close;
+    let fill = match (hovered, pressed, closes) {
+        (_, true, true) => egui::Color32::from_rgb(170, 45, 40),
+        (true, _, true) => egui::Color32::from_rgb(210, 60, 55),
+        (_, true, false) => ui.visuals().widgets.active.weak_bg_fill,
+        (true, _, false) => ui.visuals().widgets.hovered.weak_bg_fill,
+        _ => egui::Color32::TRANSPARENT,
+    };
+    let colour = if closes && (hovered || pressed) { egui::Color32::WHITE } else { ui.visuals().text_color() };
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0, fill);
+    let stroke = egui::Stroke::new(1.0, colour);
+    // On whole pixels, or the thin lines blur.
+    let centre = egui::pos2(painter.round_to_pixel_center(rect.center().x), painter.round_to_pixel_center(rect.center().y));
+    let half = 5.0;
+    let square = |offset: egui::Vec2, half: f32| egui::Rect::from_center_size(centre + offset, egui::Vec2::splat(2.0 * half));
+    match kind {
+        TitleButton::Minimise => {
+            painter.line_segment([centre - egui::vec2(half, 0.0), centre + egui::vec2(half, 0.0)], stroke);
+        }
+        TitleButton::Maximise => {
+            painter.rect_stroke(square(egui::Vec2::ZERO, half), 0, stroke, egui::StrokeKind::Middle);
+        }
+        TitleButton::Restore => {
+            // Two windows, one behind the other; the one in front hides part of the other.
+            let (front, back) = (square(egui::vec2(-1.0, 1.0), half - 1.0), square(egui::vec2(1.0, -1.0), half - 1.0));
+            painter.line_segment([back.left_top(), back.right_top()], stroke);
+            painter.line_segment([back.right_top(), back.right_bottom()], stroke);
+            painter.line_segment([back.left_top(), egui::pos2(back.left(), front.top())], stroke);
+            painter.line_segment([back.right_bottom(), egui::pos2(front.right(), back.bottom())], stroke);
+            painter.rect_stroke(front, 0, stroke, egui::StrokeKind::Middle);
+        }
+        TitleButton::Close => {
+            painter.line_segment([centre - egui::Vec2::splat(half), centre + egui::Vec2::splat(half)], stroke);
+            painter.line_segment([centre + egui::vec2(-half, half), centre + egui::vec2(half, -half)], stroke);
+        }
+    }
+    response.on_hover_text(label)
+}
+
+/// The program's icon as a picture for the title bar, loaded once.
+fn title_icon(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("title_icon");
+    if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        return texture;
+    }
+    let icon = window_icon();
+    let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
+    let texture = ctx.load_texture("title_icon", image, egui::TextureOptions::LINEAR);
+    ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+    texture
+}
+
+/// What the frame of the system would do at the edges of a window: a thin line around it,
+/// and edges and corners that resize it when dragged. A maximised window has neither.
+fn window_edges(ctx: &egui::Context) {
+    use egui::{CursorIcon, ResizeDirection};
+    if ctx.input(|input| input.viewport().maximized.unwrap_or(false) || input.viewport().fullscreen.unwrap_or(false)) {
+        return;
+    }
+    let window = ctx.content_rect();
+    let viewport = ctx.viewport_id();
+    // Windows rounds the corners and draws the line itself; elsewhere the line is drawn here.
+    #[cfg(windows)]
+    round_window_corners();
+    #[cfg(not(windows))]
+    {
+        let line = ctx.global_style().visuals.window_stroke.color;
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("window_outline", viewport)));
+        ctx.layer_painter(layer).rect_stroke(window, 0, egui::Stroke::new(1.0, line), egui::StrokeKind::Inside);
+    }
+
+    // The corners reach further along the edges than the edges are deep, so they are easy to hit.
+    const EDGE: f32 = 4.0;
+    const CORNER: f32 = 12.0;
+    let xs = [window.left(), window.left() + CORNER, window.right() - CORNER, window.right()];
+    let ys = [window.top(), window.top() + CORNER, window.bottom() - CORNER, window.bottom()];
+    let (left, right) = (window.left() + EDGE, window.right() - EDGE);
+    let (top, bottom) = (window.top() + EDGE, window.bottom() - EDGE);
+    let rect = |x0: f32, y0: f32, x1: f32, y1: f32| egui::Rect::from_min_max(egui::pos2(x0, y0), egui::pos2(x1, y1));
+    let zones = [
+        (ResizeDirection::North, CursorIcon::ResizeNorth, rect(xs[1], ys[0], xs[2], top)),
+        (ResizeDirection::South, CursorIcon::ResizeSouth, rect(xs[1], bottom, xs[2], ys[3])),
+        (ResizeDirection::West, CursorIcon::ResizeWest, rect(xs[0], ys[1], left, ys[2])),
+        (ResizeDirection::East, CursorIcon::ResizeEast, rect(right, ys[1], xs[3], ys[2])),
+        (ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest, rect(xs[0], ys[0], xs[1], top)),
+        (ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest, rect(xs[0], ys[0], left, ys[1])),
+        (ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast, rect(xs[2], ys[0], xs[3], top)),
+        (ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast, rect(right, ys[0], xs[3], ys[1])),
+        (ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest, rect(xs[0], bottom, xs[1], ys[3])),
+        (ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest, rect(xs[0], ys[2], left, ys[3])),
+        (ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast, rect(xs[2], bottom, xs[3], ys[3])),
+        (ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast, rect(right, ys[2], xs[3], ys[3])),
+    ];
+    for (index, (direction, cursor, zone)) in zones.into_iter().enumerate() {
+        // Areas of their own above everything else, so a press on an edge does not also
+        // reach a button that lies under it.
+        let area = egui::Area::new(egui::Id::unique(("window_edge", viewport, index))).order(egui::Order::Foreground).fixed_pos(zone.min).sense(egui::Sense::hover());
+        let response = area.show(ctx, |ui| ui.allocate_response(zone.size(), egui::Sense::drag())).inner;
+        if response.hovered() || response.dragged() {
+            ctx.set_cursor_icon(cursor);
+        }
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
+        }
+    }
+}
+
+/// Asks Windows to round the corners of the program's windows, as it does for windows with
+/// a frame of its own; it then also draws a thin line around them. Versions before
+/// Windows 11 do not know this and leave the corners square.
+#[cfg(windows)]
+fn round_window_corners() {
+    use std::ffi::c_void;
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(window: *mut c_void, attribute: u32, value: *const c_void, size: u32) -> i32;
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn EnumThreadWindows(thread: u32, callback: unsafe extern "system" fn(*mut c_void, isize) -> i32, parameter: isize) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    unsafe extern "system" fn round(window: *mut c_void, _parameter: isize) -> i32 {
+        const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+        let round: u32 = 2; // DWMWCP_ROUND
+        // SAFETY: the value is a u32 that lives through the call, and its size is given.
+        unsafe { DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), size_of::<u32>() as u32) };
+        1 // go on with the next window
+    }
+    // All windows are made by the thread that draws them, which is this one. Asking again
+    // for a window that is rounded already changes nothing, so no list of them is kept.
+    // SAFETY: the callback matches what the function expects and uses nothing but its arguments.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), round, 0) };
+}
+
 /// Edge length of a sidebar button.
 const NAV_SIZE: f32 = 40.0;
 
@@ -3215,6 +3430,8 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        title_bar(ui, &self.title);
+        window_edges(ui.ctx());
         if self.logged_in {
             self.main_screen(ui);
         } else {
