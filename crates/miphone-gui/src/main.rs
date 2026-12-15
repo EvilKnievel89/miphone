@@ -129,30 +129,45 @@ fn argument_in(args: impl Iterator<Item = String>, name: &str) -> Option<String>
 /// The window grows by the same factor, so the layout stays as designed.
 const UI_SCALE: f32 = 1.1;
 
-/// The icon shown in the title bar and taskbar: the largest image of `icon.ico`.
+/// The program's icon. It holds a drawing of its own for each usual size.
+const ICO: &[u8] = include_bytes!("../../../icon.ico");
+
+/// The icon shown in the taskbar: the largest image of `icon.ico`.
 fn window_icon() -> egui::IconData {
-    const ICO: &[u8] = include_bytes!("../../../icon.ico");
     largest_png_in_ico(ICO).and_then(|png| eframe::icon_data::from_png_bytes(png).ok()).unwrap_or_default()
+}
+
+/// The images in an ICO file with their width. Entries that point outside the file are left out.
+fn images_in_ico(ico: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
+    let u16_at = |o: usize| Some(u16::from_le_bytes(ico.get(o..o + 2)?.try_into().ok()?));
+    let u32_at = move |o: usize| Some(u32::from_le_bytes(ico.get(o..o + 4)?.try_into().ok()?) as usize);
+    let count = u16_at(4).unwrap_or(0) as usize;
+    (0..count).filter_map(move |i| {
+        let entry = 6 + 16 * i;
+        // A width of 0 stands for 256.
+        let width = match *ico.get(entry)? {
+            0 => 256,
+            w => w as usize,
+        };
+        Some((width, ico.get(u32_at(entry + 12)?..)?.get(..u32_at(entry + 8)?)?))
+    })
 }
 
 /// Finds the biggest PNG-encoded image in an ICO file. Large icon sizes are stored as PNG.
 fn largest_png_in_ico(ico: &[u8]) -> Option<&[u8]> {
-    let u16_at = |o: usize| Some(u16::from_le_bytes(ico.get(o..o + 2)?.try_into().ok()?));
-    let u32_at = |o: usize| Some(u32::from_le_bytes(ico.get(o..o + 4)?.try_into().ok()?) as usize);
-    let count = u16_at(4)? as usize;
-    (0..count)
-        .filter_map(|i| {
-            let entry = 6 + 16 * i;
-            // A width of 0 stands for 256.
-            let width = match *ico.get(entry)? {
-                0 => 256,
-                w => w as usize,
-            };
-            let data = ico.get(u32_at(entry + 12)?..)?.get(..u32_at(entry + 8)?)?;
-            data.starts_with(b"\x89PNG").then_some((width, data))
-        })
-        .max_by_key(|(width, _)| *width)
-        .map(|(_, data)| data)
+    images_in_ico(ico).filter(|(_, data)| data.starts_with(b"\x89PNG")).max_by_key(|(width, _)| *width).map(|(_, data)| data)
+}
+
+/// The 32-bit bitmap in an ICO file whose width is closest to `width`. The small icon sizes
+/// are stored this way.
+fn bitmap_in_ico(ico: &[u8], width: usize) -> Option<egui::ColorImage> {
+    const HEADER: usize = 40;
+    let is_bitmap = |data: &[u8]| data.starts_with(&(HEADER as u32).to_le_bytes()) && data.get(14..16) == Some(&[32, 0]);
+    let (width, data) = images_in_ico(ico).filter(|(_, data)| is_bitmap(data)).min_by_key(|(w, _)| w.abs_diff(width))?;
+    let pixels = data.get(HEADER..)?.get(..width * width * 4)?;
+    // The rows are stored from the bottom up, the colours as blue, green, red.
+    let rgba: Vec<u8> = pixels.chunks_exact(width * 4).rev().flat_map(|row| row.chunks_exact(4)).flat_map(|p| [p[2], p[1], p[0], p[3]]).collect();
+    Some(egui::ColorImage::from_rgba_unmultiplied([width, width], &rgba))
 }
 
 /// Messages from the background session to the window.
@@ -3906,8 +3921,14 @@ fn title_bar(ui: &mut egui::Ui, title: &str) {
             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
         }
 
-        let icon = egui::Rect::from_center_size(egui::pos2(rect.left() + 20.0, rect.center().y), egui::Vec2::splat(18.0));
-        ui.painter().image(title_icon(&ctx).id(), icon, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+        // One pixel of the picture on one of the screen, or its thin frame gets lost in places.
+        use egui::emath::GuiRounding as _;
+        let scale = ctx.pixels_per_point();
+        let picture = title_icon(&ctx, (18.0 * scale).round() as usize);
+        let size = picture.size_vec2() / scale;
+        let corner = (egui::pos2(rect.left() + 20.0, rect.center().y) - size / 2.0).round_to_pixels(scale);
+        let icon = egui::Rect::from_min_size(corner, size);
+        ui.painter().image(picture.id(), icon, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
         // A window in the background has a paler title, as the system's title bars do.
         let colour = if focused { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
         let buttons = 3.0 * TITLE_BUTTON_WIDTH;
@@ -3987,15 +4008,15 @@ fn title_button(ui: &mut egui::Ui, rect: egui::Rect, kind: TitleButton, label: &
     response.on_hover_text(label)
 }
 
-/// The program's icon as a picture for the title bar, loaded once.
-fn title_icon(ctx: &egui::Context) -> egui::TextureHandle {
-    let id = egui::Id::unique("title_icon");
+/// The program's icon as a picture for the title bar, about `width` pixels wide. Loaded once
+/// for each width, as the windows may be on screens with different scaling.
+fn title_icon(ctx: &egui::Context, width: usize) -> egui::TextureHandle {
+    let id = egui::Id::unique(("title_icon", width));
     if let Some(texture) = ctx.data(|data| data.get_temp::<egui::TextureHandle>(id)) {
         return texture;
     }
-    let icon = window_icon();
-    let image = egui::ColorImage::from_rgba_unmultiplied([icon.width as usize, icon.height as usize], &icon.rgba);
-    let texture = ctx.load_texture("title_icon", image, egui::TextureOptions::LINEAR);
+    let image = bitmap_in_ico(ICO, width).unwrap_or_default();
+    let texture = ctx.load_texture("title_icon", image, egui::TextureOptions::NEAREST);
     ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
     texture
 }
@@ -4244,6 +4265,23 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn title_bar_icon_has_its_frame_on_all_sides() {
+        for (wanted, width) in [(16, 16), (20, 20), (25, 24), (30, 32), (40, 40), (59, 64)] {
+            let image = bitmap_in_ico(ICO, wanted).expect("bitmap");
+            assert_eq!(image.size, [width, width], "{wanted}");
+            let (last, middle) = (image.size[0] - 1, image.size[0] / 2);
+            // From 40 pixels on there is a margin around the frame, and its edge is smoothed.
+            let turquoise = |at: &dyn Fn(usize) -> (usize, usize)| (0..4).any(|i| image[at(i)].g() > 150 && image[at(i)].a() > 150);
+            assert!(turquoise(&|i| (i, middle)), "{wanted}: left");
+            assert!(turquoise(&|i| (last - i, middle)), "{wanted}: right");
+            assert!(turquoise(&|i| (middle, i)), "{wanted}: top");
+            assert!(turquoise(&|i| (middle, last - i)), "{wanted}: bottom");
+        }
+        assert!(bitmap_in_ico(b"", 20).is_none());
+        assert!(bitmap_in_ico(&ICO[..400], 20).is_none(), "truncated file");
+    }
 
     #[test]
     fn finds_png_in_icon_file() {
