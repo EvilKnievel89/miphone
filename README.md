@@ -31,8 +31,9 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Ringtone**: two built-in tones or a sound file of your own, on one or several output
   devices, with its own volume.
 - **Popup for incoming calls**: a small window above all others, with the caller and
-  buttons to answer and decline, in a corner of the main screen chosen in the settings. On
-  Wayland the desktop decides where it appears.
+  buttons to answer and decline, in a corner of the main screen chosen in the settings. The
+  main window stays in the background; it comes to the front only if the popup is switched
+  off. On Wayland the desktop decides where the popup appears.
 - **Headset buttons**: answer, hang up and mute with the buttons of a USB headset, which
   shows ringing and the call in progress (standard USB HID telephony, no software of the
   maker needed). Off until switched on in the settings. Windows only so far.

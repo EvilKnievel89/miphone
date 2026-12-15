@@ -2365,10 +2365,13 @@ impl App {
                     connected: matches!(call.phase, CallPhase::Active | CallPhase::Held).then(Instant::now),
                 });
                 if call.phase == CallPhase::Incoming {
-                    // Make sure a ringing call is noticed.
+                    // Make sure a ringing call is noticed. With the popup the window stays where
+                    // it is, so the user is not torn out of another program.
                     self.page = Page::Phone;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.popup_corner.is_none() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
                 }
             }
@@ -3287,7 +3290,7 @@ impl App {
         if self.popup_corner != before {
             self.persist();
         }
-        ui.label(egui::RichText::new(tr!("Ecke des Hauptbildschirms, in der ein Anruf angezeigt wird.", "The corner of the main screen in which a call is shown.")).weak().small());
+        ui.label(egui::RichText::new(tr!("Ecke des Hauptbildschirms, in der ein Anruf angezeigt wird. Ohne Popup kommt stattdessen das Hauptfenster nach vorn.", "The corner of the main screen in which a call is shown. Without the popup the main window comes to the front instead.")).weak().small());
         ui.add_space(16.0);
 
         ui.label(theme::bold(tr!("Kontakte", "Contacts")));
@@ -4218,6 +4221,26 @@ mod tests {
         assert_eq!(app.popup_call(), None);
         app.state.call = None;
         assert!(app.popup_call().is_some());
+    }
+
+    #[test]
+    fn a_call_raises_the_window_only_without_the_popup() {
+        for (corner, raised) in [(Some(Corner::TopLeft), false), (None, true)] {
+            let mut page = PhonePage::new("phone");
+            page.app.popup_corner = corner;
+            page.app.page = super::Page::History;
+            let call = CallSnapshot { peer: "1001".into(), incoming: true, phase: CallPhase::Incoming, muted: false, codec: None };
+            let state = Snapshot { registered: true, call: Some(call), ..Snapshot::default() };
+            let (app, ctx) = (&mut page.app, page.ctx.clone());
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.on_state(state.clone(), ui.ctx()));
+            output.textures_delta.clear();
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert_eq!(commands.contains(&egui::ViewportCommand::Focus), raised);
+            assert_eq!(commands.contains(&egui::ViewportCommand::Minimized(false)), raised);
+            // Either way the taskbar points to it, and it shows the call when it is opened.
+            assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::RequestUserAttention(_))));
+            assert!(page.app.page == super::Page::Phone);
+        }
     }
 
     #[test]
