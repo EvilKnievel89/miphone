@@ -1012,6 +1012,8 @@ impl App {
     /// The program as it starts, with the settings and data of the user.
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut app = App::empty(cc);
+        (app.inputs, app.outputs) = media::list_devices();
+        app.headsets = headset::describe();
         // `--demo[=dial|call|incoming|history|settings|status|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
@@ -1030,13 +1032,14 @@ impl App {
         app
     }
 
-    /// The program without any data, and without a place to store some.
+    /// The program without any data, and without a place to store some. It does not look for
+    /// devices either: the tests run in threads that end, and what the sound system sets up in
+    /// the first one may no longer be safe to use in those that follow.
     fn empty(cc: &eframe::CreationContext<'_>) -> Self {
         let theme = egui::ThemePreference::System;
         cc.egui_ctx.set_theme(theme);
         theme::install(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(UI_SCALE);
-        let (inputs, outputs) = media::list_devices();
         let adapter = cc.wgpu_render_state.as_ref().map(|state| state.adapter.get_info());
         // Without a graphics card (as in most Remote Desktop sessions) every picture is computed
         // by the processor and sent over the line. A fade takes a dozen of them, so there are none.
@@ -1090,8 +1093,8 @@ impl App {
             demo: false,
             closing: None,
             signed_off: None,
-            inputs,
-            outputs,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
             store: None,
             store_usable: false,
             pending_password: None,
@@ -1106,7 +1109,7 @@ impl App {
             popup_preview: None,
             headset_enabled: false,
             headset: None,
-            headsets: headset::describe(),
+            headsets: Vec::new(),
             busylight_enabled: false,
             busylight: None,
             update_check: true,
