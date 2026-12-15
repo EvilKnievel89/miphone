@@ -11,6 +11,7 @@ pub mod media;
 pub mod micollab;
 pub mod provision;
 pub mod ringtone;
+pub mod routing;
 pub mod store;
 pub mod ua;
 pub mod update;

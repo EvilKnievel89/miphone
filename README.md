@@ -27,6 +27,8 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Hot desking**: follows the server's hot desk login and logout.
 - **Presence**: shows and sets the own status, shows the status of contacts. If the server takes
   the status from Microsoft Teams, it can only be changed there, and miphone says so.
+- **Manage status**: sets for each status where calls go: to which phones, and where to
+  when busy or not answered. Opened from the settings; kept on the server like in MiCollab.
 - **Phone book**: the corporate directory and the user's contact groups, with search.
   While a number is dialled, the contacts it fits are offered.
 - **Ringtone**: two built-in tones or a sound file of your own, on one or several output
@@ -118,7 +120,7 @@ not listed; a search in the company contacts finds them, and they give callers t
 
 `miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=dial`, `call`,
-`incoming`, `history`, `settings`, `status`, `teams`, `update`, `contacts`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
+`incoming`, `history`, `settings`, `status`, `teams`, `managestatus`, `editstatus`, `update`, `contacts`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
 `login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call.
 
 ## Using the command line version

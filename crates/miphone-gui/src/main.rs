@@ -7,6 +7,7 @@
 
 mod place;
 mod popup;
+mod statuses;
 mod theme;
 
 use std::collections::HashMap;
@@ -171,6 +172,7 @@ enum Backend {
     CurrentStatus(Status),
     /// Whether the server takes the user's status from Microsoft Teams.
     StatusFromTeams(bool),
+    StatusSettings(statuses::Reply),
     StatusError(String),
     /// The server's event channel is up; status changes now arrive at once.
     EventChannel,
@@ -224,6 +226,8 @@ struct ContactGroup {
 struct ServerLinks {
     /// Status ids the user picked.
     choices: mpsc::Receiver<serde_json::Value>,
+    /// Where calls go in the statuses, asked for or changed by the user.
+    status_settings: mpsc::Receiver<statuses::Request>,
     /// Contacts whose presence is shown, and the signal that the list changed.
     watchlist: Watchlist,
     watch_changed: mpsc::UnboundedReceiver<()>,
@@ -319,6 +323,23 @@ async fn directory(client: Arc<micollab::Client>, notify: Notifier, mut since: s
         if refresh.recv().await.is_none() {
             return; // logged out
         }
+    }
+}
+
+/// Reads and changes where calls go in the statuses, whenever the window asks. Ends when the
+/// window drops its end of `requests` (logout).
+async fn status_settings(client: Arc<micollab::Client>, notify: Notifier, mut requests: mpsc::Receiver<statuses::Request>) {
+    while let Some(request) = requests.recv().await {
+        if let statuses::Request::Save { id, routing } = request {
+            let saved = client.save_routing(&id, &routing).await.map_err(|e| format!("{e:#}"));
+            let failed = saved.is_err();
+            notify.send(Backend::StatusSettings(statuses::Reply::Saved(saved)));
+            if failed {
+                continue;
+            }
+        }
+        let overview = client.status_overview().await.map_err(|e| format!("{e:#}"));
+        notify.send(Backend::StatusSettings(statuses::Reply::Loaded(overview)));
     }
 }
 
@@ -431,6 +452,7 @@ async fn session(
         Ok(client) => {
             let client = Arc::new(client);
             tokio::spawn(presence(login.clone(), password.clone(), client.clone(), notify.clone(), links.choices, links.watchlist, links.watch_changed));
+            tokio::spawn(status_settings(client.clone(), notify.clone(), links.status_settings));
             tokio::spawn(directory(client, notify.clone(), links.directory_since, links.have_directory, links.refresh_directory));
         }
         Err(e) => notify.send(Backend::StatusError(format!("{e:#}"))),
@@ -696,6 +718,10 @@ struct App {
     /// Our presence as the server sees it; `None` until the event channel delivered it.
     presence: Option<Presence>,
     status_choice: Option<mpsc::Sender<serde_json::Value>>,
+    status_requests: Option<mpsc::Sender<statuses::Request>>,
+    /// The window in which the statuses are managed.
+    status_window: bool,
+    status_page: statuses::Page,
     state: Snapshot,
     status_line: String,
     /// The status line last written to the console of the debug build.
@@ -1036,7 +1062,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|incoming|history|settings|status|teams|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=dial|call|incoming|history|settings|status|teams|managestatus|editstatus|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1095,6 +1121,9 @@ impl App {
             status_from_teams: None,
             presence: None,
             status_choice: None,
+            status_requests: None,
+            status_window: false,
+            status_page: Default::default(),
             state: Snapshot::default(),
             status_line: String::new(),
             echoed_status: String::new(),
@@ -1351,6 +1380,38 @@ impl App {
                 (self.books_window, self.book_form, self.book_delete) = (false, None, None);
             }
         });
+    }
+
+    /// The window in which the user sets where calls go in each status.
+    fn statuses_window(&mut self, ctx: &egui::Context) {
+        if !self.status_window {
+            return;
+        }
+        let title = tr!("Status verwalten – miphone", "Manage status – miphone");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_decorations(false)
+            .with_inner_size([440.0, 520.0 + TITLE_BAR_HEIGHT])
+            .with_min_inner_size([340.0, 320.0 + TITLE_BAR_HEIGHT])
+            .with_icon(window_icon());
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("statuses"), builder, |ui, _class| {
+            title_bar(ui, title);
+            window_edges(ui.ctx());
+            let teams = self.teams_manages_status();
+            let request = egui::CentralPanel::default().show(ui, |ui| self.status_page.show(ui, teams)).inner;
+            if let Some(request) = request {
+                self.request_statuses(request);
+            }
+            if ui.ctx().input(|input| input.viewport().close_requested()) {
+                self.status_window = false;
+            }
+        });
+    }
+
+    fn request_statuses(&mut self, request: statuses::Request) {
+        if !self.status_requests.as_ref().is_some_and(|tx| tx.try_send(request).is_ok()) {
+            self.status_page.not_connected();
+        }
     }
 
     /// The external address books as a table, with what can be done with each.
@@ -1780,6 +1841,14 @@ impl App {
                 self.statuses = vec![Status { from_teams: true, ..status(1, "Available", "Idle", true) }];
                 self.current_status = self.statuses.first().cloned();
             }
+            "managestatus" | "editstatus" => {
+                self.page = Page::Settings;
+                self.status_from_teams = Some(true);
+                (self.status_window, self.status_page) = (true, statuses::Page::sample());
+                if variant == "editstatus" {
+                    self.status_page.open(0);
+                }
+            }
             "update" => {
                 self.update = UpdateState::Available(Release::sample("9.9.9"));
                 self.update_window = true;
@@ -1804,6 +1873,7 @@ impl App {
         let (tx, rx) = std_mpsc::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (choice_tx, choice_rx) = mpsc::channel(4);
+        let (status_tx, status_rx) = mpsc::channel(2);
         let (watch_tx, watch_rx) = mpsc::unbounded_channel();
         let (refresh_tx, refresh_rx) = mpsc::channel(2);
         // Start from the cached directory if it belongs to this account.
@@ -1814,6 +1884,7 @@ impl App {
         self.watchlist.lock().unwrap().clear();
         let links = ServerLinks {
             choices: choice_rx,
+            status_settings: status_rx,
             watchlist: self.watchlist.clone(),
             watch_changed: watch_rx,
             directory_since: self.directory_timestamp.clone(),
@@ -1843,6 +1914,7 @@ impl App {
         self.backend = Some(rx);
         self.commands = Some(cmd_tx);
         self.status_choice = Some(choice_tx);
+        self.status_requests = Some(status_tx);
         self.login.busy = true;
         self.login.error = None;
         self.login.notice = None;
@@ -1865,6 +1937,8 @@ impl App {
         self.backend = None;
         self.commands = None;
         self.status_choice = None;
+        self.status_requests = None;
+        (self.status_window, self.status_page) = (false, Default::default());
         self.statuses.clear();
         self.current_status = None;
         self.status_from_teams = None;
@@ -2412,6 +2486,7 @@ impl App {
                 }
                 Backend::Statuses(list) => self.statuses = list,
                 Backend::CurrentStatus(status) => self.current_status = Some(status),
+                Backend::StatusSettings(reply) => self.status_page.on_reply(reply),
                 Backend::StatusFromTeams(from_teams) => self.status_from_teams = Some(from_teams),
                 Backend::StatusError(text) => self.status_line = format!("Status: {text}"),
                 Backend::EventChannel => self.status_line = tr!("Ereigniskanal zum MiCollab-Server verbunden.", "Event channel to the MiCollab server connected.").into(),
@@ -3415,6 +3490,15 @@ impl App {
         ui.label(egui::RichText::new(tr!("Ecke des Hauptbildschirms, in der ein Anruf bis zum Auflegen angezeigt wird. Ohne Popup kommt stattdessen das Hauptfenster nach vorn.", "The corner of the main screen in which a call is shown until it ends. Without the popup the main window comes to the front instead.")).weak().small());
         ui.add_space(16.0);
 
+        ui.label(theme::bold("Status"));
+        if ui.button(tr!("Status verwalten ...", "Manage status ...")).clicked() && !self.status_window {
+            self.status_window = true;
+            let request = self.status_page.load();
+            self.request_statuses(request);
+        }
+        ui.label(egui::RichText::new(tr!("Legt fest, wohin Anrufe in den einzelnen Status gehen.", "Sets where calls go in each status.")).weak().small());
+        ui.add_space(16.0);
+
         ui.label(theme::bold(tr!("Kontakte", "Contacts")));
         ui.horizontal(|ui| {
             let before = self.last_name_first;
@@ -4048,6 +4132,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.update_window(&ctx);
         self.books_window(&ctx);
+        self.statuses_window(&ctx);
         self.call_popup(&ctx, frame);
         self.closing_notice(&ctx);
     }

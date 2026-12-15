@@ -143,7 +143,7 @@ fn id_text(v: &Value) -> Option<String> {
 
 /// The server wraps lists as `{"outer": {"inner": [...]}}`, sometimes without the inner level,
 /// and a list with one entry may be a bare object.
-fn nested<'a>(v: &'a Value, outer: &str, inner: &str) -> Vec<&'a Value> {
+pub(crate) fn nested<'a>(v: &'a Value, outer: &str, inner: &str) -> Vec<&'a Value> {
     let list = match v.get(outer) {
         Some(o) => o.get(inner).unwrap_or(o),
         None => return Vec::new(),
@@ -157,7 +157,7 @@ fn nested<'a>(v: &'a Value, outer: &str, inner: &str) -> Vec<&'a Value> {
 
 /// The first list of objects found anywhere in an answer. Used where only the element
 /// fields are known, not the name of the list.
-fn first_object_list(v: &Value) -> Vec<&Value> {
+pub(crate) fn first_object_list(v: &Value) -> Vec<&Value> {
     match v {
         Value::Array(items) if items.iter().any(Value::is_object) => items.iter().filter(|i| i.is_object()).collect(),
         Value::Array(items) => items.iter().flat_map(first_object_list).collect(),
@@ -211,7 +211,7 @@ impl Client {
     }
 
     /// Calls the method named like the class, with a lower-case first letter.
-    async fn rpc(&self, name: &str, req: Value) -> Result<Value> {
+    pub(crate) async fn rpc(&self, name: &str, req: Value) -> Result<Value> {
         let mut method = name.to_string();
         if let Some(first) = method.get_mut(..1) {
             first.make_ascii_lowercase();
