@@ -1,6 +1,7 @@
 //! The popup for a call that came in: a small window of its own in a corner of the main
 //! screen, from the ringing to the end of the call.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -35,6 +36,17 @@ impl Corner {
             Corner::BottomLeft => egui::pos2(left, bottom),
             Corner::BottomRight => egui::pos2(right, bottom),
         }
+    }
+
+    /// Where the window is on its way into the corner: `way` goes from 0, just outside the
+    /// upper or lower edge of the area, to 1, in its place.
+    fn place_on_way(self, area: egui::Rect, size: egui::Vec2, margin: f32, way: f32) -> egui::Pos2 {
+        let end = self.place(area, size, margin);
+        let start = match self {
+            Corner::TopLeft | Corner::TopRight => area.top() - size.y,
+            Corner::BottomLeft | Corner::BottomRight => area.bottom(),
+        };
+        egui::pos2(end.x, egui::lerp(start..=end.y, way))
     }
 }
 
@@ -104,6 +116,30 @@ const SIZE: egui::Vec2 = egui::vec2(290.0, 146.0);
 /// Distance to the edges of the screen.
 const MARGIN: f32 = 12.0;
 
+/// How long the popup takes to slide in.
+const SLIDE: Duration = Duration::from_millis(280);
+
+/// The popup sliding into its corner, from the upper or lower edge of the screen.
+#[derive(Clone)]
+pub struct Slide {
+    pub corner: Corner,
+    /// When it set off; `None` until the window has been drawn for the first time.
+    started: Arc<Mutex<Option<Instant>>>,
+    arrived: Arc<AtomicBool>,
+}
+
+impl Slide {
+    pub fn new(corner: Corner) -> Self {
+        Slide { corner, started: Arc::default(), arrived: Arc::default() }
+    }
+
+    /// How far it has come, from 0 to 1. It slows down towards the end.
+    fn way(&self) -> f32 {
+        let time = self.started.lock().unwrap().map_or(0.0, |since| since.elapsed().as_secs_f32() / SLIDE.as_secs_f32());
+        egui::emath::easing::cubic_out(time.min(1.0))
+    }
+}
+
 /// What was clicked in the popup, until the main window takes it.
 pub type Clicked = Arc<Mutex<Option<Choice>>>;
 
@@ -117,7 +153,7 @@ pub fn viewport() -> egui::ViewportId {
 /// The window is drawn by itself ("deferred") rather than as part of the main one: only such
 /// a window can be opened while the main one is minimised. An immediate one ends the program
 /// then, as eframe has no way to make its window at that moment.
-pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, content: Content, clicked: &Clicked) {
+pub fn show(ctx: &egui::Context, frame: &eframe::Frame, slide: &Slide, content: Content, clicked: &Clicked) {
     let id = viewport();
     let mut builder = egui::ViewportBuilder::default()
         .with_title(tr!("Anruf – miphone", "Call – miphone"))
@@ -128,7 +164,14 @@ pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, content:
         .with_active(false)
         .with_taskbar(false)
         .with_window_type(egui::X11WindowType::Notification);
-    if let Some((area, scale)) = main_screen(frame) {
+    let screen = main_screen(frame);
+    // Windows would show the window empty and in some other place for a moment, flying in from
+    // there. So it stays hidden until it is drawn, see `move_on`.
+    #[cfg(windows)]
+    if screen.is_some() {
+        builder = builder.with_visible(false);
+    }
+    if let Some((area, scale)) = screen {
         // The area is in pixels, the window is placed in points: in those of the screen the
         // window is on, which is known once it is there.
         let actual = ctx.input(|i| i.raw.viewports.get(&id).and_then(|popup| popup.native_pixels_per_point));
@@ -138,10 +181,15 @@ pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, content:
         }
         let scale = actual.unwrap_or(scale);
         let points = scale * ctx.zoom_factor();
-        builder = builder.with_position(corner.place(area / points, SIZE, MARGIN));
+        builder = builder.with_position(slide.corner.place_on_way(area / points, SIZE, MARGIN, slide.way()));
     }
-    let clicked = clicked.clone();
+    let (clicked, slide) = (clicked.clone(), slide.clone());
     ctx.show_viewport_deferred(id, builder, move |ui, _class| {
+        if let Some((area, scale)) = screen
+            && !slide.arrived.load(Ordering::Relaxed)
+        {
+            move_on(ui.ctx(), &slide, area, scale);
+        }
         let palette = Palette::of(ui);
         let frame = egui::Frame::new().fill(palette.raised).inner_margin(12);
         // Windows draws a line around the window itself.
@@ -153,6 +201,26 @@ pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, content:
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
         }
     });
+}
+
+/// Moves the popup on along its way. The popup does this by
+/// itself, as the main window may be minimised and is not drawn often enough.
+fn move_on(ctx: &egui::Context, slide: &Slide, area: egui::Rect, scale: f32) {
+    let way = slide.way();
+    let points = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or(scale) * ctx.zoom_factor();
+    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(slide.corner.place_on_way(area / points, SIZE, MARGIN, way)));
+    #[cfg(windows)]
+    system::prepare_slide(way < 1.0);
+    if way < 1.0 {
+        // The window appears once this first picture is drawn, and sets off then.
+        slide.started.lock().unwrap().get_or_insert_with(|| {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            Instant::now()
+        });
+        ctx.request_repaint();
+    } else {
+        slide.arrived.store(true, Ordering::Relaxed);
+    }
 }
 
 fn contents(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
@@ -252,9 +320,97 @@ fn work_area() -> Option<egui::Rect> {
     (found != 0).then(|| egui::Rect::from_min_max(egui::pos2(min.x as f32, min.y as f32), egui::pos2(max.x as f32, max.y as f32)))
 }
 
+/// What Windows has to do for the popup to slide in.
+#[cfg(windows)]
+mod system {
+    use std::ffi::c_void;
+    use std::ptr::{null, null_mut};
+
+    use miphone::tr;
+
+    type Window = *mut c_void;
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowExW(parent: Window, after: Window, class: *const u16, title: *const u16) -> Window;
+        fn GetWindowThreadProcessId(window: Window, process: *mut u32) -> u32;
+        fn GetWindowLongW(window: Window, index: i32) -> i32;
+        fn SetWindowPos(window: Window, after: Window, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(window: Window, attribute: u32, value: *const c_void, size: u32) -> i32;
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain([0]).collect()
+    }
+
+    /// The window of the popup. All windows of the program belong to the thread that draws them.
+    fn popup() -> Option<Window> {
+        let title = wide(tr!("Anruf – miphone", "Call – miphone"));
+        let mut window = null_mut();
+        loop {
+            // SAFETY: the title ends with a zero and lives through the call; a window that is
+            // gone by now makes the functions return zero.
+            unsafe {
+                window = FindWindowExW(null_mut(), window, null(), title.as_ptr());
+                if window.is_null() {
+                    return None;
+                }
+                if GetWindowThreadProcessId(window, null_mut()) == GetCurrentThreadId() {
+                    return Some(window);
+                }
+            }
+        }
+    }
+
+    /// While the popup slides, Windows does not add its own effect for a window that opens,
+    /// and the popup stays behind the taskbar, so that it comes out from under it. After that
+    /// it is above everything again.
+    pub fn prepare_slide(sliding: bool) {
+        const DWMWA_TRANSITIONS_FORCEDISABLED: u32 = 3;
+        const GWL_EXSTYLE: i32 = -20;
+        const WS_EX_TOPMOST: i32 = 8;
+        const HWND_TOPMOST: Window = -1isize as Window;
+        const KEEP_SIZE_PLACE_FOCUS: u32 = 0x0001 | 0x0002 | 0x0010;
+        let Some(window) = popup() else { return };
+        let disabled = i32::from(sliding);
+        let taskbar = wide("Shell_TrayWnd");
+        // SAFETY: the window is one of this thread, the value is a BOOL that lives through the
+        // call, and so does the name of the class, which ends with a zero.
+        unsafe {
+            DwmSetWindowAttribute(window, DWMWA_TRANSITIONS_FORCEDISABLED, (&raw const disabled).cast(), size_of::<i32>() as u32);
+            let taskbar = FindWindowExW(null_mut(), null_mut(), taskbar.as_ptr(), null());
+            // Behind a taskbar that is not above all windows itself, the popup would not be either.
+            let behind = sliding && !taskbar.is_null() && GetWindowLongW(taskbar, GWL_EXSTYLE) & WS_EX_TOPMOST != 0;
+            SetWindowPos(window, if behind { taskbar } else { HWND_TOPMOST }, 0, 0, 0, 0, KEEP_SIZE_PLACE_FOCUS);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn slides_in_from_the_nearer_edge() {
+        let area = egui::Rect::from_min_max(egui::pos2(0.0, 40.0), egui::pos2(1920.0, 1040.0));
+        for corner in Corner::ALL {
+            let at = |way| corner.place_on_way(area, egui::vec2(300.0, 100.0), 10.0, way);
+            let end = corner.place(area, egui::vec2(300.0, 100.0), 10.0);
+            assert_eq!(at(1.0), end);
+            let top = matches!(corner, Corner::TopLeft | Corner::TopRight);
+            // Straight up or down, from just outside.
+            assert_eq!(at(0.0), egui::pos2(end.x, if top { -60.0 } else { 1040.0 }));
+            assert_eq!(at(0.5), egui::pos2(end.x, if top { -5.0 } else { 985.0 }));
+        }
+        assert_eq!(Slide::new(Corner::TopLeft).way(), 0.0, "waits for the first picture");
+    }
 
     #[test]
     fn stands_in_the_corner_chosen() {

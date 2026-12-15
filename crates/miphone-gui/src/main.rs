@@ -852,6 +852,8 @@ struct App {
     /// The user closed the popup for the rest of this call.
     popup_closed: bool,
     popup_clicked: popup::Clicked,
+    /// The popup on its way into its corner.
+    popup_slide: Option<popup::Slide>,
     /// Where the main window is and since when, and what of that is stored.
     window_place: Option<(WindowPlace, Instant)>,
     window_stored: Option<WindowPlace>,
@@ -1225,6 +1227,7 @@ impl App {
             popup_shown: None,
             popup_closed: false,
             popup_clicked: popup::Clicked::default(),
+            popup_slide: None,
             popup_preview: None,
             window_place: None,
             window_stored: None,
@@ -2443,7 +2446,12 @@ impl App {
     fn call_popup(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let content = self.popup_call();
         if let (Some(corner), Some(shown)) = (self.popup_corner, content.clone()) {
-            popup::show(ctx, frame, corner, shown, &self.popup_clicked);
+            // It slides in when it appears, and when the settings put it into another corner.
+            if self.popup_shown.is_none() || self.popup_slide.as_ref().is_some_and(|slide| slide.corner != corner) {
+                self.popup_slide = None;
+            }
+            let slide = self.popup_slide.get_or_insert_with(|| popup::Slide::new(corner));
+            popup::show(ctx, frame, slide, shown, &self.popup_clicked);
             if self.popup_shown != content {
                 ctx.request_repaint_of(popup::viewport());
             }
