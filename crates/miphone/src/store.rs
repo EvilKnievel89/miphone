@@ -60,6 +60,9 @@ pub struct Settings {
     pub noise_suppression: Option<bool>,
     /// The loudness of the other side is evened out; `None` is the program's default (off).
     pub compressor: Option<bool>,
+    /// Corner of the main screen for the popup of an incoming call, e.g. `bottom-right`, or
+    /// `off`; `None` is the program's default (bottom right).
+    pub call_popup: Option<String>,
     /// The buttons and lights of USB headsets are used; `None` is the program's default (off).
     pub headset: Option<bool>,
     /// Calls are shown on a presence light through the program driving it; `None` is the
@@ -411,6 +414,7 @@ mod tests {
             ring_volume: Some(40),
             noise_suppression: Some(false),
             compressor: Some(true),
+            call_popup: Some("top-left".into()),
             headset: Some(true),
             busylight: Some(true),
             update_check: Some(false),

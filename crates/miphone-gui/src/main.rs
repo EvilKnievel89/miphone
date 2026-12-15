@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod popup;
 mod theme;
 
 use std::collections::HashMap;
@@ -33,6 +34,7 @@ use miphone::ua::{self, CallPhase, CallSnapshot, Command, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
+use popup::Corner;
 use theme::{Palette, Sign, Tile};
 use tokio::sync::mpsc;
 
@@ -740,6 +742,13 @@ struct App {
     /// Show contacts as "Last, First" sorted by last name instead of "First Last" sorted by
     /// first name.
     last_name_first: bool,
+    /// Where the popup for an incoming call appears; `None` shows none.
+    popup_corner: Option<Corner>,
+    /// The popup is on the screen.
+    popup_open: bool,
+    popup_clicked: popup::Clicked,
+    /// The popup is shown as a sample, since then.
+    popup_preview: Option<Instant>,
     /// The buttons and lights of USB headsets are used for calls.
     headset_enabled: bool,
     /// The connection to the headsets while that is on, with the buttons pressed on them.
@@ -1000,12 +1009,13 @@ impl App {
         let mut app = App::empty(cc);
         // `--demo[=dial|call|incoming|history|settings|status|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
-        // `dark` shows it in that mode.
+        // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
             Some(demo) => {
                 app.enter_demo(demo.trim_start_matches('='));
                 app.theme = theme_from_name(&argument_in(std::env::args().skip(1), "--theme").unwrap_or_default());
                 cc.egui_ctx.set_theme(app.theme);
+                app.popup_corner = popup::from_setting(argument_in(std::env::args().skip(1), "--popup").as_deref());
             }
             None => {
                 app.restore(&cc.egui_ctx);
@@ -1084,6 +1094,10 @@ impl App {
             demo_status_menu: false,
             demo_number_menu: false,
             last_name_first: false,
+            popup_corner: Some(Corner::default()),
+            popup_open: false,
+            popup_clicked: popup::Clicked::default(),
+            popup_preview: None,
             headset_enabled: false,
             headset: None,
             headsets: headset::describe(),
@@ -1152,6 +1166,7 @@ impl App {
         self.login.teleworker = settings.teleworker;
         self.saved_password = settings.password;
         self.last_name_first = settings.last_name_first;
+        self.popup_corner = popup::from_setting(settings.call_popup.as_deref());
         self.headset_enabled = settings.headset.unwrap_or(false);
         self.busylight_enabled = settings.busylight.unwrap_or(false);
         self.update_check = settings.update_check.unwrap_or(true);
@@ -1502,6 +1517,8 @@ impl App {
         self.directory_timestamp = serde_json::Value::Null;
         *self.audio.lock().unwrap() = Default::default();
         self.automatic_codecs_again();
+        self.popup_corner = Some(Corner::default());
+        self.popup_preview = None;
         self.headset_enabled = false;
         self.busylight_enabled = false;
         self.update_check = true;
@@ -1574,6 +1591,7 @@ impl App {
             ring_volume: Some(self.ring_volume),
             noise_suppression: Some(devices.noise_suppression),
             compressor: Some(devices.compressor),
+            call_popup: Some(popup::to_setting(self.popup_corner).to_string()),
             headset: Some(self.headset_enabled),
             busylight: Some(self.busylight_enabled),
             update_check: Some(self.update_check),
@@ -2142,6 +2160,56 @@ impl App {
         if let Some(error) = self.ringer.as_ref().and_then(Ringer::take_error) {
             self.status_line = error;
         }
+    }
+
+    /// The call the popup shows: one that rings here, or a made-up one for the settings.
+    fn popup_call(&self) -> Option<String> {
+        self.popup_corner?;
+        match &self.state.call {
+            Some(call) if call.phase == CallPhase::Incoming && self.closing.is_none() => Some(self.named(&call.peer)),
+            Some(_) => None,
+            None => self.popup_preview.map(|_| "Erika Muster (1001)".to_string()),
+        }
+    }
+
+    /// Acts on what was clicked in the popup and ends the sample of it after a while.
+    fn update_popup(&mut self, ctx: &egui::Context) {
+        let clicked = self.popup_clicked.lock().unwrap().take();
+        if let Some(choice) = clicked {
+            // The call may have ended or been answered elsewhere just before the click.
+            if self.state.call.as_ref().is_some_and(|call| call.phase == CallPhase::Incoming) {
+                self.send(match choice {
+                    popup::Choice::Answer => Command::Answer,
+                    popup::Choice::Decline => Command::Hangup,
+                });
+            }
+            self.popup_preview = None;
+        }
+        if let Some(since) = self.popup_preview {
+            match popup::PREVIEW.checked_sub(since.elapsed()) {
+                Some(rest) if self.page == Page::Settings && self.logged_in => ctx.request_repaint_after(rest),
+                _ => self.popup_preview = None,
+            }
+        }
+        // The popup comes and goes when the main window is drawn, which it is not by itself
+        // while it is minimised or covered.
+        if self.popup_open != self.popup_call().is_some() && ctx.input(|i| i.viewport().visible()) == Some(false) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The popup for an incoming call, a small window above all others in a corner of the
+    /// main screen. It does not take the keyboard from the program the user works with.
+    fn call_popup(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let (Some(corner), Some(peer)) = (self.popup_corner, self.popup_call()) else {
+            self.popup_open = false;
+            return;
+        };
+        self.popup_open = true;
+        popup::show(ctx, frame, corner, peer, &self.popup_clicked);
+        // The window is made before the next picture, and then its place may need correcting.
+        ctx.request_repaint_after(Duration::from_millis(200));
     }
 
     /// Whether this is a number that no contact has. A caller without a number is not one.
@@ -3203,6 +3271,25 @@ impl App {
         });
         ui.add_space(16.0);
 
+        ui.label(theme::bold(tr!("Popup bei eingehendem Anruf", "Popup for incoming calls")));
+        let before = self.popup_corner;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("popup_corner").width(180.0).selected_text(popup::label(self.popup_corner)).show_ui(ui, |ui| {
+                for corner in Corner::ALL.into_iter().map(Some).chain([None]) {
+                    ui.selectable_value(&mut self.popup_corner, corner, popup::label(corner));
+                }
+            });
+            let preview = ui.add_enabled(self.popup_corner.is_some() && self.state.call.is_none(), egui::Button::new(tr!("Vorschau", "Preview")));
+            if preview.clicked() || self.popup_corner != before {
+                self.popup_preview = Some(Instant::now());
+            }
+        });
+        if self.popup_corner != before {
+            self.persist();
+        }
+        ui.label(egui::RichText::new(tr!("Ecke des Hauptbildschirms, in der ein Anruf angezeigt wird.", "The corner of the main screen in which a call is shown.")).weak().small());
+        ui.add_space(16.0);
+
         ui.label(theme::bold(tr!("Kontakte", "Contacts")));
         ui.horizontal(|ui| {
             let before = self.last_name_first;
@@ -3818,12 +3905,13 @@ impl eframe::App for App {
         }
         self.handle_close(ctx);
         self.update_ringer();
+        self.update_popup(ctx);
         self.update_headset(ctx);
         self.update_busylight();
         self.update_updates(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         title_bar(ui, &self.title);
         window_edges(ui.ctx());
         if self.logged_in {
@@ -3834,6 +3922,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.update_window(&ctx);
         self.books_window(&ctx);
+        self.call_popup(&ctx, frame);
         self.closing_notice(&ctx);
     }
 
@@ -4112,6 +4201,41 @@ mod tests {
         page.click("Max Beispiel");
         assert_eq!(page.app.dial, "1002");
         assert!(page.commands.try_recv().is_err() && !page.shows("Max Beispiel"));
+    }
+
+    #[test]
+    fn popup_shows_only_a_ringing_call() {
+        let mut app = PhonePage::new("incoming").app;
+        assert_eq!(app.popup_call().as_deref(), Some("Erika Muster (1001)"));
+        app.popup_corner = None;
+        assert_eq!(app.popup_call(), None, "switched off");
+        app.popup_corner = Some(Corner::TopLeft);
+        app.closing = Some(Instant::now());
+        assert_eq!(app.popup_call(), None, "about to be declined");
+        // A sample does not hide that there is a call already.
+        let mut app = PhonePage::new("call").app;
+        app.popup_preview = Some(Instant::now());
+        assert_eq!(app.popup_call(), None);
+        app.state.call = None;
+        assert!(app.popup_call().is_some());
+    }
+
+    #[test]
+    fn clicks_in_the_popup_reach_the_call() {
+        let mut page = PhonePage::new("incoming");
+        for (choice, answers) in [(popup::Choice::Answer, true), (popup::Choice::Decline, false)] {
+            *page.app.popup_clicked.lock().unwrap() = Some(choice);
+            page.app.update_popup(&page.ctx);
+            let sent = page.commands.try_recv().expect("a command");
+            assert_eq!((matches!(sent, Command::Answer), matches!(sent, Command::Hangup)), (answers, !answers));
+            page.app.update_popup(&page.ctx);
+            assert!(page.commands.try_recv().is_err(), "a click counts once");
+        }
+        // Too late: the call was taken already, and must not be hung up.
+        let mut page = PhonePage::new("call");
+        *page.app.popup_clicked.lock().unwrap() = Some(popup::Choice::Decline);
+        page.app.update_popup(&page.ctx);
+        assert!(page.commands.try_recv().is_err());
     }
 
     #[test]
