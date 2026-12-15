@@ -156,3 +156,6 @@ MIT, see `LICENSE`.
 The window uses the typefaces Inter and JetBrains Mono, licensed under the SIL Open Font
 License 1.1 (see `Inter-OFL.txt` and `JetBrainsMono-OFL.txt` in
 `crates/miphone-gui/assets/fonts`).
+
+The handset in the program's icon is "call" from the Material Icons by Google, licensed
+under the Apache License 2.0.
