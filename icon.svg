@@ -1,14 +1,15 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <!-- The call button of the window: a square in its green with the white handset. In the
-       sizes up to 32 pixels in icon.ico the square fills the picture and the handset is
-       larger (scale 9.11 instead of 8). -->
+  <!-- A square in the dark blue of the window with a turquoise frame and handset. In the
+       sizes up to 32 pixels in icon.ico the square fills the picture, the frame is one or two
+       whole pixels wide and the handset is larger (scale 8.22 instead of 7.33). -->
   <defs>
-    <linearGradient id="green" x1="0" y1="0" x2="0" y2="256" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#17cb90"/>
-      <stop offset="1" stop-color="#0ea271"/>
+    <linearGradient id="ground" x1="0" y1="0" x2="0" y2="256" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#13273b"/>
+      <stop offset="1" stop-color="#0a131e"/>
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="16" fill="url(#green)"/>
+  <rect x="8" y="8" width="240" height="240" rx="24" fill="#56d3c9"/>
+  <rect x="16" y="16" width="224" height="224" rx="16" fill="url(#ground)"/>
   <!-- "call" from the Material Icons by Google, Apache License 2.0. -->
-  <path transform="translate(32 32) scale(8)" fill="#ffffff" d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/>
+  <path transform="translate(40 40) scale(7.3333)" fill="#56d3c9" d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/>
 </svg>
