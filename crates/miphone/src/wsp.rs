@@ -29,6 +29,7 @@ const ACK_DELAY: Duration = Duration::from_secs(1);
 const NOTIFY_REGISTER: u64 = 2000;
 const NOTIFY_HEARTBEAT: u64 = 1000;
 const NOTIFY_STATUS_CHANGED: u64 = 2006;
+const NOTIFY_ADMIN_SETTINGS: u64 = 2058;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
@@ -36,6 +37,8 @@ pub enum ServerEvent {
     Connected,
     /// The user's status (or its text) changed; the new one has to be fetched.
     StatusChanged,
+    /// The administrator changed the user's settings; the new ones have to be fetched.
+    AdminSettingsChanged,
     /// The server's view of the user's own presence.
     Presence(Presence),
     /// Presence of a watched contact; `id` is the contact's presence identity.
@@ -205,6 +208,9 @@ impl Session<'_> {
             }
             Some("notif") if frame.get("command").and_then(Value::as_u64) == Some(NOTIFY_STATUS_CHANGED) => {
                 events.push(ServerEvent::StatusChanged);
+            }
+            Some("notif") if frame.get("command").and_then(Value::as_u64) == Some(NOTIFY_ADMIN_SETTINGS) => {
+                events.push(ServerEvent::AdminSettingsChanged);
             }
             _ => {}
         }
@@ -384,6 +390,8 @@ mod tests {
         let (send, events) = s.on_frame(r#"{"source":"notif","command":2003,"wspSeq":183}"#).unwrap();
         assert!(send.is_empty() && events.is_empty());
         assert_eq!(s.highest_seq, 184);
+        let (_, events) = s.on_frame(r#"{"source":"notif","command":2058,"message":{"enableStatusPresenceIntegration":true}}"#).unwrap();
+        assert_eq!(events, vec![ServerEvent::AdminSettingsChanged]);
         // URL-encoded frames are understood as well.
         let (_, events) = s.on_frame("%7B%22source%22%3A%22notif%22%2C%22command%22%3A2006%7D").unwrap();
         assert_eq!(events, vec![ServerEvent::StatusChanged]);

@@ -169,6 +169,8 @@ enum Backend {
     ConnectionLost(String),
     Statuses(Vec<Status>),
     CurrentStatus(Status),
+    /// Whether the server takes the user's status from Microsoft Teams.
+    StatusFromTeams(bool),
     StatusError(String),
     /// The server's event channel is up; status changes now arrive at once.
     EventChannel,
@@ -338,9 +340,16 @@ async fn presence(
         notify.send(Backend::Profile { first_name: account.first_name, last_name: account.last_name });
     }
     let mut have_list = false;
+    let mut have_setting = false;
     // False after an event that already carries everything, so nothing is fetched for it.
     let mut fetch = true;
     loop {
+        // Asked first, so that no list is offered that cannot be chosen from. If it fails, the
+        // window goes by the current status, and the next round asks again.
+        if fetch && !have_setting && let Ok(from_teams) = client.status_from_teams().await {
+            have_setting = true;
+            notify.send(Backend::StatusFromTeams(from_teams));
+        }
         if fetch && !have_list {
             match client.statuses().await {
                 Ok(list) => {
@@ -363,7 +372,11 @@ async fn presence(
             event = server_events.recv() => match event {
                 // The user may have added or renamed statuses, so reload the list as well.
                 Some(ServerEvent::StatusChanged) => have_list = false,
-                Some(ServerEvent::Connected) => notify.send(Backend::EventChannel),
+                Some(ServerEvent::AdminSettingsChanged) => have_setting = false,
+                Some(ServerEvent::Connected) => {
+                    notify.send(Backend::EventChannel);
+                    have_setting = false; // a change may have been missed
+                }
                 Some(ServerEvent::Presence(p)) => {
                     notify.send(Backend::Presence(p));
                     fetch = false; // carries the status itself
@@ -678,6 +691,8 @@ struct App {
     user_name: String,
     statuses: Vec<Status>,
     current_status: Option<Status>,
+    /// The server takes the status from Microsoft Teams; `None` until it has told.
+    status_from_teams: Option<bool>,
     /// Our presence as the server sees it; `None` until the event channel delivered it.
     presence: Option<Presence>,
     status_choice: Option<mpsc::Sender<serde_json::Value>>,
@@ -1021,7 +1036,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|incoming|history|settings|status|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=dial|call|incoming|history|settings|status|teams|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1077,6 +1092,7 @@ impl App {
             user_name: String::new(),
             statuses: Vec::new(),
             current_status: None,
+            status_from_teams: None,
             presence: None,
             status_choice: None,
             state: Snapshot::default(),
@@ -1675,7 +1691,7 @@ impl App {
             started: now - chrono::Duration::minutes(minutes),
             duration: answered.then(|| Duration::from_secs(secs)),
         };
-        let status = |id: i64, name: &str, im: &str, calls| Status { id: id.into(), name: name.into(), im_status: im.into(), available_for_calls: calls };
+        let status = |id: i64, name: &str, im: &str, calls| Status { id: id.into(), name: name.into(), im_status: im.into(), available_for_calls: calls, from_teams: false };
         self.statuses = vec![status(1, "Im Büro", "Idle", true), status(2, "Mobil", "Away", true), status(3, "Nicht stören", "Away", false)];
         self.current_status = self.statuses.first().cloned();
         let person = |id: &str, first: &str, last: &str, dept: &str, numbers: &[&str]| Contact {
@@ -1758,6 +1774,12 @@ impl App {
                 }
             }
             "status" => self.demo_status_menu = true,
+            "teams" => {
+                self.demo_status_menu = true;
+                self.status_from_teams = Some(true);
+                self.statuses = vec![Status { from_teams: true, ..status(1, "Available", "Idle", true) }];
+                self.current_status = self.statuses.first().cloned();
+            }
             "update" => {
                 self.update = UpdateState::Available(Release::sample("9.9.9"));
                 self.update_window = true;
@@ -1845,6 +1867,7 @@ impl App {
         self.status_choice = None;
         self.statuses.clear();
         self.current_status = None;
+        self.status_from_teams = None;
         self.presence = None;
         self.user_name.clear();
         self.watch_signal = None;
@@ -2389,6 +2412,7 @@ impl App {
                 }
                 Backend::Statuses(list) => self.statuses = list,
                 Backend::CurrentStatus(status) => self.current_status = Some(status),
+                Backend::StatusFromTeams(from_teams) => self.status_from_teams = Some(from_teams),
                 Backend::StatusError(text) => self.status_line = format!("Status: {text}"),
                 Backend::EventChannel => self.status_line = tr!("Ereigniskanal zum MiCollab-Server verbunden.", "Event channel to the MiCollab server connected.").into(),
                 Backend::ContactPresence { id, presence } => {
@@ -2515,7 +2539,13 @@ impl App {
         }
     }
 
-    /// The user's name with the status dot before it. A click opens the list of statuses.
+    /// Whether the status is managed in Microsoft Teams and cannot be chosen here.
+    fn teams_manages_status(&self) -> bool {
+        self.status_from_teams.unwrap_or_else(|| self.current_status.as_ref().is_some_and(|s| s.from_teams))
+    }
+
+    /// The user's name with the status dot before it. A click opens the list of statuses, or
+    /// a note if they are managed in Teams.
     fn own_status(&mut self, ui: &mut egui::Ui, width: f32) {
         let palette = Palette::of(ui);
         let (colour, note, blink) = self.status(palette);
@@ -2532,7 +2562,12 @@ impl App {
         ui.painter().galley(place, text, palette.strong);
         theme::icon_at(ui, egui::pos2(rect.right() - 8.0, rect.center().y), ICON_KEYBOARD_ARROW_DOWN, 14.0, palette.muted);
 
-        let status = self.current_status.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| tr!("Status unbekannt", "Status unknown").into());
+        let teams = self.teams_manages_status();
+        let status = match &self.current_status {
+            Some(s) if teams => micollab::teams_status_name(&s.name),
+            Some(s) => &s.name,
+            None => tr!("Status unbekannt", "Status unknown"),
+        };
         let mut hover = format!("{name}\n{status}");
         if !note.is_empty() {
             hover.push_str(&format!(" · {note}"));
@@ -2548,6 +2583,17 @@ impl App {
             ui.set_min_width(170.0);
             ui.label(theme::bold(&name));
             ui.separator();
+            if teams {
+                ui.set_max_width(230.0);
+                // A menu would stretch the lines to its full width.
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.label(tr!(
+                        "Der Status wird von Microsoft Teams verwaltet und kann nur dort geändert werden.",
+                        "The status is managed by Microsoft Teams and can only be changed there."
+                    ));
+                });
+                return;
+            }
             if self.statuses.is_empty() {
                 ui.label(egui::RichText::new(tr!("Statusliste nicht verfügbar", "The list of statuses is not available")).weak());
             }
@@ -3124,6 +3170,7 @@ impl App {
         let wanted = matching.iter().take(PRESENCE_WATCHED).filter_map(|i| list[*i].presence_id.clone()).collect();
         self.watch(wanted);
 
+        let teams = self.teams_manages_status();
         let list = if own { &self.own_contacts } else { &self.contacts };
         let mut dial = None;
         let mut edit = None;
@@ -3141,7 +3188,7 @@ impl App {
                     ui.vertical(|ui| {
                         ui.label(theme::bold(if name.is_empty() { tr!("(ohne Namen)", "(no name)") } else { &name }));
                         let details: Vec<&str> = [contact.department.as_str(), contact.company.as_str()].into_iter().filter(|d| !d.is_empty()).collect();
-                        let status = presence.map(|p| p.status_name.as_str()).filter(|s| !s.is_empty());
+                        let status = presence.map(|p| p.status_name.as_str()).filter(|s| !s.is_empty()).map(|s| if teams { micollab::teams_status_name(s) } else { s });
                         let line = details.into_iter().chain(status).collect::<Vec<_>>().join(" · ");
                         if !line.is_empty() {
                             ui.label(egui::RichText::new(line).color(ui.visuals().text_color()).small());
@@ -4165,6 +4212,12 @@ mod tests {
         assert_eq!(names(&list, "555").len(), SUGGESTIONS_SHOWN);
     }
 
+    /// The texts of a picture and where they are.
+    fn texts(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        let text = |clipped: &egui::epaint::ClippedShape| if let egui::Shape::Text(text) = &clipped.shape { Some((text.galley.text().to_string(), text.visual_bounding_rect().center())) } else { None };
+        output.shapes.iter().filter_map(text).collect()
+    }
+
     /// The phone page without a window, operated by mouse and keyboard.
     struct PhonePage {
         app: App,
@@ -4199,11 +4252,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| app.phone_page(ui));
             });
             output.textures_delta.clear(); // nothing is drawn for real
-            self.texts = output
-                .shapes
-                .iter()
-                .filter_map(|clipped| if let egui::Shape::Text(text) = &clipped.shape { Some((text.galley.text().to_string(), text.visual_bounding_rect().center())) } else { None })
-                .collect();
+            self.texts = texts(&output);
         }
 
         fn shows(&self, text: &str) -> bool {
@@ -4281,6 +4330,33 @@ mod tests {
         page.click("Max Beispiel");
         assert_eq!(page.app.dial, "1002");
         assert!(page.commands.try_recv().is_err() && !page.shows("Max Beispiel"));
+    }
+
+    #[test]
+    fn says_that_teams_manages_the_status() {
+        let mut page = PhonePage::new("status");
+        let shown = |page: &mut PhonePage| {
+            let (app, ctx) = (&mut page.app, page.ctx.clone());
+            let mut output = egui::FullOutput::default();
+            for _ in 0..3 {
+                output = ctx.run_ui(egui::RawInput::default(), |ui| app.own_status(ui, 200.0));
+                output.textures_delta.clear();
+            }
+            texts(&output).into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        let note = |texts: &[String]| texts.iter().any(|text| text.contains("Microsoft Teams"));
+        let listed = |texts: &[String]| texts.iter().any(|text| text == "Im Büro");
+        let texts = shown(&mut page);
+        assert!(listed(&texts) && !note(&texts), "{texts:?}");
+        page.app.status_from_teams = Some(true);
+        let texts = shown(&mut page);
+        assert!(note(&texts) && !listed(&texts), "{texts:?}");
+        // Until the server has told, the current status gives it away; after that it does not count.
+        page.app.current_status.as_mut().unwrap().from_teams = true;
+        page.app.status_from_teams = None;
+        assert!(note(&shown(&mut page)));
+        page.app.status_from_teams = Some(false);
+        assert!(listed(&shown(&mut page)));
     }
 
     #[test]

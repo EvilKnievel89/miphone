@@ -22,6 +22,8 @@ pub struct Status {
     pub im_status: String,
     /// False if calls are not put through in this status (do not disturb).
     pub available_for_calls: bool,
+    /// The status mirrors one of Microsoft Teams; the server sets it, not the user.
+    pub from_teams: bool,
 }
 
 impl Status {
@@ -36,7 +38,20 @@ impl Status {
             // Without the field we cannot tell; do not claim "do not disturb".
             _ => true,
         };
-        Some(Status { id, name, im_status: v.get("imStatus").and_then(Value::as_str).unwrap_or("").to_string(), available_for_calls })
+        Some(Status { id, name, im_status: v.get("imStatus").and_then(Value::as_str).unwrap_or("").to_string(), available_for_calls, from_teams: v.get("msTeamsStatus").and_then(Value::as_bool) == Some(true) })
+    }
+}
+
+/// The name of a status that comes from Teams in the user's language. The server sends these
+/// in English only; any other name is returned as it is.
+pub fn teams_status_name(name: &str) -> &str {
+    match name {
+        "Available" => tr!("Verfügbar", "Available"),
+        "Busy" => tr!("Beschäftigt", "Busy"),
+        "Do not disturb" => tr!("Nicht stören", "Do not disturb"),
+        "Be right back" => tr!("Bin gleich zurück", "Be right back"),
+        "Away" => tr!("Abwesend", "Away"),
+        other => other,
     }
 }
 
@@ -173,6 +188,8 @@ pub struct Account {
 pub struct Client {
     http: reqwest::Client,
     url: String,
+    /// Address of the settings the administrator made for the user.
+    admin_settings_url: String,
     user: String,
     password: String,
 }
@@ -184,7 +201,13 @@ impl Client {
             .timeout(std::time::Duration::from_secs(20))
             .user_agent(cfg.user_agent.clone().unwrap_or_else(|| format!("miphone/{}", env!("CARGO_PKG_VERSION"))))
             .build()?;
-        Ok(Client { http, url: format!("https://{}/ucs/json/JsonServlet", cfg.server), user: cfg.user.clone(), password: password.to_string() })
+        Ok(Client {
+            http,
+            url: format!("https://{}/ucs/json/JsonServlet", cfg.server),
+            admin_settings_url: format!("https://{}/ucs/rest/api/v1/me/adminsettings", cfg.server),
+            user: cfg.user.clone(),
+            password: password.to_string(),
+        })
     }
 
     /// Calls the method named like the class, with a lower-case first letter.
@@ -270,6 +293,25 @@ impl Client {
     pub async fn set_status(&self, id: &Value) -> Result<()> {
         self.rpc("SetCurrentStatusId", json!({ "statusId": id })).await.map(|_| ())
     }
+
+    /// Whether the administrator has the status taken from Microsoft Teams, so that the user
+    /// cannot choose it here.
+    pub async fn status_from_teams(&self) -> Result<bool> {
+        let name = "adminsettings";
+        let rsp = self
+            .http
+            .get(&self.admin_settings_url)
+            .basic_auth(&self.user, Some(&self.password))
+            .send()
+            .await
+            .with_context(|| trf!("{name}: keine Verbindung zum MiCollab-Server", "{name}: no connection to the MiCollab server"))?;
+        let status = rsp.status().as_u16();
+        // Servers before 9.3 have no such settings, and no connection to Teams either.
+        if status == 404 {
+            return Ok(false);
+        }
+        parse_status_from_teams(status, &rsp.text().await?)
+    }
 }
 
 fn parse_answer(name: &str, status: u16, text: &str) -> Result<Value> {
@@ -293,6 +335,15 @@ fn parse_answer(name: &str, status: u16, text: &str) -> Result<Value> {
         bail!(trf!("{name}: Anmeldung am MiCollab-Server fehlgeschlagen", "{name}: the login to the MiCollab server failed"));
     }
     Ok(answer.get("result").cloned().unwrap_or(Value::Null))
+}
+
+fn parse_status_from_teams(status: u16, text: &str) -> Result<bool> {
+    if !(200..300).contains(&status) {
+        bail!(trf!("adminsettings: der MiCollab-Server antwortet mit Status {status}", "adminsettings: the MiCollab server answers with status {status}"));
+    }
+    let settings: Value = serde_json::from_str(text).context(tr!("adminsettings: Antwort ist kein JSON", "adminsettings: the answer is not JSON"))?;
+    // Left out by servers that cannot take the status from Teams.
+    Ok(settings.get("enableStatusPresenceIntegration").and_then(Value::as_bool) == Some(true))
 }
 
 fn parse_changes(result: &Value) -> ContactChanges {
@@ -355,6 +406,18 @@ mod tests {
         let single = parse_answer("GetStatuses", 200, r#"{"result":{"status":{"id":1,"name":"Im Büro"}}}"#).unwrap();
         assert_eq!(parse_statuses(&single).len(), 1);
         assert!(parse_statuses(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn recognises_a_status_from_teams() {
+        let list = parse_statuses(&json!({"status":[{"id":1,"name":"Busy","msTeamsStatus":true},{"id":2,"name":"Im Büro","msTeamsStatus":false},{"id":3,"name":"Mobil"}]}));
+        assert_eq!(list.iter().map(|s| s.from_teams).collect::<Vec<_>>(), [true, false, false]);
+        assert!(parse_status_from_teams(200, r#"{"enableAddStatus":false,"enableStatusPresenceIntegration":true,"dialPadSetting":"Default"}"#).unwrap());
+        assert!(!parse_status_from_teams(200, r#"{"enableStatusPresenceIntegration":false}"#).unwrap());
+        assert!(!parse_status_from_teams(200, r#"{"enableAddStatus":true}"#).unwrap());
+        // An error says nothing about the setting.
+        assert!(parse_status_from_teams(500, "{}").is_err() && parse_status_from_teams(200, "<html>").is_err());
+        assert_eq!((teams_status_name("Be right back"), teams_status_name("Im Büro")), ("Bin gleich zurück", "Im Büro"));
     }
 
     #[test]
