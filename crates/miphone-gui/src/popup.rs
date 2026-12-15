@@ -1,14 +1,15 @@
-//! The popup for an incoming call: a small window of its own in a corner of the main screen.
+//! The popup for a call that came in: a small window of its own in a corner of the main
+//! screen, from the ringing to the end of the call.
 
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use eframe::egui;
-use egui_material_icons::icons::{ICON_CALL, ICON_CALL_END};
-use miphone::tr;
+use egui_material_icons::icons::{ICON_CALL, ICON_CALL_END, ICON_CLOSE, ICON_MIC, ICON_MIC_OFF};
+use miphone::{tr, trf};
 
-use crate::number_of;
 use crate::theme::{self, Palette, Sign, Tile};
+use crate::{format_duration, number_of};
 
 /// The corner of the main screen the popup appears in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -72,6 +73,28 @@ pub fn label(corner: Option<Corner>) -> &'static str {
 pub enum Choice {
     Answer,
     Decline,
+    /// Mutes the microphone or switches it on again.
+    Mute(bool),
+    HangUp,
+    /// Closes the popup for the rest of the call, which goes on.
+    Close,
+}
+
+/// What the popup shows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Content {
+    /// The caller, written as `Name (number)` or just the number.
+    pub peer: String,
+    /// `None` while it rings.
+    pub talk: Option<Talk>,
+}
+
+/// The call once it was answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Talk {
+    pub since: Instant,
+    pub held: bool,
+    pub muted: bool,
 }
 
 /// How long the settings show the popup as a sample.
@@ -84,15 +107,20 @@ const MARGIN: f32 = 12.0;
 /// What was clicked in the popup, until the main window takes it.
 pub type Clicked = Arc<Mutex<Option<Choice>>>;
 
-/// Shows the popup for this caller, written as `Name (number)` or just the number.
+/// Where the popup is known to egui.
+pub fn viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("call_popup")
+}
+
+/// Shows the popup.
 ///
 /// The window is drawn by itself ("deferred") rather than as part of the main one: only such
 /// a window can be opened while the main one is minimised. An immediate one ends the program
 /// then, as eframe has no way to make its window at that moment.
-pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, peer: String, clicked: &Clicked) {
-    let id = egui::ViewportId::from_hash_of("call_popup");
+pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, content: Content, clicked: &Clicked) {
+    let id = viewport();
     let mut builder = egui::ViewportBuilder::default()
-        .with_title(tr!("Eingehender Anruf – miphone", "Incoming call – miphone"))
+        .with_title(tr!("Anruf – miphone", "Call – miphone"))
         .with_decorations(false)
         .with_resizable(false)
         .with_inner_size(SIZE)
@@ -103,7 +131,12 @@ pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, peer: St
     if let Some((area, scale)) = main_screen(frame) {
         // The area is in pixels, the window is placed in points: in those of the screen the
         // window is on, which is known once it is there.
-        let scale = ctx.input(|i| i.raw.viewports.get(&id).and_then(|popup| popup.native_pixels_per_point)).unwrap_or(scale);
+        let actual = ctx.input(|i| i.raw.viewports.get(&id).and_then(|popup| popup.native_pixels_per_point));
+        if actual.is_none() {
+            // The window is made before the next picture; then its place may need correcting.
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+        let scale = actual.unwrap_or(scale);
         let points = scale * ctx.zoom_factor();
         builder = builder.with_position(corner.place(area / points, SIZE, MARGIN));
     }
@@ -114,7 +147,7 @@ pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, peer: St
         // Windows draws a line around the window itself.
         #[cfg(not(windows))]
         let frame = frame.stroke(egui::Stroke::new(1.0, palette.border));
-        let choice = egui::CentralPanel::default().frame(frame).show(ui, |ui| contents(ui, &peer)).inner;
+        let choice = egui::CentralPanel::default().frame(frame).show(ui, |ui| contents(ui, &content)).inner;
         if choice.is_some() {
             *clicked.lock().unwrap() = choice;
             ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
@@ -122,30 +155,58 @@ pub fn show(ctx: &egui::Context, frame: &eframe::Frame, corner: Corner, peer: St
     });
 }
 
-fn contents(ui: &mut egui::Ui, peer: &str) -> Option<Choice> {
+fn contents(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
     let palette = Palette::of(ui);
-    let number = number_of(peer);
-    let name = peer.strip_suffix(&format!("({number})")).unwrap_or(peer).trim();
+    let number = number_of(&content.peer);
+    let name = content.peer.strip_suffix(&format!("({number})")).unwrap_or(&content.peer).trim();
     ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-    ui.label(egui::RichText::new(tr!("Eingehender Anruf", "Incoming call")).size(11.0).color(palette.accent));
+    let mut choice = None;
+
+    let (state, colour) = match &content.talk {
+        None => (tr!("Eingehender Anruf", "Incoming call").to_string(), palette.accent),
+        Some(talk) => {
+            ui.ctx().request_repaint_after(Duration::from_millis(500)); // keeps the timer running
+            let elapsed = format_duration(talk.since.elapsed());
+            if talk.held { (trf!("Gehalten  {elapsed}", "On hold  {elapsed}"), palette.amber) } else { (trf!("Im Gespräch  {elapsed}", "In a call  {elapsed}"), palette.accent) }
+        }
+    };
+    let line = ui.add(egui::Label::new(egui::RichText::new(state).size(11.0).color(colour)).selectable(false));
+    // A ringing call has to be answered or declined; one in progress may go on without the popup.
+    if content.talk.is_some() {
+        let place = egui::Rect::from_center_size(egui::pos2(ui.max_rect().right() - 6.0, line.rect.center().y), egui::vec2(22.0, 22.0));
+        let label = tr!("Popup schließen, das Gespräch geht weiter", "Close the popup, the call goes on");
+        let close = ui.interact(place, ui.scope_id().with("close"), egui::Sense::click()).on_hover_text(label);
+        close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+        theme::icon_at(ui, place.center(), ICON_CLOSE, 15.0, if close.hovered() || close.has_focus() { palette.accent } else { palette.soft });
+        if close.clicked() {
+            choice = Some(Choice::Close);
+        }
+    }
     ui.add(egui::Label::new(theme::bold(name).size(16.0)).truncate().selectable(false));
     // A caller without a name is shown by the number alone.
     ui.add(egui::Label::new(egui::RichText::new(if name == number { "" } else { &number }).monospace().size(12.0).color(palette.soft)).truncate().selectable(false));
     ui.add_space(4.0);
+
     let size = egui::vec2((ui.available_width() - 8.0) / 2.0, ui.available_height());
     ui.horizontal(|ui| {
-        let mut tile = |icon, text: &str, fill| Tile { sign: Sign::Icon(icon), caption: text, name: text, lit: false, fill: Some(fill) }.show(ui, size).clicked();
-        let answer = tile(ICON_CALL, tr!("Annehmen", "Answer"), theme::CONFIRM);
-        let decline = tile(ICON_CALL_END, tr!("Ablehnen", "Decline"), theme::REJECT);
-        if answer {
-            Some(Choice::Answer)
-        } else if decline {
-            Some(Choice::Decline)
-        } else {
-            None
+        let mut tile = |icon, text: &str, lit, fill, meaning| {
+            if (Tile { sign: Sign::Icon(icon), caption: text, name: text, lit, fill }).show(ui, size).clicked() {
+                choice = Some(meaning);
+            }
+        };
+        match &content.talk {
+            None => {
+                tile(ICON_CALL, tr!("Annehmen", "Answer"), false, Some(theme::CONFIRM), Choice::Answer);
+                tile(ICON_CALL_END, tr!("Ablehnen", "Decline"), false, Some(theme::REJECT), Choice::Decline);
+            }
+            Some(talk) => {
+                let (icon, text) = if talk.muted { (ICON_MIC, tr!("Ton an", "Unmute")) } else { (ICON_MIC_OFF, tr!("Stumm", "Mute")) };
+                tile(icon, text, talk.muted, None, Choice::Mute(!talk.muted));
+                tile(ICON_CALL_END, tr!("Auflegen", "Hang up"), false, Some(theme::REJECT), Choice::HangUp);
+            }
         }
-    })
-    .inner
+    });
+    choice
 }
 
 /// The main screen in pixels, on Windows without the taskbar, and its scale. `None` where
@@ -217,7 +278,8 @@ mod tests {
     }
 
     /// Draws the popup and clicks on this text; returns what came of it.
-    fn click(peer: &str, text: &str) -> Option<Choice> {
+    fn click(peer: &str, talk: Option<Talk>, text: &str) -> Option<Choice> {
+        let content = Content { peer: peer.into(), talk };
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut at = egui::Pos2::ZERO;
@@ -231,7 +293,7 @@ mod tests {
                 _ => vec![],
             };
             let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE)), time: Some(step as f64 * 0.1), events, ..Default::default() };
-            let mut output = ctx.run_ui(input, |ui| choice = choice.or(contents(ui, peer)));
+            let mut output = ctx.run_ui(input, |ui| choice = choice.or(contents(ui, &content)));
             output.textures_delta.clear();
             let shown = output.shapes.iter().find_map(|clipped| match &clipped.shape {
                 egui::Shape::Text(shape) if shape.galley.text() == text => Some(shape.visual_bounding_rect().center()),
@@ -244,11 +306,24 @@ mod tests {
 
     #[test]
     fn answers_and_declines() {
+        let click = |peer: &str, text: &str| click(peer, None, text);
         assert_eq!(click("Erika Muster (1001)", tr!("Annehmen", "Answer")), Some(Choice::Answer));
         assert_eq!(click("Erika Muster (1001)", tr!("Ablehnen", "Decline")), Some(Choice::Decline));
         // Name and number stand apart, a number without a name alone.
         assert_eq!(click("Erika Muster (1001)", "Erika Muster"), None);
         assert_eq!(click("Erika Muster (1001)", "1001"), None);
         assert_eq!(click("0170 1234567", "0170 1234567"), None);
+    }
+
+    #[test]
+    fn stays_during_the_call() {
+        let talk = |held, muted| Some(Talk { since: Instant::now(), held, muted });
+        let click = |talk, text: &str| click("Erika Muster (1001)", talk, text);
+        assert_eq!(click(talk(false, false), tr!("Stumm", "Mute")), Some(Choice::Mute(true)));
+        assert_eq!(click(talk(false, true), tr!("Ton an", "Unmute")), Some(Choice::Mute(false)));
+        assert_eq!(click(talk(false, false), tr!("Auflegen", "Hang up")), Some(Choice::HangUp));
+        assert_eq!(click(talk(false, false), ICON_CLOSE.codepoint), Some(Choice::Close));
+        assert_eq!(click(talk(false, false), tr!("Im Gespräch  00:00", "In a call  00:00")), None);
+        assert_eq!(click(talk(true, false), tr!("Gehalten  00:00", "On hold  00:00")), None);
     }
 }

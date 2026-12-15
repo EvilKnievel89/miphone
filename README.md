@@ -31,7 +31,8 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Ringtone**: two built-in tones or a sound file of your own, on one or several output
   devices, with its own volume.
 - **Popup for incoming calls**: a small window above all others, with the caller and
-  buttons to answer and decline, in a corner of the main screen chosen in the settings. The
+  buttons to answer and decline, in a corner of the main screen chosen in the settings. It
+  stays until the call ends, with buttons to mute and hang up, unless it is closed. The
   main window stays in the background; it comes to the front only if the popup is switched
   off. On Wayland the desktop decides where the popup appears.
 - **Headset buttons**: answer, hang up and mute with the buttons of a USB headset, which
@@ -115,7 +116,7 @@ not listed; a search in the company contacts finds them, and they give callers t
 `miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=dial`, `call`,
 `incoming`, `history`, `settings`, `status`, `update`, `contacts`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
-`login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner.
+`login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call.
 
 ## Using the command line version
 
