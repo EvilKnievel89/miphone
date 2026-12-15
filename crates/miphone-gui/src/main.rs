@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod place;
 mod popup;
 mod theme;
 
@@ -29,7 +30,7 @@ use miphone::media::{self, AudioCodec, AudioSettings, Law};
 use miphone::micollab::{self, Contact, Status};
 use miphone::provision;
 use miphone::ringtone::{self, Ringer, Tone};
-use miphone::store::{AddressBook, CallRecord, DirectoryCache, Settings, Store};
+use miphone::store::{AddressBook, CallRecord, DirectoryCache, Settings, Store, WindowPlace};
 use miphone::ua::{self, CallPhase, CallSnapshot, Command, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
@@ -749,6 +750,9 @@ struct App {
     /// The user closed the popup for the rest of this call.
     popup_closed: bool,
     popup_clicked: popup::Clicked,
+    /// Where the main window is and since when, and what of that is stored.
+    window_place: Option<(WindowPlace, Instant)>,
+    window_stored: Option<WindowPlace>,
     /// The popup is shown as a sample, since then.
     popup_preview: Option<Instant>,
     /// The buttons and lights of USB headsets are used for calls.
@@ -960,6 +964,9 @@ impl HistoryEntry {
     }
 }
 
+/// How long the main window has to stay as it is until its place is stored.
+const WINDOW_SETTLED: Duration = Duration::from_secs(1);
+
 /// How long a dial pad key stays drawn as pressed after its digit was typed, in seconds.
 const KEY_FLASH: f64 = 0.025;
 
@@ -1026,6 +1033,11 @@ impl App {
             }
             None => {
                 app.restore(&cc.egui_ctx);
+                app.window_stored = app.store.as_ref().and_then(Store::load_window);
+                if let (Some(window), Some(place)) = (cc.winit_window(), app.window_stored) {
+                    place::restore(window, place);
+                    app.window_place = Some((place, Instant::now()));
+                }
                 app.load_address_books(&cc.egui_ctx);
             }
         }
@@ -1107,6 +1119,8 @@ impl App {
             popup_closed: false,
             popup_clicked: popup::Clicked::default(),
             popup_preview: None,
+            window_place: None,
+            window_stored: None,
             headset_enabled: false,
             headset: None,
             headsets: Vec::new(),
@@ -1496,6 +1510,37 @@ impl App {
         }
     }
 
+    /// Stores where the main window is once it has stayed there for a moment. Not only at the
+    /// end, because the program does not get to that when Windows shuts down.
+    fn update_window_place(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if self.demo {
+            return;
+        }
+        let before = self.window_place.map(|(place, _)| place);
+        let Some(place) = frame.winit_window().and_then(|window| place::of(window, before)) else { return };
+        if before != Some(place) {
+            self.window_place = Some((place, Instant::now()));
+        }
+        if self.window_stored == Some(place) || self.store.is_none() {
+            return;
+        }
+        match self.window_place.and_then(|(_, since)| WINDOW_SETTLED.checked_sub(since.elapsed())) {
+            Some(wait) => ctx.request_repaint_after(wait),
+            None => self.store_window_place(),
+        }
+    }
+
+    /// Writes the place of the main window to the store. After a reset there is none, and
+    /// this does not make a new one.
+    fn store_window_place(&mut self) {
+        let (Some(store), Some((place, _))) = (&self.store, self.window_place) else { return };
+        if self.window_stored != Some(place) {
+            // Not worth a message if it fails, nor another attempt before the next move.
+            let _ = store.save_window(&place);
+            self.window_stored = Some(place);
+        }
+    }
+
     /// Deletes everything miphone has saved and returns the window to its first-start state.
     fn reset_everything(&mut self, ctx: &egui::Context) {
         self.ensure_store();
@@ -1508,6 +1553,7 @@ impl App {
             Ok(()) => self.login.notice = Some(tr!("Alle gespeicherten Daten wurden gelöscht.", "All saved data has been deleted.").into()),
             Err(e) => self.login.error = Some(trf!("Zurücksetzen fehlgeschlagen: {e:#}", "The reset failed: {e:#}")),
         }
+        self.window_stored = None;
         self.saved_password = None;
         self.pending_password = None;
         self.history.clear();
@@ -3935,6 +3981,7 @@ impl eframe::App for App {
                 console(&self.status_line);
             }
         }
+        self.update_window_place(ctx, frame);
         self.handle_close(ctx);
         self.update_ringer();
         self.update_popup(ctx);
@@ -3959,6 +4006,7 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self) {
+        self.store_window_place();
         // Normally the sign-off is through by now, see `handle_close`. This is for a window
         // closed in another way, e.g. during login: sign off and give the server a moment.
         if self.commands.is_some() {
