@@ -54,6 +54,8 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **External address books**: any number of CardDAV address books, found by the search.
 - **Own contacts**: contacts the user creates, stored encrypted on the computer only.
 - **Call history**, kept locally.
+- **The window comes back where it was**, with its size. On Wayland only the size is kept,
+  because the desktop places the windows there.
 - **Local data is encrypted** with the Windows account (DPAPI) under `%APPDATA%\miphone`.
   On Linux it lies under `$XDG_DATA_HOME/miphone` (usually `~/.local/share/miphone`),
   encrypted with a key that is kept in the keyring of the desktop (KWallet, GNOME Keyring

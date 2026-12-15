@@ -8,6 +8,7 @@
 //! `protect`.
 //!
 //! * `settings.dat` - the settings, one encrypted JSON document.
+//! * `window.dat` - where the main window was and how large, one encrypted JSON document.
 //! * `contacts.dat` - the corporate directory as last loaded from the server, one encrypted
 //!   JSON document.
 //! * `carddav.dat` - the external address books as last loaded, a list of the same form.
@@ -76,6 +77,18 @@ pub struct Settings {
     pub address_books: Vec<AddressBook>,
     /// Audio codecs by name, in the order they are offered; `None` is the program's default.
     pub codecs: Option<Vec<String>>,
+}
+
+/// Where the main window was the last time, and how large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowPlace {
+    /// Upper left corner in pixels, across all screens; `None` where the system does not tell.
+    pub position: Option<(i32, i32)>,
+    /// Size of the content, without the factor by which the system enlarges everything.
+    pub width: u32,
+    pub height: u32,
+    /// The window filled the screen; position and size are those it goes back to.
+    pub maximized: bool,
 }
 
 /// An address book on another server that the user added.
@@ -200,6 +213,20 @@ impl Store {
         let tmp = self.dir.join("settings.tmp");
         std::fs::write(&tmp, blob)?;
         std::fs::rename(&tmp, self.settings_path()).context(tr!("Einstellungen können nicht gespeichert werden", "The settings cannot be saved"))?;
+        Ok(())
+    }
+
+    /// Where the main window was; `None` if that is not known.
+    pub fn load_window(&self) -> Option<WindowPlace> {
+        let blob = std::fs::read(self.dir.join("window.dat")).ok()?;
+        serde_json::from_slice(&self.protection.unprotect(&blob).ok()?).ok()
+    }
+
+    pub fn save_window(&self, place: &WindowPlace) -> Result<()> {
+        let blob = self.protection.protect(&serde_json::to_vec(place)?)?;
+        let tmp = self.dir.join("window.tmp");
+        std::fs::write(&tmp, blob)?;
+        std::fs::rename(&tmp, self.dir.join("window.dat"))?;
         Ok(())
     }
 
@@ -430,6 +457,20 @@ mod tests {
         // A second instance reads the same values back.
         assert_eq!(Store::open_in(dir.path()).unwrap().load_settings(), settings);
         assert!(!dir.path().join("settings.tmp").exists());
+    }
+
+    #[test]
+    fn window_place_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path()).unwrap();
+        assert_eq!(store.load_window(), None);
+        for position in [Some((-1200, 40)), None] {
+            let place = WindowPlace { position, width: 440, height: 726, maximized: true };
+            store.save_window(&place).unwrap();
+            assert_eq!(store.load_window(), Some(place));
+        }
+        std::fs::write(dir.path().join("window.dat"), "{}").unwrap();
+        assert_eq!(store.load_window(), None);
     }
 
     #[test]
