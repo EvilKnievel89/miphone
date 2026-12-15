@@ -787,6 +787,8 @@ struct App {
     echoed_status: String,
     /// Dial pad keys typed on the keyboard, with the time until which they are drawn as pressed.
     typed_keys: Vec<(char, f64)>,
+    /// When the decimal key of the number pad was pressed, if no other key was since.
+    pad_decimal: Option<f64>,
     page: Page,
     dial: String,
     /// The contacts offered for the number in `dial`, with the number they were looked up for.
@@ -1074,6 +1076,16 @@ const WINDOW_SETTLED: Duration = Duration::from_secs(1);
 /// How long a dial pad key stays drawn as pressed after its digit was typed, in seconds.
 const KEY_FLASH: f64 = 0.025;
 
+/// The decimal key of the number pad pressed twice within this many seconds empties the number.
+const DOUBLE_PRESS: f64 = 0.5;
+
+/// Whether this is the decimal key of the number pad, a comma or a point depending on the
+/// layout. egui knows no physical key for it, unlike for the comma and the point next to the
+/// letters.
+fn is_pad_decimal(key: egui::Key, physical: Option<egui::Key>) -> bool {
+    matches!(key, egui::Key::Comma | egui::Key::Period) && physical.is_none()
+}
+
 /// The 0 of the dial pad gives a + when it is held down this long, in seconds.
 const PLUS_HOLD: f64 = 0.5;
 
@@ -1191,6 +1203,7 @@ impl App {
             status_line: String::new(),
             echoed_status: String::new(),
             typed_keys: Vec::new(),
+            pad_decimal: None,
             page: Page::Phone,
             dial: String::new(),
             suggestions: None,
@@ -3108,6 +3121,10 @@ impl App {
             let elsewhere = ui.memory(|m| m.focused().is_some_and(|id| id != field.id)) || egui::Popup::is_any_open(ui.ctx());
             self.typed_keys.retain(|(_, until)| *until > now);
             if !elsewhere {
+                // After the field has taken the characters, so that they go as well.
+                if self.pad_decimal_twice(ui) {
+                    self.dial.clear();
+                }
                 if !typed.is_empty() {
                     self.pad_entry = false;
                 }
@@ -3176,6 +3193,21 @@ impl App {
         if self.tracked.as_ref().is_some_and(|t| t.connected.is_some()) {
             ui.ctx().request_repaint_after(Duration::from_millis(500)); // keeps the call timer running
         }
+    }
+
+    /// Whether the decimal key of the number pad was pressed for the second time in a row.
+    fn pad_decimal_twice(&mut self, ui: &egui::Ui) -> bool {
+        let mut twice = false;
+        ui.input(|i| {
+            for event in &i.events {
+                let egui::Event::Key { key, physical_key, pressed: true, repeat: false, .. } = event else { continue };
+                let decimal = is_pad_decimal(*key, *physical_key);
+                let second = decimal && self.pad_decimal.is_some_and(|first| i.time - first <= DOUBLE_PRESS);
+                twice |= second;
+                self.pad_decimal = (decimal && !second).then_some(i.time);
+            }
+        });
+        twice
     }
 
     /// Holding the 0 down gives a +, as on a mobile phone.
@@ -4732,6 +4764,57 @@ mod tests {
         page.type_text("7");
         assert!(matches!(page.commands.try_recv(), Ok(Command::Dtmf(digit)) if digit == "7"));
         assert_eq!(page.app.dial, "");
+    }
+
+    #[test]
+    fn pad_decimal_pressed_twice_empties_the_number() {
+        use egui::Key;
+        // The events of a key as the window sends them.
+        let press = |page: &mut PhonePage, key: Key, physical_key: Option<Key>, text: &str, wait: f64| {
+            let event = |pressed| egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers: Default::default() };
+            page.draw(wait, vec![event(true), egui::Event::Text(text.into())]);
+            page.draw(0.02, vec![event(false)]);
+        };
+        let typed = || {
+            let mut page = PhonePage::new("phone");
+            page.type_text("1002");
+            page
+        };
+        for (key, text) in [(Key::Comma, ","), (Key::Period, ".")] {
+            let mut page = typed();
+            press(&mut page, key, None, text, 0.1);
+            assert_eq!(page.app.dial, "1002", "once does nothing");
+            press(&mut page, key, None, text, 0.2);
+            assert_eq!(page.app.dial, "");
+            // Also with the focus in the field, which takes the characters first.
+            let mut page = typed();
+            page.click("1002");
+            press(&mut page, key, None, text, 0.1);
+            press(&mut page, key, None, text, 0.2);
+            assert_eq!(page.app.dial, "");
+            page.type_text("7");
+            assert_eq!(page.app.dial, "7");
+        }
+        let mut page = typed();
+        press(&mut page, Key::Comma, None, ",", 0.1);
+        press(&mut page, Key::Comma, None, ",", 0.8);
+        assert_eq!(page.app.dial, "1002", "too slow");
+        let mut page = typed();
+        press(&mut page, Key::Comma, None, ",", 0.1);
+        press(&mut page, Key::Num3, Some(Key::Num3), "3", 0.1);
+        press(&mut page, Key::Comma, None, ",", 0.1);
+        assert_eq!(page.app.dial, "10023", "another key between");
+        let mut page = typed();
+        press(&mut page, Key::Comma, Some(Key::Comma), ",", 0.1);
+        press(&mut page, Key::Comma, Some(Key::Comma), ",", 0.1);
+        assert_eq!(page.app.dial, "1002", "the comma next to the letters");
+        // Held down it repeats, which is not a second press.
+        let mut page = typed();
+        let held = || vec![egui::Event::Key { key: Key::Comma, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }];
+        for _ in 0..5 {
+            page.draw(0.05, held());
+        }
+        assert_eq!(page.app.dial, "1002", "held down");
     }
 
     #[test]
