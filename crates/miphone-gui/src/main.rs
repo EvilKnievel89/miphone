@@ -5,6 +5,9 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod popup;
+mod theme;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -13,8 +16,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use egui_material_icons::icons::{
-    ICON_ADD, ICON_ARROW_DOWNWARD, ICON_ARROW_UPWARD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_CONTACTS, ICON_DELETE, ICON_EDIT, ICON_HISTORY, ICON_LOGOUT,
-    ICON_PERSON_ADD, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
+    ICON_ADD, ICON_ARROW_DOWNWARD, ICON_ARROW_UPWARD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_END, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_DELETE, ICON_EDIT, ICON_HISTORY,
+    ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::carddav;
@@ -31,6 +34,8 @@ use miphone::ua::{self, CallPhase, CallSnapshot, Command, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
+use popup::Corner;
+use theme::{Palette, Sign, Tile};
 use tokio::sync::mpsc;
 
 /// The debug build has a console window: there it shows the SIP traffic, the provisioning
@@ -683,6 +688,12 @@ struct App {
     typed_keys: Vec<(char, f64)>,
     page: Page,
     dial: String,
+    /// The contacts offered for the number in `dial`, with the number they were looked up for.
+    suggestions: Option<(String, Vec<Suggestion>)>,
+    /// The number is being entered with the mouse on the dial pad.
+    pad_entry: bool,
+    /// The 0 that is held down has given its + already.
+    plus_given: bool,
     tracked: Option<Tracked>,
     history: Vec<HistoryEntry>,
     /// Calls missed since the history page was last looked at, shown as a badge on its icon.
@@ -731,6 +742,15 @@ struct App {
     /// Show contacts as "Last, First" sorted by last name instead of "First Last" sorted by
     /// first name.
     last_name_first: bool,
+    /// Where the popup for a call that comes in appears; `None` shows none.
+    popup_corner: Option<Corner>,
+    /// What the popup on the screen shows.
+    popup_shown: Option<popup::Content>,
+    /// The user closed the popup for the rest of this call.
+    popup_closed: bool,
+    popup_clicked: popup::Clicked,
+    /// The popup is shown as a sample, since then.
+    popup_preview: Option<Instant>,
     /// The buttons and lights of USB headsets are used for calls.
     headset_enabled: bool,
     /// The connection to the headsets while that is on, with the buttons pressed on them.
@@ -798,6 +818,9 @@ const CLOSE_GRACE: Duration = Duration::from_millis(400);
 /// The window closes after this time even if the sign-off got no answer.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// The popup does not mute this soon after the call was answered.
+const MUTE_GRACE: Duration = Duration::from_millis(600);
+
 /// Volume of the ringtone in percent until the user chooses one.
 const DEFAULT_RING_VOLUME: u8 = 70;
 
@@ -855,33 +878,39 @@ fn contact_matches(contact: &Contact, needle: &str) -> bool {
 }
 
 /// Colour of a presence dot and whether it blinks.
-fn indicator_dot(indicator: Indicator) -> (egui::Color32, bool) {
+fn indicator_dot(palette: &Palette, indicator: Indicator) -> (egui::Color32, bool) {
     match indicator {
-        Indicator::Available => (egui::Color32::from_rgb(60, 170, 80), false),
-        Indicator::Away => (egui::Color32::from_rgb(230, 170, 30), false),
-        Indicator::Busy => (egui::Color32::from_rgb(210, 60, 55), false),
-        Indicator::Ringing => (egui::Color32::from_rgb(210, 60, 55), true),
-        Indicator::DoNotDisturb => (egui::Color32::from_rgb(150, 30, 60), false),
-        Indicator::Offline | Indicator::Unknown => (egui::Color32::from_rgb(140, 140, 140), false),
+        Indicator::Available => (palette.available, false),
+        Indicator::Away => (palette.away, false),
+        Indicator::Busy => (palette.busy, false),
+        Indicator::Ringing => (palette.busy, true),
+        Indicator::DoNotDisturb => (palette.do_not_disturb, false),
+        Indicator::Offline | Indicator::Unknown => (palette.offline, false),
     }
 }
 
-/// A round avatar with initials and, if given, a status dot (colour, blinking) in its corner.
-fn avatar_widget(ui: &mut egui::Ui, size: f32, text: &str, dot: Option<(egui::Color32, bool)>, sense: egui::Sense) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), sense);
+/// The colour a status dot has right now: one that blinks is pale half of the time.
+fn blinking(ui: &egui::Ui, colour: egui::Color32, blink: bool) -> egui::Color32 {
+    if !blink {
+        return colour;
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(250));
+    if ui.input(|i| i.time).fract() < 0.5 { colour } else { colour.gamma_multiply(0.25) }
+}
+
+/// The initials of a contact on a small card and, if given, a status dot (colour, blinking)
+/// in its corner.
+fn avatar_widget(ui: &mut egui::Ui, size: f32, text: &str, dot: Option<(egui::Color32, bool)>) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let palette = Palette::of(ui);
     let painter = ui.painter();
-    let accent = egui::Color32::from_rgb(26, 150, 140);
-    painter.circle_filled(rect.center(), size / 2.0, if response.hovered() && sense.senses_click() { accent.gamma_multiply(0.85) } else { accent });
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.41), egui::Color32::WHITE);
+    painter.rect_filled(rect, theme::RADIUS, palette.accent_tint);
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.38), palette.accent);
     if let Some((colour, blink)) = dot {
-        let lit = !blink || ui.input(|i| i.time).fract() < 0.5;
-        if blink {
-            ui.ctx().request_repaint_after(Duration::from_millis(250));
-        }
         // A ring in the background colour separates the dot from the avatar.
-        let centre = rect.right_bottom() - egui::vec2(size * 0.15, size * 0.15);
+        let centre = rect.right_bottom() - egui::vec2(size * 0.1, size * 0.1);
         painter.circle_filled(centre, size * 0.2, ui.visuals().panel_fill);
-        painter.circle_filled(centre, size * 0.145, if lit { colour } else { colour.gamma_multiply(0.25) });
+        painter.circle_filled(centre, size * 0.145, blinking(ui, colour, blink));
     }
     response
 }
@@ -890,14 +919,9 @@ fn avatar_widget(ui: &mut egui::Ui, size: f32, text: &str, dot: Option<(egui::Co
 /// the corner where the others have their status dot.
 fn external_badge(ui: &egui::Ui, avatar: egui::Rect) {
     let size = avatar.width();
-    let centre = avatar.right_bottom() - egui::vec2(size * 0.15, size * 0.15);
-    let painter = ui.painter();
-    painter.circle_filled(centre, size * 0.22, ui.visuals().panel_fill);
-    let font = egui::FontId::new(size * 0.44, ICON_PUBLIC.font_family());
-    let globe = painter.layout_no_wrap(ICON_PUBLIC.codepoint.to_string(), font, ui.visuals().text_color());
-    // Placed by what is drawn of the glyph: the line it stands in is not centred on it.
-    let corner = centre - globe.mesh_bounds.center().to_vec2();
-    painter.galley(corner, globe, ui.visuals().text_color());
+    let centre = avatar.right_bottom() - egui::vec2(size * 0.1, size * 0.1);
+    ui.painter().circle_filled(centre, size * 0.22, ui.visuals().panel_fill);
+    theme::icon_at(ui, centre, ICON_PUBLIC, size * 0.44, ui.visuals().text_color());
 }
 
 /// How many calls of the stored history are shown.
@@ -936,31 +960,86 @@ impl HistoryEntry {
     }
 }
 
-/// Open Sans (SIL Open Font License, see `assets/fonts/OFL.txt`), built into the executable.
-const TEXT_FONT: &[u8] = include_bytes!("../assets/fonts/OpenSans-Regular.ttf");
-
-/// Makes Open Sans the first choice for all proportional text; egui's own fonts stay as fallback
-/// for characters it lacks.
-fn install_text_font(ctx: &egui::Context) {
-    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-    ctx.add_font(FontInsert::new(
-        "Open Sans",
-        egui::FontData::from_static(TEXT_FONT),
-        vec![InsertFontFamily { family: egui::FontFamily::Proportional, priority: FontPriority::Highest }],
-    ));
-}
-
 /// How long a dial pad key stays drawn as pressed after its digit was typed, in seconds.
 const KEY_FLASH: f64 = 0.025;
 
+/// The 0 of the dial pad gives a + when it is held down this long, in seconds.
+const PLUS_HOLD: f64 = 0.5;
+
+/// The keys of the dial pad with the letters on them.
+const KEYS: [[(char, &str); 3]; 4] = [
+    [('1', ""), ('2', "ABC"), ('3', "DEF")],
+    [('4', "GHI"), ('5', "JKL"), ('6', "MNO")],
+    [('7', "PQRS"), ('8', "TUV"), ('9', "WXYZ")],
+    [('*', ""), ('0', "+"), ('#', "")],
+];
+/// Size of a key, when the window is high enough, and the gap between two of them.
+const KEY_SIZE: egui::Vec2 = egui::vec2(82.0, 58.0);
+const KEY_GAP: f32 = 8.0;
+/// Width of the dial pad, the number above it and the card of a call.
+const PAD_WIDTH: f32 = 3.0 * KEY_SIZE.x + 2.0 * KEY_GAP;
+const DIAL_HEIGHT: f32 = 56.0;
+
+/// A contact offered for the number being dialled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Suggestion {
+    name: String,
+    number: String,
+}
+
+/// At most this many contacts are offered while dialling.
+const SUGGESTIONS_SHOWN: usize = 3;
+
+/// The contacts with a number that begins with what was typed, at least three digits of it.
+/// Of several contacts with the same number the first one counts.
+fn suggestions<'a>(contacts: impl Iterator<Item = &'a Contact>, typed: &str) -> Vec<Suggestion> {
+    let (digits, key) = (dial_key(typed), number_key(typed));
+    if digits.len() < 3 {
+        return Vec::new();
+    }
+    let mut seen = std::collections::HashSet::new();
+    contacts
+        .filter(|contact| !contact.name().is_empty())
+        .flat_map(|contact| contact.phones.iter().map(move |phone| (contact, phone)))
+        .filter(|(_, phone)| dial_key(&phone.number).starts_with(&digits) || number_key(&phone.number).starts_with(&key))
+        .filter(|(_, phone)| seen.insert(number_key(&phone.number)))
+        .take(SUGGESTIONS_SHOWN)
+        .map(|(contact, phone)| Suggestion { name: contact.name(), number: phone.number.clone() })
+        .collect()
+}
+
 impl App {
+    /// The program as it starts, with the settings and data of the user.
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut app = App::empty(cc);
+        (app.inputs, app.outputs) = media::list_devices();
+        app.headsets = headset::describe();
+        // `--demo[=dial|call|incoming|history|settings|status|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // and without any network connection, for working on the layout; `--theme=light` or
+        // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
+        match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
+            Some(demo) => {
+                app.enter_demo(demo.trim_start_matches('='));
+                app.theme = theme_from_name(&argument_in(std::env::args().skip(1), "--theme").unwrap_or_default());
+                cc.egui_ctx.set_theme(app.theme);
+                app.popup_corner = popup::from_setting(argument_in(std::env::args().skip(1), "--popup").as_deref());
+            }
+            None => {
+                app.restore(&cc.egui_ctx);
+                app.load_address_books(&cc.egui_ctx);
+            }
+        }
+        app
+    }
+
+    /// The program without any data, and without a place to store some. It does not look for
+    /// devices either: the tests run in threads that end, and what the sound system sets up in
+    /// the first one may no longer be safe to use in those that follow.
+    fn empty(cc: &eframe::CreationContext<'_>) -> Self {
         let theme = egui::ThemePreference::System;
         cc.egui_ctx.set_theme(theme);
-        install_text_font(&cc.egui_ctx);
-        egui_material_icons::initialize(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
         cc.egui_ctx.set_zoom_factor(UI_SCALE);
-        let (inputs, outputs) = media::list_devices();
         let adapter = cc.wgpu_render_state.as_ref().map(|state| state.adapter.get_info());
         // Without a graphics card (as in most Remote Desktop sessions) every picture is computed
         // by the processor and sent over the line. A fade takes a dozen of them, so there are none.
@@ -969,7 +1048,7 @@ impl App {
             cc.egui_ctx.all_styles_mut(|style| style.animation_time = 0.0);
         }
         let renderer = adapter.map_or_else(|| "?".to_string(), |info| format!("{:?}, {} ({:?})", info.backend, info.name, info.device_type));
-        let mut app = App {
+        App {
             renderer,
             software,
             last_frame: None,
@@ -994,6 +1073,9 @@ impl App {
             typed_keys: Vec::new(),
             page: Page::Phone,
             dial: String::new(),
+            suggestions: None,
+            pad_entry: false,
+            plus_given: false,
             tracked: None,
             history: Vec::new(),
             missed_calls: 0,
@@ -1011,8 +1093,8 @@ impl App {
             demo: false,
             closing: None,
             signed_off: None,
-            inputs,
-            outputs,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
             store: None,
             store_usable: false,
             pending_password: None,
@@ -1020,9 +1102,14 @@ impl App {
             demo_status_menu: false,
             demo_number_menu: false,
             last_name_first: false,
+            popup_corner: Some(Corner::default()),
+            popup_shown: None,
+            popup_closed: false,
+            popup_clicked: popup::Clicked::default(),
+            popup_preview: None,
             headset_enabled: false,
             headset: None,
-            headsets: headset::describe(),
+            headsets: Vec::new(),
             busylight_enabled: false,
             busylight: None,
             update_check: true,
@@ -1055,17 +1142,7 @@ impl App {
             watch_signal: None,
             refresh_directory: None,
             names_by_number: HashMap::new(),
-        };
-        // `--demo[=call|incoming|history|settings|status|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
-        // and without any network connection, for working on the layout.
-        match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
-            Some(demo) => app.enter_demo(demo.trim_start_matches('=')),
-            None => {
-                app.restore(&cc.egui_ctx);
-                app.load_address_books(&cc.egui_ctx);
-            }
         }
-        app
     }
 
     /// Loads settings and history from the encrypted store and logs in if the user chose to stay logged in.
@@ -1098,6 +1175,7 @@ impl App {
         self.login.teleworker = settings.teleworker;
         self.saved_password = settings.password;
         self.last_name_first = settings.last_name_first;
+        self.popup_corner = popup::from_setting(settings.call_popup.as_deref());
         self.headset_enabled = settings.headset.unwrap_or(false);
         self.busylight_enabled = settings.busylight.unwrap_or(false);
         self.update_check = settings.update_check.unwrap_or(true);
@@ -1296,7 +1374,7 @@ impl App {
             };
             let titles = [tr!("Name", "Name"), tr!("Typ", "Type"), tr!("Adresse", "Address"), tr!("Stand", "State"), ""];
             row(ui, false, &mut |column, ui| {
-                ui.label(egui::RichText::new(titles[column]).strong());
+                ui.label(theme::bold(titles[column]));
             });
             for (index, book) in self.address_books.iter().enumerate() {
                 let count = self.book_contacts.get(&book.id).map(Vec::len);
@@ -1448,6 +1526,8 @@ impl App {
         self.directory_timestamp = serde_json::Value::Null;
         *self.audio.lock().unwrap() = Default::default();
         self.automatic_codecs_again();
+        self.popup_corner = Some(Corner::default());
+        self.popup_preview = None;
         self.headset_enabled = false;
         self.busylight_enabled = false;
         self.update_check = true;
@@ -1520,6 +1600,7 @@ impl App {
             ring_volume: Some(self.ring_volume),
             noise_suppression: Some(devices.noise_suppression),
             compressor: Some(devices.compressor),
+            call_popup: Some(popup::to_setting(self.popup_corner).to_string()),
             headset: Some(self.headset_enabled),
             busylight: Some(self.busylight_enabled),
             update_check: Some(self.update_check),
@@ -1586,6 +1667,7 @@ impl App {
         self.history = vec![entry("Erika Muster (1001)", true, true, 95, 312), entry("0170 1234567", false, true, 40, 75), entry("1002", true, false, 12, 0)];
         let call = |phase| CallSnapshot { peer: "Erika Muster (1001)".into(), incoming: true, phase, muted: false, codec: Some("opus".into()) };
         match variant {
+            "dial" => self.dial = "03012".into(),
             "call" => {
                 self.state.call = Some(call(CallPhase::Active));
                 self.tracked = Some(Tracked { peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()) });
@@ -1769,6 +1851,7 @@ impl App {
     /// Rebuilds the lookup of names by number. A number in several lists is named by the
     /// user's own contact, then by the directory, then by the phone book.
     fn rebuild_names(&mut self) {
+        self.suggestions = None;
         self.names_by_number = self
             .phone_book
             .iter()
@@ -2088,6 +2171,73 @@ impl App {
         }
     }
 
+    /// What the popup shows: a call that came in, from the ringing to its end, or a made-up
+    /// one for the settings. A call the user makes is watched in the main window.
+    fn popup_call(&self) -> Option<popup::Content> {
+        self.popup_corner?;
+        let Some(call) = &self.state.call else {
+            return self.popup_preview.map(|_| popup::Content { peer: "Erika Muster (1001)".into(), talk: None });
+        };
+        if !call.incoming || self.popup_closed || self.closing.is_some() {
+            return None;
+        }
+        let talk = match call.phase {
+            CallPhase::Incoming => None,
+            CallPhase::Dialing => return None,
+            CallPhase::Active | CallPhase::Held => Some(popup::Talk { since: self.tracked.as_ref()?.connected?, held: call.phase == CallPhase::Held, muted: call.muted }),
+        };
+        Some(popup::Content { peer: self.named(&call.peer), talk })
+    }
+
+    /// Acts on what was clicked in the popup and ends the sample of it after a while.
+    fn update_popup(&mut self, ctx: &egui::Context) {
+        use popup::Choice;
+        let clicked = self.popup_clicked.lock().unwrap().take();
+        if let Some(choice) = clicked {
+            // The call may have changed just before the click, so the click has to fit it.
+            match (choice, self.state.call.as_ref().map(|call| call.phase)) {
+                (Choice::Answer, Some(CallPhase::Incoming)) => self.send(Command::Answer),
+                (Choice::Decline, Some(CallPhase::Incoming)) => self.send(Command::Hangup),
+                (Choice::HangUp, Some(CallPhase::Active | CallPhase::Held)) => self.send(Command::Hangup),
+                // The button is where the one to answer was: a double click there is no wish
+                // to be muted.
+                (Choice::Mute(muted), Some(CallPhase::Active | CallPhase::Held)) => {
+                    if self.tracked.as_ref().and_then(|t| t.connected).is_some_and(|since| since.elapsed() >= MUTE_GRACE) {
+                        self.send(Command::Mute(muted));
+                    }
+                }
+                (Choice::Close, Some(_)) => self.popup_closed = true,
+                _ => {}
+            }
+            self.popup_preview = None;
+        }
+        if let Some(since) = self.popup_preview {
+            match popup::PREVIEW.checked_sub(since.elapsed()) {
+                Some(rest) if self.page == Page::Settings && self.logged_in => ctx.request_repaint_after(rest),
+                _ => self.popup_preview = None,
+            }
+        }
+        // The popup comes, changes and goes when the main window is drawn, which it is not by
+        // itself while it is minimised or covered.
+        if self.popup_shown != self.popup_call() && ctx.input(|i| i.viewport().visible()) == Some(false) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
+            ctx.request_repaint();
+        }
+    }
+
+    /// The popup for a call that came in, a small window above all others in a corner of the
+    /// main screen. It does not take the keyboard from the program the user works with.
+    fn call_popup(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let content = self.popup_call();
+        if let (Some(corner), Some(shown)) = (self.popup_corner, content.clone()) {
+            popup::show(ctx, frame, corner, shown, &self.popup_clicked);
+            if self.popup_shown != content {
+                ctx.request_repaint_of(popup::viewport());
+            }
+        }
+        self.popup_shown = content;
+    }
+
     /// Whether this is a number that no contact has. A caller without a number is not one.
     fn unknown_number(&self, number: &str) -> bool {
         let key = number_key(number);
@@ -2109,7 +2259,7 @@ impl App {
             .default_width(210.0)
             .anchor(egui::Align2::RIGHT_BOTTOM, [-12.0, -36.0])
             .show(ctx, |ui| {
-                ui.label(egui::RichText::new(&number).strong());
+                ui.label(theme::bold(&number));
                 ui.label(tr!("Nicht in den Kontakten.", "Not in the contacts."));
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -2234,6 +2384,7 @@ impl App {
     fn on_state(&mut self, new: Snapshot, ctx: &egui::Context) {
         match (&mut self.tracked, &new.call) {
             (None, Some(call)) => {
+                self.popup_closed = false;
                 self.tracked = Some(Tracked {
                     peer: call.peer.clone(),
                     incoming: call.incoming,
@@ -2241,10 +2392,13 @@ impl App {
                     connected: matches!(call.phase, CallPhase::Active | CallPhase::Held).then(Instant::now),
                 });
                 if call.phase == CallPhase::Incoming {
-                    // Make sure a ringing call is noticed.
+                    // Make sure a ringing call is noticed. With the popup the window stays where
+                    // it is, so the user is not torn out of another program.
                     self.page = Page::Phone;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    if self.popup_corner.is_none() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                     ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
                 }
             }
@@ -2288,12 +2442,8 @@ impl App {
     /// Colour of the status dot, a note about the phone state and whether the dot blinks.
     /// Like in the MiCollab client the phone state wins over the chosen status: busy while
     /// in a call, blinking while it rings.
-    fn status(&self) -> (egui::Color32, &'static str, bool) {
-        let grey = egui::Color32::from_rgb(140, 140, 140);
-        let green = egui::Color32::from_rgb(60, 170, 80);
-        let yellow = egui::Color32::from_rgb(230, 170, 30);
-        let red = egui::Color32::from_rgb(210, 60, 55);
-        let dnd = egui::Color32::from_rgb(150, 30, 60);
+    fn status(&self, palette: &Palette) -> (egui::Color32, &'static str, bool) {
+        let Palette { offline: grey, available: green, away: yellow, busy: red, do_not_disturb: dnd, .. } = *palette;
         match (&self.state.call, self.state.registered) {
             (Some(call), _) => match call.phase {
                 CallPhase::Incoming => (red, tr!("Eingehender Anruf", "Incoming call"), true),
@@ -2319,12 +2469,22 @@ impl App {
         }
     }
 
-    /// The user's avatar: initials in a circle with the status dot in its corner. A click
-    /// opens the list of statuses.
-    fn avatar(&mut self, ui: &mut egui::Ui) {
-        let (colour, note, blink) = self.status();
+    /// The user's name with the status dot before it. A click opens the list of statuses.
+    fn own_status(&mut self, ui: &mut egui::Ui, width: f32) {
+        let palette = Palette::of(ui);
+        let (colour, note, blink) = self.status(palette);
         let name = if self.user_name.is_empty() { self.login.user.clone() } else { self.user_name.clone() };
-        let response = avatar_widget(ui, 34.0, &initials(&name), Some((colour, blink)), egui::Sense::click());
+        let (dot, arrow) = (18.0, 20.0);
+        let text = egui::WidgetText::from(theme::bold(&name).size(13.0)).into_galley(ui, Some(egui::TextWrapMode::Truncate), width - dot - arrow, egui::TextStyle::Body);
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(dot + text.size().x + arrow, 28.0), egui::Sense::click());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+        if response.hovered() || response.has_focus() {
+            ui.painter().rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), theme::RADIUS, palette.surface_hovered);
+        }
+        ui.painter().circle_filled(egui::pos2(rect.left() + 4.0, rect.center().y), 4.0, blinking(ui, colour, blink));
+        let place = egui::pos2(rect.left() + dot, rect.center().y - text.size().y / 2.0);
+        ui.painter().galley(place, text, palette.strong);
+        theme::icon_at(ui, egui::pos2(rect.right() - 8.0, rect.center().y), ICON_KEYBOARD_ARROW_DOWN, 14.0, palette.muted);
 
         let status = self.current_status.as_ref().map(|s| s.name.clone()).unwrap_or_else(|| tr!("Status unbekannt", "Status unknown").into());
         let mut hover = format!("{name}\n{status}");
@@ -2340,7 +2500,7 @@ impl App {
         }
         menu.show(|ui| {
             ui.set_min_width(170.0);
-            ui.label(egui::RichText::new(&name).strong());
+            ui.label(theme::bold(&name));
             ui.separator();
             if self.statuses.is_empty() {
                 ui.label(egui::RichText::new(tr!("Statusliste nicht verfügbar", "The list of statuses is not available")).weak());
@@ -2396,7 +2556,7 @@ impl App {
                 ui.add_space(10.0);
                 let complete = !self.login.server.trim().is_empty() && !self.login.user.trim().is_empty() && !self.login.password.is_empty();
                 let enter = password.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let clicked = ui.add_enabled(enabled && complete, egui::Button::new(tr!("Anmelden", "Sign in")).min_size(egui::vec2(width, 32.0))).clicked();
+                let clicked = ui.add_enabled(enabled && complete, egui::Button::new(egui::RichText::new(tr!("Anmelden", "Sign in")).color(egui::Color32::WHITE)).fill(theme::CONFIRM).min_size(egui::vec2(width, 34.0))).clicked();
                 if (clicked || enter) && enabled && complete {
                     self.start_login(&ctx);
                 }
@@ -2430,7 +2590,7 @@ impl App {
                     });
                 }
                 if let Some(error) = &self.login.error {
-                    ui.colored_label(egui::Color32::from_rgb(210, 60, 55), error);
+                    ui.colored_label(ui.visuals().error_fg_color, error);
                 }
                 if let Some(notice) = &self.login.notice {
                     ui.label(egui::RichText::new(notice).weak());
@@ -2438,7 +2598,7 @@ impl App {
 
                 // At the very bottom: delete everything miphone has saved.
                 ui.add_space((ui.available_height() - 34.0).max(12.0));
-                let red = egui::Color32::from_rgb(210, 60, 55);
+                let red = ui.visuals().error_fg_color;
                 if self.login.confirm_reset {
                     ui.horizontal(|ui| {
                         ui.add_space((ui.available_width() - 330.0).max(0.0) / 2.0);
@@ -2465,43 +2625,38 @@ impl App {
     fn main_screen(&mut self, ui: &mut egui::Ui) {
         // The sidebar comes first, so it takes the whole height of the window; header and
         // status bar share what is left beside it.
-        egui::Panel::left("sidebar").resizable(false).exact_size(NAV_SIZE + 16.0).show(ui, |ui| {
-            ui.add_space(8.0);
-            for (page, icon, label) in [(Page::Phone, ICON_CALL, tr!("Telefon", "Phone")), (Page::Contacts, ICON_CONTACTS, tr!("Kontakte", "Contacts")), (Page::History, ICON_HISTORY, tr!("Verlauf", "History"))] {
-                self.nav_entry(ui, page, icon, label);
+        let palette = Palette::of(ui);
+        let chrome = egui::Frame::new().fill(palette.chrome);
+        egui::Panel::left("sidebar").resizable(false).exact_size(NAV_SIZE.x).frame(chrome).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 3.0;
+            ui.add_space(5.0);
+            for (page, icon, label) in [(Page::Phone, ICON_CALL, tr!("Telefon", "Phone")), (Page::Contacts, ICON_PEOPLE, tr!("Kontakte", "Contacts")), (Page::History, ICON_HISTORY, tr!("Verlauf", "History"))] {
+                self.nav_entry(ui, page, icon, label, label);
             }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
-                ui.add_space(8.0);
-                if nav_button(ui, false, ICON_LOGOUT, tr!("Abmelden", "Sign out")).clicked() {
+                ui.add_space(5.0);
+                if nav_button(ui, false, ICON_LOGOUT, tr!("Abmelden", "Sign out"), tr!("Abmelden", "Sign out")).clicked() {
                     self.logout();
                 }
-                self.nav_entry(ui, Page::Settings, ICON_SETTINGS, tr!("Einstellungen", "Settings"));
+                self.nav_entry(ui, Page::Settings, ICON_SETTINGS, tr!("Einstell.", "Settings"), tr!("Einstellungen", "Settings"));
             });
         });
 
-        egui::Panel::top("header").show(ui, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                // The extension as a badge: bordered, rounded and slightly tinted.
-                let accent = ui.visuals().selection.bg_fill;
-                egui::Frame::new()
-                    .fill(accent.gamma_multiply(0.25))
-                    .stroke(egui::Stroke::new(1.0, accent))
-                    .corner_radius(8)
-                    .inner_margin(egui::Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        let number = self.number.clone().unwrap_or_else(|| "–".into());
-                        ui.label(egui::RichText::new(number).strong().size(16.0)).on_hover_text(tr!("Nebenstelle", "Extension"));
-                    });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| self.avatar(ui));
+        egui::Panel::top("header").exact_size(44.0).frame(chrome.inner_margin(egui::Margin::symmetric(14, 0))).show(ui, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // "DW" is the usual short form of "Durchwahl", the extension.
+                let number = format!("{} {}", tr!("DW", "Ext"), self.number.as_deref().unwrap_or("–"));
+                ui.label(egui::RichText::new(number).monospace().size(12.0).color(palette.soft)).on_hover_text(tr!("Nebenstelle", "Extension"));
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let width = ui.available_width();
+                    self.own_status(ui, width);
+                });
             });
-            ui.add_space(6.0);
         });
 
-        egui::Panel::bottom("statusbar").show(ui, |ui| {
-            ui.add_space(2.0);
-            ui.label(egui::RichText::new(&self.status_line).color(ui.visuals().text_color()).small());
-            ui.add_space(2.0);
+        let footer = egui::Frame::new().fill(palette.page).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 8 });
+        egui::Panel::bottom("statusbar").show_separator_line(false).frame(footer).show(ui, |ui| {
+            ui.vertical_centered(|ui| ui.label(egui::RichText::new(&self.status_line).monospace().size(9.0).color(palette.muted)));
         });
 
         egui::CentralPanel::default().show(ui, |ui| match self.page {
@@ -2516,18 +2671,21 @@ impl App {
         self.save_offer_window(&ctx);
     }
 
-    fn nav_entry(&mut self, ui: &mut egui::Ui, page: Page, icon: MaterialIcon, label: &str) {
+    /// An entry of the sidebar that shows a page. `short` is written below the icon, `label`
+    /// is its whole name.
+    fn nav_entry(&mut self, ui: &mut egui::Ui, page: Page, icon: MaterialIcon, short: &str, label: &str) {
         // Looking at the history takes note of the missed calls.
         if self.page == Page::History {
             self.missed_calls = 0;
         }
-        let button = nav_button(ui, self.page == page, icon, label);
+        let button = nav_button(ui, self.page == page, icon, short, label);
         if page == Page::History && self.missed_calls > 0 {
-            // A red badge with the number of missed calls on the corner of the icon.
-            let centre = button.rect.right_top() + egui::vec2(-9.0, 9.0);
+            // A badge with the number of missed calls on the corner of the icon.
+            let palette = Palette::of(ui);
+            let badge = egui::Rect::from_center_size(button.rect.center() + egui::vec2(13.0, -15.0), egui::vec2(15.0, 15.0));
             let count = if self.missed_calls > 9 { "9+".to_string() } else { self.missed_calls.to_string() };
-            ui.painter().circle_filled(centre, 8.0, egui::Color32::from_rgb(210, 60, 55));
-            ui.painter().text(centre, egui::Align2::CENTER_CENTER, count, egui::FontId::proportional(10.5), egui::Color32::WHITE);
+            ui.painter().rect_filled(badge, theme::RADIUS, palette.amber);
+            ui.painter().text(badge.center(), egui::Align2::CENTER_CENTER, count, egui::FontId::proportional(9.5), palette.on_amber);
         }
         if button.clicked() {
             self.page = page;
@@ -2535,57 +2693,151 @@ impl App {
     }
 
     /// One key of the dial pad: a tone during a call, otherwise a digit of the number.
-    fn press_key(&mut self, digit: &str, in_call: bool) {
+    fn press_key(&mut self, digit: char, in_call: bool) {
         if in_call {
             self.send(Command::Dtmf(digit.to_string()));
         } else {
-            self.dial.push_str(digit);
+            self.dial.push(digit);
+        }
+    }
+
+    /// The number being dialled: a large field with the key that deletes the last digit.
+    /// Returns the text field and the area the whole takes.
+    fn dial_field(&mut self, ui: &mut egui::Ui) -> (egui::Response, egui::Rect) {
+        let palette = Palette::of(ui);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(PAD_WIDTH, DIAL_HEIGHT), egui::Sense::hover());
+        let background = ui.painter().add(egui::Shape::Noop);
+        let font = egui::FontId::monospace(18.0);
+        let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _width: f32| theme::spaced(ui, text.as_str().to_owned(), egui::FontId::monospace(18.0), palette.amber, 1.0);
+        let inner = egui::Rect::from_min_max(rect.min + egui::vec2(16.0, 0.0), rect.max - egui::vec2(46.0, 0.0));
+        let edit = egui::TextEdit::singleline(&mut self.dial)
+            .hint_text(egui::RichText::new(tr!("Nummer", "Number")).font(egui::FontId::proportional(15.0)).color(palette.muted))
+            .font(font)
+            .layouter(&mut layouter)
+            .align(egui::Align2::LEFT_CENTER)
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::ZERO)
+            .desired_width(inner.width())
+            .min_size(inner.size());
+        let field = ui.place(inner, edit);
+        let border = if field.has_focus() { palette.accent } else { palette.border };
+        ui.painter().set(background, egui::epaint::RectShape::new(rect, theme::RADIUS, palette.field, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside));
+
+        if !self.dial.is_empty() {
+            let key = egui::Rect::from_center_size(egui::pos2(rect.right() - 26.0, rect.center().y), egui::vec2(34.0, 34.0));
+            let label = tr!("Letzte Ziffer löschen", "Delete the last digit");
+            let delete = ui.interact(key, ui.scope_id().with("backspace"), egui::Sense::click()).on_hover_text(label);
+            delete.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+            let marked = delete.hovered() || delete.has_focus();
+            theme::icon_at(ui, key.center(), ICON_BACKSPACE, 20.0, if marked { palette.accent } else { palette.soft });
+            if delete.clicked() {
+                self.dial.pop();
+            }
+        }
+        (field, rect)
+    }
+
+    /// The contacts whose number begins with what was typed, below the field. A click calls
+    /// one; during a call it only takes the number, to transfer the call to.
+    fn suggestion_list(&mut self, ui: &egui::Ui, field: egui::Rect) {
+        // The list covers the first keys. While the number is clicked together on them it
+        // stays away, or the next click would call somebody.
+        if self.pad_entry || self.closing.is_some() {
+            return;
+        }
+        if self.suggestions.as_ref().is_none_or(|(number, _)| *number != self.dial) {
+            let found = suggestions(self.own_contacts.iter().chain(&self.contacts).chain(&self.phone_book), &self.dial);
+            self.suggestions = Some((self.dial.clone(), found));
+        }
+        let Some((_, found)) = self.suggestions.as_mut().filter(|(_, found)| !found.is_empty()) else { return };
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            found.clear();
+            return;
+        }
+        let palette = Palette::of(ui);
+        let mut chosen = None;
+        egui::Area::new(egui::Id::unique("suggestions")).order(egui::Order::Middle).fixed_pos(field.left_bottom() + egui::vec2(0.0, 4.0)).show(ui.ctx(), |ui| {
+            let frame = egui::Frame::new().fill(palette.raised).stroke(egui::Stroke::new(1.0, palette.border)).corner_radius(theme::RADIUS).shadow(palette.shadow());
+            frame.show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for suggestion in found.iter() {
+                    let (rect, response) = ui.allocate_exact_size(egui::vec2(field.width() - 2.0, 31.0), egui::Sense::click());
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{} {}", suggestion.name, suggestion.number)));
+                    if response.hovered() || response.has_focus() {
+                        ui.painter().rect_filled(rect, theme::RADIUS, palette.surface_hovered);
+                    }
+                    let middle = |galley: &egui::Galley| rect.center().y - galley.size().y / 2.0;
+                    theme::icon_at(ui, egui::pos2(rect.right() - 18.0, rect.center().y), ICON_CALL, 15.0, palette.accent);
+                    let number = ui.painter().layout_no_wrap(suggestion.number.clone(), egui::FontId::monospace(11.0), palette.soft);
+                    let left = rect.right() - 34.0 - number.size().x;
+                    let name = egui::WidgetText::from(egui::RichText::new(&suggestion.name).size(12.5)).into_galley(ui, Some(egui::TextWrapMode::Truncate), left - rect.left() - 20.0, egui::TextStyle::Body);
+                    ui.painter().galley(egui::pos2(left, middle(&number)), number, palette.soft);
+                    ui.painter().galley(egui::pos2(rect.left() + 12.0, middle(&name)), name, palette.strong);
+                    if response.clicked() {
+                        chosen = Some(suggestion.number.clone());
+                    }
+                }
+            });
+        });
+        if let Some(number) = chosen {
+            self.suggestions = Some((number.clone(), Vec::new()));
+            self.dial = number;
+            self.place_call();
         }
     }
 
     fn phone_page(&mut self, ui: &mut egui::Ui) {
         ui.vertical_centered(|ui| {
-            ui.add_space(8.0);
-            if let Some(call) = self.state.call.clone() {
-                self.call_card(ui, &call);
+            ui.spacing_mut().item_spacing = egui::vec2(KEY_GAP, 0.0);
+            let call = self.state.call.clone();
+            if let Some(call) = &call {
+                ui.add_space(4.0);
+                self.call_card(ui, call);
                 ui.add_space(12.0);
             }
-            let in_call = self.state.call.as_ref().is_some_and(|c| matches!(c.phase, CallPhase::Active | CallPhase::Held));
+            let in_call = call.as_ref().is_some_and(|c| matches!(c.phase, CallPhase::Active | CallPhase::Held));
 
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.dial)
-                    .hint_text(tr!("Nummer", "Number"))
-                    .font(egui::FontId::proportional(22.0))
-                    .align(egui::Align2::CENTER_CENTER)
-                    .desired_width(220.0),
-            );
+            // In a low window the keys give way; in a high one there is some room above.
+            let below = if call.is_none() { 26.0 + theme::CALL_BUTTON } else { 0.0 };
+            let room = ui.available_height() - DIAL_HEIGHT - 14.0 - 3.0 * KEY_GAP - below - 12.0;
+            let key = egui::vec2(KEY_SIZE.x, (room / 4.0).clamp(34.0, KEY_SIZE.y).floor());
+            if call.is_none() {
+                ui.add_space(((room - 4.0 * key.y - 34.0) / 2.0).clamp(0.0, 44.0).floor());
+            }
+
+            let (field, dial) = self.dial_field(ui);
             if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                 self.place_call();
             }
-            ui.add_space(10.0);
+            ui.add_space(14.0);
 
             // Digits typed on the keyboard act like the keys below, wherever the focus is. With the
             // focus in the field the field takes the text itself; the keys still show the press.
+            // There is no tone for a +, so during a call only the field takes it.
             let now = ui.input(|i| i.time);
+            let plus = !in_call || field.has_focus();
             let (typed, backspace, enter) = ui.input(|i| {
                 let typed: Vec<char> = i
                     .events
                     .iter()
                     .filter_map(|e| if let egui::Event::Text(t) = e { Some(t.chars()) } else { None })
                     .flatten()
-                    .filter(|c| c.is_ascii_digit() || matches!(c, '*' | '#'))
+                    .filter(|c| c.is_ascii_digit() || matches!(c, '*' | '#') || (*c == '+' && plus))
                     .collect();
                 (typed, i.key_pressed(egui::Key::Backspace), i.key_pressed(egui::Key::Enter))
             });
             let elsewhere = ui.memory(|m| m.focused().is_some_and(|id| id != field.id)) || egui::Popup::is_any_open(ui.ctx());
             self.typed_keys.retain(|(_, until)| *until > now);
             if !elsewhere {
+                if !typed.is_empty() {
+                    self.pad_entry = false;
+                }
                 for &c in &typed {
                     // Only the key typed last is lit, so fast typing leaves no trail of earlier keys.
                     self.typed_keys.clear();
                     self.typed_keys.push((c, now + KEY_FLASH));
                     if !field.has_focus() {
-                        self.press_key(&c.to_string(), in_call);
+                        self.press_key(c, in_call);
                     }
                 }
                 if !field.has_focus() && !field.lost_focus() {
@@ -2602,38 +2854,44 @@ impl App {
                 ui.ctx().request_repaint();
             }
 
-            let key = egui::vec2(64.0, 46.0);
-            for row in [["1", "2", "3"], ["4", "5", "6"], ["7", "8", "9"], ["*", "0", "#"]] {
+            let top = ui.cursor().top();
+            for (index, row) in KEYS.into_iter().enumerate() {
+                if index > 0 {
+                    ui.add_space(KEY_GAP);
+                }
                 ui.horizontal(|ui| {
-                    ui.add_space((ui.available_width() - 3.0 * key.x - 2.0 * ui.spacing().item_spacing.x).max(0.0) / 2.0);
-                    for digit in row {
-                        let mut button = egui::Button::new(egui::RichText::new(digit).size(20.0)).min_size(key);
-                        if self.typed_keys.iter().any(|(c, _)| digit.starts_with(*c)) {
-                            let pressed = ui.visuals().widgets.active;
-                            button = button.fill(pressed.bg_fill).stroke(pressed.bg_stroke);
+                    ui.add_space(((ui.available_width() - PAD_WIDTH) / 2.0).max(0.0));
+                    for (digit, letters) in row {
+                        let lit = self.typed_keys.iter().any(|(c, _)| *c == digit || (*c == '+' && digit == '0'));
+                        let name = digit.to_string();
+                        let button = Tile { sign: Sign::Digit(digit), caption: letters, name: &name, lit, fill: None }.show(ui, key);
+                        if digit == '0' && !in_call {
+                            self.hold_for_plus(ui, &button);
                         }
-                        if ui.add(button).clicked() {
+                        if button.clicked() && !(digit == '0' && self.plus_given) {
+                            self.pad_entry = true;
                             self.press_key(digit, in_call);
+                        }
+                        if digit == '0' && !button.is_pointer_button_down_on() {
+                            self.plus_given = false;
                         }
                     }
                 });
             }
-            ui.add_space(10.0);
+            let pad = egui::Rect::from_x_y_ranges(dial.x_range(), top..=ui.cursor().top());
+            if !ui.input(|i| i.pointer.hover_pos()).is_some_and(|at| pad.contains(at)) {
+                self.pad_entry = false;
+            }
 
-            ui.horizontal(|ui| {
-                let wide = egui::vec2(136.0, 40.0);
-                ui.add_space((ui.available_width() - wide.x - key.x - ui.spacing().item_spacing.x).max(0.0) / 2.0);
-                let can_call = self.state.registered && self.state.call.is_none() && !self.dial.trim().is_empty();
-                let call = egui::Button::new(icon_text(ICON_CALL).size(22.0).color(egui::Color32::WHITE))
-                    .fill(egui::Color32::from_rgb(60, 170, 80))
-                    .min_size(wide);
-                if ui.add_enabled(can_call, call).on_hover_text(tr!("Anrufen", "Call")).clicked() {
+            if call.is_none() {
+                ui.add_space(26.0);
+                let can_call = self.state.registered && !self.dial.trim().is_empty();
+                let button = ui.add_enabled_ui(can_call, |ui| theme::call_button(ui, ICON_CALL, tr!("Anrufen", "Call"))).inner;
+                if button.on_hover_text(tr!("Anrufen", "Call")).clicked() {
                     self.place_call();
                 }
-                if ui.add(egui::Button::new(icon_text(ICON_BACKSPACE).size(20.0)).min_size(egui::vec2(key.x, 40.0))).on_hover_text(tr!("Letzte Ziffer löschen", "Delete the last digit")).clicked() {
-                    self.dial.pop();
-                }
-            });
+            }
+            self.suggestion_list(ui, dial);
         });
         self.day_summary(ui);
         if self.tracked.as_ref().is_some_and(|t| t.connected.is_some()) {
@@ -2641,10 +2899,25 @@ impl App {
         }
     }
 
+    /// Holding the 0 down gives a +, as on a mobile phone.
+    fn hold_for_plus(&mut self, ui: &egui::Ui, key: &egui::Response) {
+        if !key.is_pointer_button_down_on() || self.plus_given {
+            return;
+        }
+        let held = ui.input(|i| i.pointer.press_start_time().map_or(0.0, |start| i.time - start));
+        if held >= PLUS_HOLD {
+            self.plus_given = true;
+            self.pad_entry = true;
+            self.dial.push('+');
+        } else {
+            ui.ctx().request_repaint_after(Duration::from_millis(30));
+        }
+    }
+
     /// A few words about today's calls at the bottom of the phone page, written like the
     /// status bar. Left out when the window is too low to have room for them.
     fn day_summary(&self, ui: &mut egui::Ui) {
-        if ui.available_height() < 48.0 {
+        if ui.available_height() < 34.0 {
             return;
         }
         let stats = DayStats::of(&self.history, chrono::Local::now().date_naive());
@@ -2664,72 +2937,72 @@ impl App {
             ui.add_space(2.0);
             // From the bottom up, so the last line comes first.
             for line in lines.iter().rev() {
-                ui.label(egui::RichText::new(line).color(ui.visuals().text_color()).small());
+                ui.label(egui::RichText::new(line).weak().small());
             }
         });
     }
 
     fn call_card(&mut self, ui: &mut egui::Ui, call: &CallSnapshot) {
-        egui::Frame::group(ui.style()).show(ui, |ui| {
-            ui.set_width(300.0);
+        let palette = Palette::of(ui);
+        let frame = egui::Frame::new().fill(palette.surface).stroke(egui::Stroke::new(1.0, palette.border)).corner_radius(theme::RADIUS).inner_margin(10);
+        frame.show(ui, |ui| {
+            let width = PAD_WIDTH - 22.0;
+            ui.set_width(width);
             ui.vertical_centered(|ui| {
-                ui.label(egui::RichText::new(self.named(&call.peer)).size(18.0).strong());
-                let elapsed = self.tracked.as_ref().and_then(|t| t.connected).map(|c| format_duration(c.elapsed()));
-                let line = match call.phase {
-                    CallPhase::Incoming => tr!("Eingehender Anruf", "Incoming call").to_string(),
-                    CallPhase::Dialing => tr!("Ruft an ...", "Calling ...").to_string(),
-                    CallPhase::Active => trf!("Im Gespräch  {}", "In a call  {}", elapsed.unwrap_or_default()),
-                    CallPhase::Held => trf!("Gehalten  {}", "On hold  {}", elapsed.unwrap_or_default()),
+                ui.label(theme::bold(self.named(&call.peer)).size(16.0));
+                ui.add_space(3.0);
+                let elapsed = self.tracked.as_ref().and_then(|t| t.connected).map(|c| format_duration(c.elapsed())).unwrap_or_default();
+                let (text, colour) = match call.phase {
+                    CallPhase::Incoming => (tr!("Eingehender Anruf", "Incoming call").to_string(), palette.accent),
+                    CallPhase::Dialing => (tr!("Ruft an ...", "Calling ...").to_string(), palette.accent),
+                    CallPhase::Active => (trf!("Im Gespräch  {elapsed}", "In a call  {elapsed}"), palette.accent),
+                    CallPhase::Held => (trf!("Gehalten  {elapsed}", "On hold  {elapsed}"), palette.amber),
                 };
-                ui.label(line);
+                ui.label(egui::RichText::new(text).monospace().size(12.0).color(colour));
                 if let Some(codec) = &call.codec {
                     ui.label(egui::RichText::new(codec.to_string()).weak().small());
                 }
-                ui.add_space(6.0);
-                let size = egui::vec2(92.0, 32.0);
-                let red = egui::Color32::from_rgb(210, 60, 55);
-                let green = egui::Color32::from_rgb(60, 170, 80);
-                let coloured = |text: &str, fill| egui::Button::new(egui::RichText::new(text).color(egui::Color32::WHITE)).fill(fill).min_size(size);
+                ui.add_space(9.0);
                 ui.horizontal(|ui| {
-                    let count = match call.phase {
-                        CallPhase::Dialing => 1.0,
-                        CallPhase::Incoming => 2.0,
-                        CallPhase::Active | CallPhase::Held => 3.0,
+                    let mut tile = |icon, text: &str, lit, fill, count: f32| {
+                        let size = egui::vec2((width - (count - 1.0) * KEY_GAP) / count, 52.0);
+                        Tile { sign: Sign::Icon(icon), caption: text, name: text, lit, fill }.show(ui, size).clicked()
                     };
-                    ui.add_space((ui.available_width() - count * size.x - (count - 1.0) * ui.spacing().item_spacing.x).max(0.0) / 2.0);
                     match call.phase {
                         CallPhase::Incoming => {
-                            if ui.add(coloured(tr!("Annehmen", "Answer"), green)).clicked() {
+                            if tile(ICON_CALL, tr!("Annehmen", "Answer"), false, Some(theme::CONFIRM), 2.0) {
                                 self.send(Command::Answer);
                             }
-                            if ui.add(coloured(tr!("Ablehnen", "Decline"), red)).clicked() {
+                            if tile(ICON_CALL_END, tr!("Ablehnen", "Decline"), false, Some(theme::REJECT), 2.0) {
                                 self.send(Command::Hangup);
                             }
                         }
                         CallPhase::Dialing => {
-                            if ui.add(coloured(tr!("Abbrechen", "Cancel"), red)).clicked() {
+                            if tile(ICON_CALL_END, tr!("Abbrechen", "Cancel"), false, Some(theme::REJECT), 1.0) {
                                 self.send(Command::Hangup);
                             }
                         }
                         CallPhase::Active | CallPhase::Held => {
                             let held = call.phase == CallPhase::Held;
-                            if ui.add(egui::Button::new(if held { tr!("Fortsetzen", "Resume") } else { tr!("Halten", "Hold") }).min_size(size)).clicked() {
+                            let (icon, text) = if held { (ICON_PLAY_ARROW, tr!("Fortsetzen", "Resume")) } else { (ICON_PAUSE, tr!("Halten", "Hold")) };
+                            if tile(icon, text, held, None, 3.0) {
                                 self.send(if held { Command::Resume } else { Command::Hold });
                             }
-                            if ui.add(egui::Button::new(if call.muted { tr!("Ton an", "Unmute") } else { tr!("Stumm", "Mute") }).selected(call.muted).min_size(size)).clicked() {
+                            let (icon, text) = if call.muted { (ICON_MIC, tr!("Ton an", "Unmute")) } else { (ICON_MIC_OFF, tr!("Stumm", "Mute")) };
+                            if tile(icon, text, call.muted, None, 3.0) {
                                 self.send(Command::Mute(!call.muted));
                             }
-                            if ui.add(coloured(tr!("Auflegen", "Hang up"), red)).clicked() {
+                            if tile(ICON_CALL_END, tr!("Auflegen", "Hang up"), false, Some(theme::REJECT), 3.0) {
                                 self.send(Command::Hangup);
                             }
                         }
                     }
                 });
                 if matches!(call.phase, CallPhase::Active | CallPhase::Held) {
-                    ui.add_space(4.0);
+                    ui.add_space(KEY_GAP);
                     let target = self.dial.trim().to_string();
-                    let label = if target.is_empty() { tr!("Vermitteln (Nummer unten eingeben)", "Transfer (enter the number below)").to_string() } else { trf!("Vermitteln an {target}", "Transfer to {target}") };
-                    if ui.add_enabled(!target.is_empty(), egui::Button::new(label).min_size(egui::vec2(284.0, 28.0))).clicked() {
+                    let label = if target.is_empty() { tr!("Vermitteln: Nummer eingeben", "Transfer: enter the number").to_string() } else { trf!("Vermitteln an {target}", "Transfer to {target}") };
+                    if ui.add_enabled(!target.is_empty(), egui::Button::new(label).truncate().min_size(egui::vec2(width, 28.0))).clicked() {
                         self.send(Command::Transfer(target));
                         self.dial.clear();
                     }
@@ -2744,15 +3017,18 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            let width = ui.available_width() - 78.0;
-            ui.add(egui::TextEdit::singleline(&mut self.contact_search).hint_text(tr!("Name, Nummer, Abteilung ...", "Name, number, department ...")).desired_width(width));
-            let refresh = ui.add_enabled(!self.directory_loading, egui::Button::new(icon_text(ICON_REFRESH).size(18.0))).on_hover_text(tr!("Verzeichnis neu abgleichen", "Synchronise the directory again"));
+            // As high as the two buttons beside it.
+            let button = egui::vec2(36.0, 28.0);
+            let width = ui.available_width() - 2.0 * (button.x + ui.spacing().item_spacing.x);
+            let search = egui::TextEdit::singleline(&mut self.contact_search).hint_text(tr!("Name, Nummer, Abteilung ...", "Name, number, department ..."));
+            ui.add(search.desired_width(width).min_size(egui::vec2(width, button.y)).align(egui::Align2::LEFT_CENTER));
+            let refresh = ui.add_enabled(!self.directory_loading, egui::Button::new(icon_text(ICON_REFRESH).size(18.0)).min_size(button)).on_hover_text(tr!("Verzeichnis neu abgleichen", "Synchronise the directory again"));
             if refresh.clicked() {
                 if let Some(tx) = &self.refresh_directory {
                     self.directory_loading = tx.try_send(()).is_ok();
                 }
             }
-            if ui.button(icon_text(ICON_ADD).size(18.0)).on_hover_text(tr!("Hinzufügen", "Add")).clicked() {
+            if ui.add(egui::Button::new(icon_text(ICON_ADD).size(18.0)).min_size(button)).on_hover_text(tr!("Hinzufügen", "Add")).clicked() {
                 self.contact_form = Some(ContactForm::default());
             }
         });
@@ -2811,13 +3087,13 @@ impl App {
                 let presence = contact.presence_id.as_ref().and_then(|id| self.contact_presence.get(&id.to_lowercase()));
                 ui.horizontal(|ui| {
                     let name = if self.last_name_first { contact.name_last_first() } else { contact.name() };
-                    let avatar = avatar_widget(ui, 30.0, &initials(&contact.name()), presence.map(|p| indicator_dot(p.indicator())), egui::Sense::hover());
+                    let avatar = avatar_widget(ui, 30.0, &initials(&contact.name()), presence.map(|p| indicator_dot(Palette::of(ui), p.indicator())));
                     if contact.id.starts_with(carddav::ID_PREFIX) {
                         external_badge(ui, avatar.rect);
                         avatar.on_hover_text(tr!("Aus einem externen Adressbuch", "From an external address book"));
                     }
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(if name.is_empty() { tr!("(ohne Namen)", "(no name)") } else { &name }).strong());
+                        ui.label(theme::bold(if name.is_empty() { tr!("(ohne Namen)", "(no name)") } else { &name }));
                         let details: Vec<&str> = [contact.department.as_str(), contact.company.as_str()].into_iter().filter(|d| !d.is_empty()).collect();
                         let status = presence.map(|p| p.status_name.as_str()).filter(|s| !s.is_empty());
                         let line = details.into_iter().chain(status).collect::<Vec<_>>().join(" · ");
@@ -2939,13 +3215,13 @@ impl App {
                 ui.horizontal(|ui| {
                     let (icon, kind, colour) = match (entry.incoming, entry.answered) {
                         (true, true) => (ICON_CALL_RECEIVED, tr!("Eingehend", "Incoming"), ui.visuals().text_color()),
-                        (true, false) => (ICON_CALL_MISSED, tr!("Verpasst", "Missed"), egui::Color32::from_rgb(210, 60, 55)),
+                        (true, false) => (ICON_CALL_MISSED, tr!("Verpasst", "Missed"), ui.visuals().error_fg_color),
                         (false, true) => (ICON_CALL_MADE, tr!("Ausgehend", "Outgoing"), ui.visuals().text_color()),
                         (false, false) => (ICON_CALL_MADE, tr!("Nicht erreicht", "Not reached"), ui.visuals().weak_text_color()),
                     };
                     ui.label(icon_text(icon).size(20.0).color(colour)).on_hover_text(kind);
                     ui.vertical(|ui| {
-                        ui.label(egui::RichText::new(self.named(&entry.peer)).strong());
+                        ui.label(theme::bold(self.named(&entry.peer)));
                         let duration = entry.duration.map(|d| format!("  {}", format_duration(d))).unwrap_or_default();
                         ui.label(egui::RichText::new(format!("{kind}  {}{duration}", entry.started.format(tr!("%d.%m. %H:%M", "%d %b %H:%M")))).color(colour).small());
                     });
@@ -2996,7 +3272,7 @@ impl App {
         ui.heading(tr!("Einstellungen", "Settings"));
         ui.add_space(10.0);
         if self.can_switch_account {
-            ui.label(egui::RichText::new(tr!("Telefonie", "Telephony")).strong());
+            ui.label(theme::bold(tr!("Telefonie", "Telephony")));
             // As in the Mitel client, the account cannot be changed during a call.
             let idle = self.state.call.is_none();
             let mut teleworker = self.teleworker;
@@ -3014,7 +3290,7 @@ impl App {
             );
             ui.add_space(16.0);
         }
-        ui.label(egui::RichText::new(tr!("Darstellung", "Appearance")).strong());
+        ui.label(theme::bold(tr!("Darstellung", "Appearance")));
         ui.horizontal(|ui| {
             let before = self.theme;
             ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, tr!("Hell", "Light"));
@@ -3027,7 +3303,26 @@ impl App {
         });
         ui.add_space(16.0);
 
-        ui.label(egui::RichText::new(tr!("Kontakte", "Contacts")).strong());
+        ui.label(theme::bold(tr!("Popup bei eingehendem Anruf", "Popup for incoming calls")));
+        let before = self.popup_corner;
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("popup_corner").width(180.0).selected_text(popup::label(self.popup_corner)).show_ui(ui, |ui| {
+                for corner in Corner::ALL.into_iter().map(Some).chain([None]) {
+                    ui.selectable_value(&mut self.popup_corner, corner, popup::label(corner));
+                }
+            });
+            let preview = ui.add_enabled(self.popup_corner.is_some() && self.state.call.is_none(), egui::Button::new(tr!("Vorschau", "Preview")));
+            if preview.clicked() || self.popup_corner != before {
+                self.popup_preview = Some(Instant::now());
+            }
+        });
+        if self.popup_corner != before {
+            self.persist();
+        }
+        ui.label(egui::RichText::new(tr!("Ecke des Hauptbildschirms, in der ein Anruf bis zum Auflegen angezeigt wird. Ohne Popup kommt stattdessen das Hauptfenster nach vorn.", "The corner of the main screen in which a call is shown until it ends. Without the popup the main window comes to the front instead.")).weak().small());
+        ui.add_space(16.0);
+
+        ui.label(theme::bold(tr!("Kontakte", "Contacts")));
         ui.horizontal(|ui| {
             let before = self.last_name_first;
             ui.selectable_value(&mut self.last_name_first, false, tr!("Vorname Nachname", "First Last"));
@@ -3052,7 +3347,7 @@ impl App {
         ui.label(egui::RichText::new(books).weak().small());
         ui.add_space(16.0);
 
-        ui.label(egui::RichText::new("Audio").strong());
+        ui.label(theme::bold("Audio"));
         let mut devices = self.audio.lock().unwrap().clone();
         let before = devices.clone();
         device_picker(ui, tr!("Mikrofon", "Microphone"), "audio_in", &self.inputs, &mut devices.input);
@@ -3114,7 +3409,7 @@ impl App {
         self.update_settings(ui);
         ui.add_space(16.0);
         if let Some(store) = self.store.as_ref().filter(|store| store.key_in_file()) {
-            ui.label(egui::RichText::new(tr!("Gespeicherte Daten", "Saved data")).strong());
+            ui.label(theme::bold(tr!("Gespeicherte Daten", "Saved data")));
             let text = tr!(
                 "Der Schlüssel der gespeicherten Daten liegt als Datei im Datenordner und ist nur durch die Dateirechte geschützt, weil er nicht im Schlüsselbund (KWallet, GNOME Keyring) abgelegt werden konnte.",
                 "The key of the saved data lies in a file in the data folder and is protected by the file's permissions only, because it could not be put into the keyring (KWallet, GNOME Keyring)."
@@ -3131,7 +3426,7 @@ impl App {
 
     /// Which audio codecs are offered, and in which order.
     fn codec_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new(tr!("Sprachcodecs", "Voice codecs")).strong());
+        ui.label(theme::bold(tr!("Sprachcodecs", "Voice codecs")));
         let in_use = self.codecs.iter().filter(|(_, on)| *on).count();
         let count = self.codecs.len();
         let mut rows = self.codecs.clone();
@@ -3186,7 +3481,7 @@ impl App {
 
     /// Whether the program looks for updates, and what it found.
     fn update_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new("Updates").strong());
+        ui.label(theme::bold("Updates"));
         if update::REPOSITORY.is_none() {
             let text = trf!("Version {}, selbst gebaut. Updates gibt es nur für die veröffentlichten Versionen.", "Version {}, self-built. Updates exist for the published versions only.", update::CURRENT);
             ui.label(egui::RichText::new(text).weak().small());
@@ -3230,7 +3525,7 @@ impl App {
 
     /// Where the ringtone plays, which one and how loud.
     fn ringtone_settings(&mut self, ui: &mut egui::Ui) {
-        ui.label(egui::RichText::new(tr!("Klingelton", "Ringtone")).strong());
+        ui.label(theme::bold(tr!("Klingelton", "Ringtone")));
         let (outputs_before, tone_before) = (self.ring_outputs.clone(), self.ring_tone.clone());
 
         ui.add_space(4.0);
@@ -3330,9 +3625,9 @@ const TITLE_BAR_HEIGHT: f32 = 36.0;
 /// and the buttons to minimise, maximise and close. Dragging it moves the window, a double
 /// click maximises it. It has to be the first panel of the window.
 fn title_bar(ui: &mut egui::Ui, title: &str) {
-    // In the colour of the window itself, so the bar is part of it and not a frame around it.
-    let frame = egui::Frame::new().fill(ui.visuals().panel_fill);
-    egui::Panel::top("title_bar").exact_size(TITLE_BAR_HEIGHT).resizable(false).frame(frame).show(ui, |ui| {
+    // In the colour of sidebar and header, so the bar is part of them and not a frame around them.
+    let frame = egui::Frame::new().fill(Palette::of(ui).chrome);
+    egui::Panel::top("title_bar").show_separator_line(false).exact_size(TITLE_BAR_HEIGHT).resizable(false).frame(frame).show(ui, |ui| {
         let ctx = ui.ctx().clone();
         let rect = ui.max_rect();
         let (maximized, focused) = ui.input(|input| (input.viewport().maximized.unwrap_or(false), input.viewport().focused.unwrap_or(true)));
@@ -3350,7 +3645,7 @@ fn title_bar(ui: &mut egui::Ui, title: &str) {
         // A window in the background has a paler title, as the system's title bars do.
         let colour = if focused { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
         let buttons = 3.0 * TITLE_BUTTON_WIDTH;
-        let text = ui.painter().layout_no_wrap(title.to_owned(), egui::FontId::proportional(14.5), colour);
+        let text = ui.painter().layout_no_wrap(title.to_owned(), egui::FontId::proportional(13.0), colour);
         let clip = egui::Rect::from_min_max(egui::pos2(icon.right() + 8.0, rect.top()), egui::pos2(rect.right() - buttons - 8.0, rect.bottom()));
         ui.painter().with_clip_rect(clip).galley(egui::pos2(clip.left(), rect.center().y - text.size().y / 2.0), text, colour);
 
@@ -3388,8 +3683,8 @@ fn title_button(ui: &mut egui::Ui, rect: egui::Rect, kind: TitleButton, label: &
     let (hovered, pressed) = (response.hovered(), response.is_pointer_button_down_on());
     let closes = kind == TitleButton::Close;
     let fill = match (hovered, pressed, closes) {
-        (_, true, true) => egui::Color32::from_rgb(170, 45, 40),
-        (true, _, true) => egui::Color32::from_rgb(210, 60, 55),
+        (_, true, true) => theme::REJECT.gamma_multiply(0.8),
+        (true, _, true) => theme::REJECT,
         (_, true, false) => ui.visuals().widgets.active.weak_bg_fill,
         (true, _, false) => ui.visuals().widgets.hovered.weak_bg_fill,
         _ => egui::Color32::TRANSPARENT,
@@ -3525,14 +3820,32 @@ fn round_window_corners() {
     unsafe { EnumThreadWindows(GetCurrentThreadId(), round, 0) };
 }
 
-/// Edge length of a sidebar button.
-const NAV_SIZE: f32 = 40.0;
+/// Size of an entry of the sidebar, which is as wide as the sidebar.
+const NAV_SIZE: egui::Vec2 = egui::vec2(62.0, 52.0);
 
-/// A square sidebar button showing only a Material icon; the name appears as tooltip.
-fn nav_button(ui: &mut egui::Ui, selected: bool, icon: MaterialIcon, label: &str) -> egui::Response {
-    let button = egui::Button::selectable(selected, icon_text(icon).size(22.0)).min_size(egui::vec2(NAV_SIZE, NAV_SIZE));
-    ui.add(button).on_hover_text(label)
+/// An entry of the sidebar: an icon with its name below. The one whose page is shown stands
+/// out, with a line at the edge of the window.
+fn nav_button(ui: &mut egui::Ui, selected: bool, icon: MaterialIcon, short: &str, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(NAV_SIZE, egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, label));
+    let palette = Palette::of(ui);
+    let marked = response.hovered() || response.has_focus();
+    if selected || marked {
+        ui.painter().rect_filled(rect, 0, if selected { palette.surface } else { palette.surface_hovered });
+    }
+    if selected {
+        ui.painter().rect_filled(rect.with_max_x(rect.left() + 2.0), 0, palette.accent);
+    }
+    let (sign, text) = match (selected, marked) {
+        (true, _) => (palette.accent, palette.accent),
+        (_, true) => (palette.strong, palette.strong),
+        _ => (palette.soft, palette.muted),
+    };
+    theme::icon_at(ui, rect.center() - egui::vec2(0.0, 7.0), icon, 20.0, sign);
+    theme::centred(ui, rect.center() + egui::vec2(0.0, 13.0), theme::caption(ui, short, 8.5, text));
+    if short == label { response } else { response.on_hover_text(label) }
 }
+
 /// Drop-down for one audio device; `None` stands for the system default.
 fn device_picker(ui: &mut egui::Ui, label: &str, id: &str, names: &[String], selected: &mut Option<String>) {
     ui.add_space(4.0);
@@ -3624,12 +3937,13 @@ impl eframe::App for App {
         }
         self.handle_close(ctx);
         self.update_ringer();
+        self.update_popup(ctx);
         self.update_headset(ctx);
         self.update_busylight();
         self.update_updates(ctx);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         title_bar(ui, &self.title);
         window_edges(ui.ctx());
         if self.logged_in {
@@ -3640,6 +3954,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.update_window(&ctx);
         self.books_window(&ctx);
+        self.call_popup(&ctx, frame);
         self.closing_notice(&ctx);
     }
 
@@ -3782,6 +4097,251 @@ mod tests {
         assert!(contact_matches(&c, "0170 123") && contact_matches(&c, "+49170") && contact_matches(&c, "4567"));
         assert!(contact_matches(&contact("Max", "Beispiel", "0170 1234567"), "+49 170 12"));
         assert!(!contact_matches(&c, "0171"));
+    }
+
+    #[test]
+    fn suggests_contacts_for_the_number_dialled() {
+        let mut list = vec![contact("Erika", "Muster", "+49 30 1234567"), contact("Max", "Beispiel", "1002"), contact("", "", "1003"), contact("Petra", "Klein", "030 1234567")];
+        let names = |list: &[Contact], typed: &str| suggestions(list.iter(), typed).into_iter().map(|s| s.name).collect::<Vec<_>>();
+        // The number as typed and as written may differ; the first of two with the same counts.
+        for typed in ["030", "030 123", "+4930", "0049 30 1", "0301234567"] {
+            assert_eq!(names(&list, typed), ["Erika Muster"], "{typed}");
+        }
+        assert_eq!(suggestions(list.iter(), "030")[0].number, "+49 30 1234567", "as the contact has it");
+        assert_eq!(names(&list, "100"), ["Max Beispiel"], "nobody without a name");
+        // Too short, in the middle of a number, or nobody's.
+        for typed in ["", "03", "abc", "234", "0301234568"] {
+            assert!(names(&list, typed).is_empty(), "{typed}");
+        }
+        list.extend((0..9).map(|i| contact("Nr", "X", &format!("555{i}"))));
+        assert_eq!(names(&list, "555").len(), SUGGESTIONS_SHOWN);
+    }
+
+    /// The phone page without a window, operated by mouse and keyboard.
+    struct PhonePage {
+        app: App,
+        ctx: egui::Context,
+        time: f64,
+        pointer: egui::Pos2,
+        /// The texts of the last picture and where they are.
+        texts: Vec<(String, egui::Pos2)>,
+        commands: mpsc::Receiver<Command>,
+    }
+
+    impl PhonePage {
+        fn new(variant: &str) -> PhonePage {
+            let ctx = egui::Context::default();
+            let mut app = App::empty(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            ctx.set_zoom_factor(1.0);
+            app.enter_demo(variant);
+            let (tx, commands) = mpsc::channel(16);
+            app.commands = Some(tx);
+            let mut page = PhonePage { app, ctx, time: 0.0, pointer: egui::pos2(5.0, 5.0), texts: Vec::new(), commands };
+            page.draw(0.1, vec![]);
+            page.draw(0.1, vec![]);
+            page
+        }
+
+        fn draw(&mut self, seconds: f64, events: Vec<egui::Event>) {
+            self.time += seconds;
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 590.0));
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, focused: true, ..Default::default() };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.phone_page(ui));
+            });
+            output.textures_delta.clear(); // nothing is drawn for real
+            self.texts = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| if let egui::Shape::Text(text) = &clipped.shape { Some((text.galley.text().to_string(), text.visual_bounding_rect().center())) } else { None })
+                .collect();
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|(shown, _)| shown == text)
+        }
+
+        fn point_at(&mut self, text: &str) {
+            self.pointer = self.texts.iter().find(|(shown, _)| shown == text).unwrap_or_else(|| panic!("{text:?} is not shown")).1;
+            self.draw(0.1, vec![egui::Event::PointerMoved(self.pointer)]);
+            // What opens under a moved pointer is drawn one picture later.
+            self.draw(0.1, vec![]);
+        }
+
+        fn button(&mut self, pressed: bool, seconds: f64) {
+            let event = egui::Event::PointerButton { pos: self.pointer, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            self.draw(seconds, vec![event]);
+        }
+
+        fn click(&mut self, text: &str) {
+            self.point_at(text);
+            self.button(true, 0.1);
+            self.button(false, 0.1);
+            self.draw(0.1, vec![]);
+        }
+
+        fn type_text(&mut self, text: &str) {
+            self.draw(0.1, vec![egui::Event::Text(text.into())]);
+            self.draw(0.1, vec![]);
+            self.draw(0.1, vec![]);
+        }
+    }
+
+    #[test]
+    fn dials_with_the_pad_and_holds_the_zero_for_plus() {
+        let mut page = PhonePage::new("phone");
+        page.point_at("0");
+        page.button(true, 0.1);
+        page.draw(0.3, vec![]);
+        assert_eq!(page.app.dial, "", "not held long enough yet");
+        page.draw(0.3, vec![]);
+        page.draw(0.1, vec![]);
+        assert_eq!(page.app.dial, "+", "once, however long it is held");
+        page.button(false, 0.05);
+        page.draw(0.1, vec![]);
+        assert_eq!(page.app.dial, "+", "letting go adds no 0");
+        for key in ["4", "9", "0", "0"] {
+            page.click(key);
+        }
+        assert_eq!(page.app.dial, "+4900");
+        page.click(ICON_BACKSPACE.codepoint);
+        assert_eq!(page.app.dial, "+490");
+    }
+
+    #[test]
+    fn offers_contacts_but_not_under_the_mouse_on_the_pad() {
+        let mut page = PhonePage::new("phone");
+        for key in ["1", "0", "0", "1"] {
+            page.click(key);
+            assert!(!page.shows("Erika Muster"), "the list would cover the keys being clicked");
+        }
+        // Away from the keys the list comes up, and a click in it calls.
+        page.pointer = egui::pos2(5.0, 5.0);
+        page.draw(0.1, vec![egui::Event::PointerMoved(page.pointer)]);
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        page.click("Erika Muster");
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Call(number)) if number == "1001"));
+        assert_eq!(page.app.dial, "");
+
+        // During a call the number is only taken, to transfer the call to it.
+        let mut page = PhonePage::new("call");
+        page.app.dial = "1002".into();
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        page.click("Max Beispiel");
+        assert_eq!(page.app.dial, "1002");
+        assert!(page.commands.try_recv().is_err() && !page.shows("Max Beispiel"));
+    }
+
+    #[test]
+    fn popup_shows_a_call_that_came_in() {
+        let mut app = PhonePage::new("incoming").app;
+        assert_eq!(app.popup_call(), Some(popup::Content { peer: "Erika Muster (1001)".into(), talk: None }));
+        app.popup_corner = None;
+        assert_eq!(app.popup_call(), None, "switched off");
+        app.popup_corner = Some(Corner::TopLeft);
+        app.closing = Some(Instant::now());
+        assert_eq!(app.popup_call(), None, "about to be declined");
+        // It stays during the call and follows it, unless the user closes it.
+        let mut app = PhonePage::new("call").app;
+        let talk = |app: &App| app.popup_call().and_then(|content| content.talk).map(|talk| (talk.held, talk.muted));
+        assert_eq!(talk(&app), Some((false, false)));
+        let call = app.state.call.as_mut().unwrap();
+        (call.phase, call.muted) = (CallPhase::Held, true);
+        assert_eq!(talk(&app), Some((true, true)));
+        app.popup_closed = true;
+        assert_eq!(app.popup_call(), None);
+        app.popup_closed = false;
+        // A call the user makes is watched in the main window, and no sample covers that.
+        app.state.call.as_mut().unwrap().incoming = false;
+        app.popup_preview = Some(Instant::now());
+        assert_eq!(app.popup_call(), None);
+        app.state.call = None;
+        assert!(app.popup_call().is_some());
+    }
+
+    #[test]
+    fn a_call_raises_the_window_only_without_the_popup() {
+        for (corner, raised) in [(Some(Corner::TopLeft), false), (None, true)] {
+            let mut page = PhonePage::new("phone");
+            page.app.popup_corner = corner;
+            page.app.page = super::Page::History;
+            let call = CallSnapshot { peer: "1001".into(), incoming: true, phase: CallPhase::Incoming, muted: false, codec: None };
+            let state = Snapshot { registered: true, call: Some(call), ..Snapshot::default() };
+            let (app, ctx) = (&mut page.app, page.ctx.clone());
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.on_state(state.clone(), ui.ctx()));
+            output.textures_delta.clear();
+            let commands = &output.viewport_output[&egui::ViewportId::ROOT].commands;
+            assert_eq!(commands.contains(&egui::ViewportCommand::Focus), raised);
+            assert_eq!(commands.contains(&egui::ViewportCommand::Minimized(false)), raised);
+            // Either way the taskbar points to it, and it shows the call when it is opened.
+            assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::RequestUserAttention(_))));
+            assert!(page.app.page == super::Page::Phone);
+        }
+    }
+
+    #[test]
+    fn clicks_in_the_popup_reach_the_call() {
+        let mut page = PhonePage::new("incoming");
+        for (choice, answers) in [(popup::Choice::Answer, true), (popup::Choice::Decline, false)] {
+            *page.app.popup_clicked.lock().unwrap() = Some(choice);
+            page.app.update_popup(&page.ctx);
+            let sent = page.commands.try_recv().expect("a command");
+            assert_eq!((matches!(sent, Command::Answer), matches!(sent, Command::Hangup)), (answers, !answers));
+            page.app.update_popup(&page.ctx);
+            assert!(page.commands.try_recv().is_err(), "a click counts once");
+        }
+        // During the call. The second click of a double click on "answer" does not mute, and
+        // one to decline comes too late to hang up.
+        let mut page = PhonePage::new("call");
+        for choice in [popup::Choice::Mute(true), popup::Choice::Decline, popup::Choice::Answer] {
+            *page.app.popup_clicked.lock().unwrap() = Some(choice);
+            page.app.update_popup(&page.ctx);
+            assert!(page.commands.try_recv().is_err(), "{choice:?}");
+        }
+        page.app.tracked.as_mut().unwrap().connected = Instant::now().checked_sub(Duration::from_secs(5));
+        *page.app.popup_clicked.lock().unwrap() = Some(popup::Choice::Mute(true));
+        page.app.update_popup(&page.ctx);
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Mute(true))));
+        *page.app.popup_clicked.lock().unwrap() = Some(popup::Choice::HangUp);
+        page.app.update_popup(&page.ctx);
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Hangup)));
+        // Closing leaves the call alone; the next one is shown again.
+        *page.app.popup_clicked.lock().unwrap() = Some(popup::Choice::Close);
+        page.app.update_popup(&page.ctx);
+        assert!(page.commands.try_recv().is_err() && page.app.popup_call().is_none());
+        let next = page.app.state.clone();
+        (page.app.tracked, page.app.state.call) = (None, None);
+        page.app.on_state(next, &page.ctx);
+        assert!(page.app.popup_call().is_some());
+    }
+
+    #[test]
+    fn typed_digits_go_to_the_number() {
+        let mut page = PhonePage::new("phone");
+        page.type_text("1");
+        page.type_text("002");
+        assert_eq!(page.app.dial, "1002");
+        assert!(page.shows("Max Beispiel"));
+        // With the focus in the field every digit still arrives once.
+        page.click("1002");
+        page.type_text("5");
+        assert_eq!(page.app.dial.len(), 5);
+        page.type_text("+");
+        assert_eq!(page.app.dial.matches('+').count(), 1);
+        // The other characters of a number work as well, letters do not.
+        let mut page = PhonePage::new("phone");
+        page.type_text("+49x*#");
+        assert_eq!(page.app.dial, "+49*#");
+        // During a call they are tones; there is none for a +.
+        let mut page = PhonePage::new("call");
+        page.type_text("+");
+        assert!(page.commands.try_recv().is_err());
+        page.type_text("7");
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Dtmf(digit)) if digit == "7"));
+        assert_eq!(page.app.dial, "");
     }
 
     #[test]
