@@ -1,8 +1,8 @@
 //! Shows calls on a presence light (Kuando Busylight) by telling the program that drives the
-//! light, "BusylightRust", what the softphone is doing.
+//! light, "RustyBusylight", what the softphone is doing.
 //!
-//! That program offers the named pipe `\\.\pipe\BusylightRust` on Windows and the socket
-//! `$XDG_RUNTIME_DIR/BusylightRust.sock` elsewhere. A client opens it for writing and sends
+//! That program offers the named pipe `\\.\pipe\RustyBusylight` on Windows and the socket
+//! `$XDG_RUNTIME_DIR/RustyBusylight.sock` elsewhere. A client opens it for writing and sends
 //! lines of text: `ringing`, `incall` or `idle`, and `name <text>` to say who it is.
 //! The state holds only as long as the connection is open, so the light goes back to idle by
 //! itself should this program end without saying so.
@@ -130,7 +130,7 @@ fn send<C: Write>(pipe: &mut Option<C>, connect: &impl Fn() -> Option<C>, light:
 /// run.
 #[cfg(windows)]
 fn connect() -> Option<std::fs::File> {
-    const PIPE: &str = r"\\.\pipe\BusylightRust";
+    const PIPE: &str = r"\\.\pipe\RustyBusylight";
     const ERROR_PIPE_BUSY: i32 = 231;
     for _ in 0..10 {
         match std::fs::OpenOptions::new().write(true).open(PIPE) {
@@ -147,7 +147,7 @@ fn connect() -> Option<std::fs::File> {
 #[cfg(unix)]
 fn connect() -> Option<std::os::unix::net::UnixStream> {
     let folder = std::env::var_os("XDG_RUNTIME_DIR").filter(|folder| !folder.is_empty())?;
-    let socket = std::os::unix::net::UnixStream::connect(std::path::Path::new(&folder).join("BusylightRust.sock")).ok()?;
+    let socket = std::os::unix::net::UnixStream::connect(std::path::Path::new(&folder).join("RustyBusylight.sock")).ok()?;
     // Should the other end stop reading, this gives up rather than wait for it.
     socket.set_write_timeout(Some(Duration::from_secs(1))).ok()?;
     Some(socket)

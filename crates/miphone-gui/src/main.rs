@@ -3105,7 +3105,7 @@ impl App {
         if ui.checkbox(&mut self.busylight_enabled, tr!("Anrufe am Busylight anzeigen", "Show calls on the Busylight")).changed() {
             self.persist();
         }
-        ui.label(egui::RichText::new(tr!("Meldet Klingeln und Gespräch an das Programm BusylightRust, wenn es läuft.", "Tells the program BusylightRust about ringing and calls, if it runs.")).weak().small());
+        ui.label(egui::RichText::new(tr!("Meldet Klingeln und Gespräch an das Programm RustyBusylight, wenn es läuft.", "Tells the program RustyBusylight about ringing and calls, if it runs.")).weak().small());
         ui.add_space(16.0);
         self.codec_settings(ui);
         ui.add_space(16.0);

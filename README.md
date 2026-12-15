@@ -33,8 +33,8 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
   shows ringing and the call in progress (standard USB HID telephony, no software of the
   maker needed). Off until switched on in the settings. Windows only so far.
 - **Presence light**: shows ringing and calls on a Kuando Busylight, by telling the program
-  that drives the light (BusylightRust, over its named pipe; on Linux over the socket
-  `$XDG_RUNTIME_DIR/BusylightRust.sock`). Off until switched on in the settings; does
+  that drives the light (RustyBusylight, over its named pipe; on Linux over the socket
+  `$XDG_RUNTIME_DIR/RustyBusylight.sock`). Off until switched on in the settings; does
   nothing if that program does not run.
 - **Noise suppression** for the microphone (RNNoise), to be switched off in the settings.
 - **Compressor** for what the other side says: evens out quiet and loud callers and softens peaks; off by default, to be switched on in the settings (`[audio] compressor = true` for the command line version).
