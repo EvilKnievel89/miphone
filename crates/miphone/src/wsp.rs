@@ -50,7 +50,7 @@ pub enum ServerEvent {
 pub type Watchlist = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// The server limits the number of presence subscriptions per client.
-const MAX_WATCHED: usize = 250;
+pub const MAX_WATCHED: usize = 250;
 
 /// Presence of a user as the server reports it; the status dot is drawn from this.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

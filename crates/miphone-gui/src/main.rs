@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod place;
+mod available;
 mod popup;
 mod statuses;
 mod theme;
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui_material_icons::icons::{
     ICON_ADD, ICON_ARROW_DOWNWARD, ICON_ARROW_UPWARD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_END, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_DELETE, ICON_EDIT, ICON_HISTORY,
-    ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
+    ICON_FILTER_ALT, ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::carddav;
@@ -912,6 +913,9 @@ struct App {
     save_offer: Option<String>,
     groups: Vec<ContactGroup>,
     contact_search: String,
+    /// Only the company contacts who are available are listed; this finds them.
+    only_available: bool,
+    available_scan: available::Scan,
     /// Index into `groups` of the group shown; `None` shows everyone.
     contact_group: Option<usize>,
     /// Presence of watched contacts by lower-case presence identity.
@@ -1137,7 +1141,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|incoming|history|settings|status|teams|offline|managestatus|editstatus|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=dial|call|incoming|history|settings|status|teams|offline|managestatus|editstatus|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1273,6 +1277,8 @@ impl App {
             save_offer: None,
             groups: Vec::new(),
             contact_search: String::new(),
+            only_available: false,
+            available_scan: Default::default(),
             contact_group: None,
             contact_presence: HashMap::new(),
             watchlist: Watchlist::default(),
@@ -1876,6 +1882,7 @@ impl App {
             "incoming" => self.state.call = Some(CallSnapshot { codec: None, ..call(CallPhase::Incoming) }),
             "history" => self.page = Page::History,
             "contacts" => self.page = Page::Contacts,
+            "available" => (self.page, self.only_available) = (Page::Contacts, true),
             "numbers" => {
                 self.page = Page::Contacts;
                 self.demo_number_menu = true;
@@ -2036,6 +2043,7 @@ impl App {
         self.groups.clear();
         self.contact_group = None;
         self.contact_search.clear();
+        (self.only_available, self.available_scan) = (false, Default::default());
         self.contact_form = None;
         self.save_offer = None;
         self.contact_tab = ContactTab::Company;
@@ -3328,11 +3336,21 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            // As high as the two buttons beside it.
+            // As high as the three buttons beside it.
             let button = egui::vec2(36.0, 28.0);
-            let width = ui.available_width() - 2.0 * (button.x + ui.spacing().item_spacing.x);
+            let width = ui.available_width() - 3.0 * (button.x + ui.spacing().item_spacing.x);
             let search = egui::TextEdit::singleline(&mut self.contact_search).hint_text(tr!("Name, Nummer, Abteilung ...", "Name, number, department ..."));
             ui.add(search.desired_width(width).min_size(egui::vec2(width, button.y)).align(egui::Align2::LEFT_CENTER));
+            // The user's own contacts have no status.
+            let company = self.contact_tab == ContactTab::Company;
+            let filter = ui
+                .add_enabled(company, egui::Button::selectable(self.only_available && company, icon_text(ICON_FILTER_ALT).size(18.0)).frame_when_inactive(true).min_size(button))
+                .on_hover_text(if self.only_available { tr!("Alle Kontakte anzeigen", "Show all contacts") } else { tr!("Nur verfügbare Kontakte anzeigen", "Show available contacts only") })
+                .on_disabled_hover_text(tr!("Nur für Kontakte der Firma", "For company contacts only"));
+            if filter.clicked() {
+                self.only_available = !self.only_available;
+                self.available_scan = Default::default();
+            }
             let refresh = ui.add_enabled(!self.directory_loading, egui::Button::new(icon_text(ICON_REFRESH).size(18.0)).min_size(button)).on_hover_text(tr!("Verzeichnis neu abgleichen", "Synchronise the directory again"));
             if refresh.clicked() {
                 if let Some(tx) = &self.refresh_directory {
@@ -3365,7 +3383,7 @@ impl App {
         let needle = self.contact_search.trim().to_lowercase();
         let list = if own { &self.own_contacts } else { &self.contacts };
         let members = self.contact_group.and_then(|i| self.groups.get(i)).map(|g| &g.members).filter(|_| !own);
-        let matching: Vec<usize> = list
+        let mut matching: Vec<usize> = list
             .iter()
             .enumerate()
             .filter(|(_, c)| members.is_none_or(|m| m.contains(&c.id)) && contact_matches(c, &needle))
@@ -3373,22 +3391,47 @@ impl App {
             .collect();
         // The phone book is not listed: only a search in all company contacts brings up its
         // entries, after those of the directory.
-        let searched = !own && members.is_none() && !needle.is_empty();
+        // They have no status either.
+        let only_available = self.only_available && !own;
+        let searched = !own && !only_available && members.is_none() && !needle.is_empty();
         let extra: Vec<usize> = self.phone_book.iter().enumerate().filter(|(_, c)| searched && contact_matches(c, &needle)).map(|(index, _)| index).collect();
+        // Only the presence of the contacts at the top of the list is asked for, or that of
+        // all of them to find those who are available.
+        let mut progress = None;
+        let wanted = if only_available {
+            let available = |id: &str| self.contact_presence.get(&id.to_lowercase()).is_some_and(|p| p.indicator() == Indicator::Available);
+            let now = ui.input(|i| i.time);
+            let all = matching.iter().filter_map(|i| list[*i].presence_id.clone()).collect();
+            let wanted = self.available_scan.watch(all, now, available).to_vec();
+            if let Some(rest) = self.available_scan.remaining(now) {
+                ui.ctx().request_repaint_after(Duration::from_secs_f64(rest.max(0.0)));
+            }
+            progress = self.available_scan.progress();
+            matching.retain(|i| list[*i].presence_id.as_deref().is_some_and(available));
+            Some(wanted)
+        } else {
+            (!matching.is_empty()).then(|| matching.iter().take(PRESENCE_WATCHED).filter_map(|i| list[*i].presence_id.clone()).collect())
+        };
+        // With many contacts it takes a few rounds, see `available::Scan`.
+        if let Some((checked, all)) = progress.filter(|(_, all)| *all > wsp::MAX_WATCHED) {
+            ui.label(egui::RichText::new(trf!("Status wird abgefragt ... {checked} von {all}", "Asking for the status ... {checked} of {all}")).weak().small());
+        }
+        let nobody = list.is_empty();
+        if let Some(wanted) = wanted {
+            self.watch(wanted);
+        }
         if matching.is_empty() && extra.is_empty() {
             ui.add_space(8.0);
-            ui.label(match (list.is_empty(), own, self.directory_loading) {
+            ui.label(match (nobody, own, self.directory_loading) {
                 (true, true, _) => tr!("Noch keine eigenen Kontakte. Mit dem Plus oben legst du einen an.", "No contacts of your own yet. The plus above creates one."),
                 (true, false, true) => tr!("Verzeichnis wird geladen ...", "Loading the directory ..."),
                 (true, false, false) => tr!("Das Verzeichnis ist leer.", "The directory is empty."),
+                (false, ..) if only_available && progress.is_some() => tr!("Status wird abgefragt ...", "Asking for the status ..."),
+                (false, ..) if only_available => tr!("Keine verfügbaren Kontakte.", "Nobody is available."),
                 (false, ..) => tr!("Keine Treffer.", "No matches."),
             });
             return;
         }
-        // Only the presence of the contacts at the top of the list is asked for.
-        let wanted = matching.iter().take(PRESENCE_WATCHED).filter_map(|i| list[*i].presence_id.clone()).collect();
-        self.watch(wanted);
-
         let teams = self.teams_manages_status();
         let list = if own { &self.own_contacts } else { &self.contacts };
         let mut dial = None;
@@ -4815,6 +4858,87 @@ mod tests {
             page.draw(0.05, held());
         }
         assert_eq!(page.app.dial, "1002", "held down");
+    }
+
+    #[test]
+    fn filters_the_contacts_who_are_available() {
+        let ctx = egui::Context::default();
+        let mut app = App::empty(&eframe::CreationContext::_new_kittest(ctx.clone()));
+        app.enter_demo("contacts");
+        let (tx, mut watch_changed) = mpsc::unbounded_channel();
+        app.watch_signal = Some(tx);
+        let mut time = 0.0;
+        let mut pointer = egui::Pos2::ZERO;
+        // Draws the page `seconds` later, after a click on this text if there is one.
+        let mut draw = |app: &mut App, seconds: f64, click: &str| {
+            let mut shown = Vec::new();
+            for step in 0..5 {
+                time += if step == 0 { seconds } else { 0.01 };
+                let button = |pressed| egui::Event::PointerButton { pos: pointer, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+                let events = match step {
+                    2 if !click.is_empty() => vec![egui::Event::PointerMoved(pointer), button(true)],
+                    3 if !click.is_empty() => vec![button(false)],
+                    _ => vec![],
+                };
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 590.0));
+                let input = egui::RawInput { screen_rect: Some(screen), time: Some(time), events, focused: true, ..Default::default() };
+                let mut output = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.contacts_page(ui));
+                });
+                output.textures_delta.clear();
+                shown = texts(&output);
+                if step == 1 && !click.is_empty() {
+                    pointer = shown.iter().find(|(text, _)| text == click).unwrap_or_else(|| panic!("{click:?} is not shown")).1;
+                }
+            }
+            shown.into_iter().map(|(text, _)| text).collect::<Vec<_>>()
+        };
+        let has = |shown: &[String], text: &str| shown.iter().any(|t| t == text);
+
+        let all = draw(&mut app, 0.1, "");
+        assert!(has(&all, "Erika Muster") && has(&all, "Max Beispiel") && has(&all, "Jonas Weber"));
+        // One is in a call, one is away, of one nothing is known.
+        let filtered = draw(&mut app, 0.1, ICON_FILTER_ALT.codepoint);
+        assert!(app.only_available && has(&filtered, "Erika Muster"));
+        assert!(!has(&filtered, "Max Beispiel") && !has(&filtered, "Anna Schmidt") && !has(&filtered, "Jonas Weber"));
+        assert_eq!(app.watchlist.lock().unwrap().len(), 4, "the hidden ones are watched too");
+        // The list follows the status.
+        let idle = app.contact_presence["c1@demo"].clone();
+        app.contact_presence.insert("c4@demo".into(), idle.clone());
+        app.contact_presence.remove("c1@demo");
+        let filtered = draw(&mut app, 0.1, "");
+        assert!(has(&filtered, "Jonas Weber") && !has(&filtered, "Erika Muster"));
+        // The search narrows it down further.
+        app.contact_search = "erika".into();
+        assert!(has(&draw(&mut app, 0.1, ""), tr!("Status wird abgefragt ...", "Asking for the status ...")));
+        assert!(has(&draw(&mut app, 3.0, ""), tr!("Keine verfügbaren Kontakte.", "Nobody is available.")));
+        app.contact_search.clear();
+        // The user's own contacts are not filtered, and the button does nothing there.
+        let own = draw(&mut app, 0.1, tr!("Eigene", "Own"));
+        assert!(has(&own, "Petra Klein"));
+        assert!(has(&draw(&mut app, 0.1, ICON_FILTER_ALT.codepoint), "Petra Klein") && app.only_available);
+        draw(&mut app, 0.1, tr!("Firma", "Company"));
+        assert!(has(&draw(&mut app, 0.1, ICON_FILTER_ALT.codepoint), "Max Beispiel") && !app.only_available, "off again");
+
+        // Of a large directory the server is asked part by part; the last one is found as well.
+        let people = (0..1000).map(|i| Contact { id: format!("p{i}"), presence_id: Some(format!("P{i}@demo")), ..contact(&format!("Person{i:04}"), "", "1") });
+        app.set_contacts(people.collect());
+        app.contact_presence.clear();
+        while watch_changed.try_recv().is_ok() {}
+        let mut filtered = draw(&mut app, 0.1, ICON_FILTER_ALT.codepoint);
+        assert!(has(&filtered, &trf!("Status wird abgefragt ... {} von {}", "Asking for the status ... {} of {}", 0, 1000)));
+        for _ in 0..5 {
+            // What the server answers: two of them are there.
+            if watch_changed.try_recv().is_ok() {
+                for id in app.watchlist.lock().unwrap().iter().map(|id| id.to_lowercase()) {
+                    let there = id == "p3@demo" || id == "p999@demo";
+                    app.contact_presence.insert(id, if there { idle.clone() } else { Presence::default() });
+                }
+            }
+            filtered = draw(&mut app, 2.0, "");
+        }
+        assert!(has(&filtered, "Person0003") && has(&filtered, "Person0999") && !has(&filtered, "Person0004"));
+        assert_eq!(app.available_scan.progress(), None);
     }
 
     #[test]
