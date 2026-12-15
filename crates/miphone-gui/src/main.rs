@@ -2810,14 +2810,16 @@ impl App {
 
             // Digits typed on the keyboard act like the keys below, wherever the focus is. With the
             // focus in the field the field takes the text itself; the keys still show the press.
+            // There is no tone for a +, so during a call only the field takes it.
             let now = ui.input(|i| i.time);
+            let plus = !in_call || field.has_focus();
             let (typed, backspace, enter) = ui.input(|i| {
                 let typed: Vec<char> = i
                     .events
                     .iter()
                     .filter_map(|e| if let egui::Event::Text(t) = e { Some(t.chars()) } else { None })
                     .flatten()
-                    .filter(|c| c.is_ascii_digit() || matches!(c, '*' | '#'))
+                    .filter(|c| c.is_ascii_digit() || matches!(c, '*' | '#') || (*c == '+' && plus))
                     .collect();
                 (typed, i.key_pressed(egui::Key::Backspace), i.key_pressed(egui::Key::Enter))
             });
@@ -2857,7 +2859,7 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.add_space(((ui.available_width() - PAD_WIDTH) / 2.0).max(0.0));
                     for (digit, letters) in row {
-                        let lit = self.typed_keys.iter().any(|(c, _)| *c == digit);
+                        let lit = self.typed_keys.iter().any(|(c, _)| *c == digit || (*c == '+' && digit == '0'));
                         let name = digit.to_string();
                         let button = Tile { sign: Sign::Digit(digit), caption: letters, name: &name, lit, fill: None }.show(ui, key);
                         if digit == '0' && !in_call {
@@ -4324,8 +4326,16 @@ mod tests {
         page.click("1002");
         page.type_text("5");
         assert_eq!(page.app.dial.len(), 5);
-        // During a call they are tones.
+        page.type_text("+");
+        assert_eq!(page.app.dial.matches('+').count(), 1);
+        // The other characters of a number work as well, letters do not.
+        let mut page = PhonePage::new("phone");
+        page.type_text("+49x*#");
+        assert_eq!(page.app.dial, "+49*#");
+        // During a call they are tones; there is none for a +.
         let mut page = PhonePage::new("call");
+        page.type_text("+");
+        assert!(page.commands.try_recv().is_err());
         page.type_text("7");
         assert!(matches!(page.commands.try_recv(), Ok(Command::Dtmf(digit)) if digit == "7"));
         assert_eq!(page.app.dial, "");
