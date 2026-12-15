@@ -159,7 +159,7 @@ async fn main() -> Result<()> {
     audio.lock().unwrap().compressor = config.audio.compressor;
     loop {
         match ua::run(&cfg, &password, verbose, Some(audio.clone()), &events, &mut rx).await {
-            Ok(()) => return Ok(()),
+            Ok(_) => return Ok(()),
             Err(e) => {
                 eprintln!("{}", trf!("Verbindung verloren: {e:#}. Neuer Versuch in 5 s.", "Connection lost: {e:#}. Next attempt in 5 s."));
                 tokio::time::sleep(std::time::Duration::from_secs(5)).await;

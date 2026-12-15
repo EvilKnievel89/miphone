@@ -82,7 +82,21 @@ pub enum Command {
     /// New audio codecs by name, in the order of the offer; they apply from the next offer
     /// or answer on. Names we do not implement are dropped, an empty list is ignored.
     SetCodecs(Vec<String>),
+    /// Signs off at the telephone system, to connect again later.
+    Disconnect,
+    /// Ends a disconnection. For whoever runs the user agent; while it runs, it does nothing.
+    Connect,
     Quit,
+}
+
+/// Why the user agent signed off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Quit,
+    /// The user disconnected the phone.
+    Disconnected,
+    /// The server ended the login, as it does when another client signs in.
+    Evicted,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -235,7 +249,7 @@ struct Ua<'a, S> {
     was_connected: bool,
 }
 
-/// Runs one connection until the user quits (`Ok`) or the connection fails (`Err`).
+/// Runs one connection until the softphone signs off (`Ok`) or the connection fails (`Err`).
 pub async fn run(
     cfg: &SipConfig,
     password: &str,
@@ -243,7 +257,7 @@ pub async fn run(
     audio: Option<AudioSettings>,
     events: &mpsc::UnboundedSender<Event>,
     cmds: &mut mpsc::Receiver<Command>,
-) -> Result<()> {
+) -> Result<End> {
     let (host, port) = cfg.connect_to();
     // Port 0: DNS names the servers; they are tried in its order until one answers.
     let servers = if port == 0 { crate::dns::sip_tls_servers(host).await } else { vec![(host.to_string(), port)] };
@@ -302,7 +316,7 @@ pub async fn run_stream<S>(
     audio: Option<AudioSettings>,
     events: &mpsc::UnboundedSender<Event>,
     cmds: &mut mpsc::Receiver<Command>,
-) -> Result<()>
+) -> Result<End>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -376,17 +390,17 @@ where
                         ua.shutdown(&mut net_rx).await;
                         ua.registered = false;
                         ua.publish();
-                        return Ok(());
+                        return Ok(End::Evicted);
                     }
                 }
                 None => return Err(anyhow!(tr!("Server hat die Verbindung geschlossen", "The server closed the connection"))),
             },
             c = cmds.recv() => match c {
-                Some(Command::Quit) | None => {
+                Some(Command::Quit | Command::Disconnect) | None => {
                     ua.shutdown(&mut net_rx).await;
                     ua.registered = false;
                     ua.publish();
-                    return Ok(());
+                    return Ok(if matches!(c, Some(Command::Disconnect)) { End::Disconnected } else { End::Quit });
                 }
                 Some(c) => ua.on_command(c).await?,
             },
@@ -1200,7 +1214,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 }
                 Ok(())
             }
-            Command::Quit => Ok(()),
+            Command::Connect | Command::Disconnect | Command::Quit => Ok(()),
         }
     }
 
@@ -1568,11 +1582,11 @@ aastra_id = 'type=\"32\" model=\"02\" version=\"10.3.8.0\" mac=\"001122334455\"'
         toml::from_str::<crate::config::Config>(&text).unwrap().sip
     }
 
-    fn start() -> (Server, mpsc::Sender<Command>, JoinHandle<Result<()>>) {
+    fn start() -> (Server, mpsc::Sender<Command>, JoinHandle<Result<End>>) {
         start_with("[\"PCMA\", \"PCMU\"]")
     }
 
-    fn start_with(codecs: &'static str) -> (Server, mpsc::Sender<Command>, JoinHandle<Result<()>>) {
+    fn start_with(codecs: &'static str) -> (Server, mpsc::Sender<Command>, JoinHandle<Result<End>>) {
         let (client, server) = tokio::io::duplex(65536);
         let (tx, mut rx) = mpsc::channel(8);
         let handle = tokio::spawn(async move {
@@ -1656,7 +1670,7 @@ aastra_id = 'type=\"32\" model=\"02\" version=\"10.3.8.0\" mac=\"001122334455\"'
         sub
     }
 
-    async fn quit(server: &mut Server, tx: mpsc::Sender<Command>, handle: JoinHandle<Result<()>>) {
+    async fn quit(server: &mut Server, tx: mpsc::Sender<Command>, handle: JoinHandle<Result<End>>) {
         tx.send(Command::Quit).await.unwrap();
         sign_off(server).await;
         timeout(Duration::from_secs(5), handle).await.expect("UA did not stop").unwrap().unwrap();
@@ -1705,7 +1719,16 @@ aastra_id = 'type=\"32\" model=\"02\" version=\"10.3.8.0\" mac=\"001122334455\"'
         server.send(&hotdesk_notify(&sub, "4", false)).await;
         assert_eq!(server.recv().await.status(), Some(200));
         sign_off(&mut server).await;
-        timeout(Duration::from_secs(5), handle).await.expect("UA did not stop").unwrap().unwrap();
+        assert_eq!(timeout(Duration::from_secs(5), handle).await.expect("UA did not stop").unwrap().unwrap(), End::Evicted);
+    }
+
+    #[tokio::test]
+    async fn signs_off_when_the_user_disconnects() {
+        let (mut server, tx, handle) = start();
+        register(&mut server).await;
+        tx.send(Command::Disconnect).await.unwrap();
+        sign_off(&mut server).await;
+        assert_eq!(timeout(Duration::from_secs(5), handle).await.expect("UA did not stop").unwrap().unwrap(), End::Disconnected);
     }
 
     #[tokio::test]

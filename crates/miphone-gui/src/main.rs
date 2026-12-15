@@ -32,7 +32,7 @@ use miphone::micollab::{self, Contact, Status};
 use miphone::provision;
 use miphone::ringtone::{self, Ringer, Tone};
 use miphone::store::{AddressBook, CallRecord, DirectoryCache, Settings, Store, WindowPlace};
-use miphone::ua::{self, CallPhase, CallSnapshot, Command, Event, Snapshot};
+use miphone::ua::{self, CallPhase, CallSnapshot, Command, End, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
@@ -168,6 +168,8 @@ enum Backend {
     Ua(Event),
     /// The connection dropped; a new attempt follows.
     ConnectionLost(String),
+    /// The softphone signed off and waits for the user to connect it again.
+    Offline(End),
     Statuses(Vec<Status>),
     CurrentStatus(Status),
     /// Whether the server takes the user's status from Microsoft Teams.
@@ -469,20 +471,43 @@ async fn session(
             forward.send(Backend::Ua(event));
         }
     });
+    // Signed off, by the user or by the server, until the user connects again.
+    let mut offline = false;
+    let go_offline = |end: End| {
+        // Through the channel of the user agent, so that it comes after what that had to say.
+        let _ = events.send(Event::Log(offline_text(end).into()));
+        notify.send(Backend::Offline(end));
+    };
     loop {
         // The codecs as chosen now: a change while connected reaches the running user agent
         // as a command, but one made while reconnecting would be lost otherwise. Without a
         // choice of the user, those of the profile apply, else the program's default.
         cfg.codecs = codecs.lock().unwrap().clone().or_else(|| profile.account.codecs.clone()).unwrap_or_else(AudioCodec::default_names);
-        let quit = match ua::run(&cfg,&profile.account.password, VERBOSE, Some(audio.clone()), &events, &mut cmds).await {
-            Ok(()) => true,
-            Err(e) => {
-                let via = if profile.teleworker { tr!("Teleworker", "teleworker") } else { tr!("Telefonanlage", "PBX") };
-                notify.send(Backend::ConnectionLost(trf!("Verbindung verloren ({via}): {e:#}", "Connection lost ({via}): {e:#}")));
-                // Wait before reconnecting, but leave at once if the user logs out meanwhile.
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => false,
-                    cmd = cmds.recv() => matches!(cmd, None | Some(Command::Quit)),
+        let quit = if offline {
+            let connect = connect_again(&mut cmds).await;
+            offline = !connect; // also after changing to the other account
+            !connect
+        } else {
+            match ua::run(&cfg, &profile.account.password, VERBOSE, Some(audio.clone()), &events, &mut cmds).await {
+                Ok(End::Quit) => true,
+                Ok(end) => {
+                    offline = true;
+                    go_offline(end);
+                    false
+                }
+                Err(e) => {
+                    let via = if profile.teleworker { tr!("Teleworker", "teleworker") } else { tr!("Telefonanlage", "PBX") };
+                    notify.send(Backend::ConnectionLost(trf!("Verbindung verloren ({via}): {e:#}", "Connection lost ({via}): {e:#}")));
+                    // Wait before reconnecting, but leave at once if the user logs out meanwhile.
+                    let cmd = tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(5)) => Some(Command::Connect),
+                        cmd = cmds.recv() => cmd,
+                    };
+                    if matches!(cmd, Some(Command::Disconnect)) {
+                        offline = true;
+                        go_offline(End::Disconnected);
+                    }
+                    matches!(cmd, None | Some(Command::Quit))
                 }
             }
         };
@@ -495,6 +520,25 @@ async fn session(
             cfg.use_account(&profile.account);
             notify.send(Backend::AccountSwitched { teleworker: profile.teleworker, codecs: profile.account.codecs.clone() });
         }
+    }
+}
+
+/// Waits while the phone is disconnected. False if the user quits instead of connecting.
+async fn connect_again(cmds: &mut mpsc::Receiver<Command>) -> bool {
+    loop {
+        match cmds.recv().await {
+            Some(Command::Connect) => return true,
+            Some(Command::Quit) | None => return false,
+            Some(_) => {} // nothing else can be done without a connection
+        }
+    }
+}
+
+/// What the user is told while the phone is disconnected.
+fn offline_text(end: End) -> &'static str {
+    match end {
+        End::Evicted => tr!("Das Telefon wurde vom Server getrennt, vermutlich durch die Anmeldung eines anderen Clients.", "The server disconnected the phone, probably because another client signed in."),
+        End::Disconnected | End::Quit => tr!("Das Telefon ist getrennt.", "The phone is disconnected."),
     }
 }
 
@@ -766,6 +810,8 @@ struct App {
     /// off. Until then a notice is shown instead of a window that seems to hang.
     closing: Option<Instant>,
     signed_off: Option<Instant>,
+    /// The phone is disconnected until the user connects it again, and why.
+    offline: Option<End>,
     inputs: Vec<String>,
     outputs: Vec<String>,
     /// Encrypted storage; `None` if it could not be opened (then nothing is saved) or after
@@ -1062,7 +1108,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|incoming|history|settings|status|teams|managestatus|editstatus|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=dial|call|incoming|history|settings|status|teams|offline|managestatus|editstatus|contacts|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1150,6 +1196,7 @@ impl App {
             demo: false,
             closing: None,
             signed_off: None,
+            offline: None,
             inputs: Vec::new(),
             outputs: Vec::new(),
             store: None,
@@ -1835,6 +1882,13 @@ impl App {
                 }
             }
             "status" => self.demo_status_menu = true,
+            "offline" => {
+                self.demo_status_menu = true;
+                self.state.registered = false;
+                self.offline = Some(End::Evicted);
+                self.status_from_teams = Some(true);
+                self.status_line = offline_text(End::Evicted).into();
+            }
             "teams" => {
                 self.demo_status_menu = true;
                 self.status_from_teams = Some(true);
@@ -1938,6 +1992,7 @@ impl App {
         self.commands = None;
         self.status_choice = None;
         self.status_requests = None;
+        self.offline = None;
         (self.status_window, self.status_page) = (false, Default::default());
         self.statuses.clear();
         self.current_status = None;
@@ -2477,9 +2532,10 @@ impl App {
                 Backend::AccountSwitched { teleworker, codecs } => {
                     self.take_profile_codecs(codecs);
                     self.teleworker = teleworker;
-                    self.status_line = Self::connecting_text(teleworker).into();
+                    self.status_line = self.offline.map_or(Self::connecting_text(teleworker), offline_text).into();
                     self.on_state(Snapshot::default(), ctx);
                 }
+                Backend::Offline(end) => self.offline = Some(end),
                 Backend::ConnectionLost(text) => {
                     self.status_line = text;
                     self.on_state(Snapshot::default(), ctx);
@@ -2614,6 +2670,18 @@ impl App {
         }
     }
 
+    /// Signs the phone off at the telephone system, or in again. The connection to MiCollab
+    /// stays, with contacts and statuses.
+    fn toggle_connection(&mut self) {
+        if self.offline.take().is_some() {
+            self.send(Command::Connect);
+            self.status_line = Self::connecting_text(self.teleworker).into();
+        } else {
+            self.send(Command::Disconnect);
+            self.status_line = tr!("Trenne das Telefon ...", "Disconnecting the phone ...").into();
+        }
+    }
+
     /// Whether the status is managed in Microsoft Teams and cannot be chosen here.
     fn teams_manages_status(&self) -> bool {
         self.status_from_teams.unwrap_or_else(|| self.current_status.as_ref().is_some_and(|s| s.from_teams))
@@ -2650,16 +2718,35 @@ impl App {
         let response = response.on_hover_text(hover).on_hover_cursor(egui::CursorIcon::PointingHand);
 
         let mut chosen = None;
+        let mut toggle = false;
         let mut menu = egui::Popup::menu(&response);
         if self.demo_status_menu {
             menu = menu.open(true);
         }
         menu.show(|ui| {
-            ui.set_min_width(170.0);
-            ui.label(theme::bold(&name));
+            ui.set_width(240.0);
+            ui.horizontal(|ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (label, hint) = match self.offline {
+                        Some(_) => (tr!("Verbinden", "Connect"), tr!("Das Telefon hier wieder anmelden. Ein anderer Client wird dabei möglicherweise getrennt.", "Sign the phone in here again. Another client may be disconnected by this.")),
+                        None => (tr!("Trennen", "Disconnect"), tr!("Das Telefon hier abmelden, z. B. um einen anderen Client zu verwenden. miphone bleibt geöffnet.", "Sign the phone off here, e.g. to use another client. miphone stays open.")),
+                    };
+                    // A menu draws its buttons without a frame; this one is no entry of the menu.
+                    let button = match self.offline {
+                        Some(_) => egui::Button::new(egui::RichText::new(label).color(egui::Color32::WHITE)).fill(theme::CONFIRM),
+                        None => egui::Button::new(label).fill(palette.surface).stroke(egui::Stroke::new(1.0, palette.control)),
+                    };
+                    let button = ui.add_enabled(self.state.call.is_none(), button);
+                    toggle = button.on_hover_text(hint).on_disabled_hover_text(tr!("Während eines Anrufs nicht möglich", "Not possible during a call")).clicked();
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| ui.add(egui::Label::new(theme::bold(&name)).truncate()));
+                });
+            });
             ui.separator();
+            if let Some(end) = self.offline {
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| ui.label(offline_text(end)));
+                ui.separator();
+            }
             if teams {
-                ui.set_max_width(230.0);
                 // A menu would stretch the lines to its full width.
                 ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                     ui.label(tr!(
@@ -2682,6 +2769,9 @@ impl App {
                 }
             }
         });
+        if toggle {
+            self.toggle_connection();
+        }
         if let Some(status) = chosen {
             if let Some(tx) = &self.status_choice {
                 let _ = tx.try_send(status.id.clone());
@@ -4311,6 +4401,8 @@ mod tests {
         /// The texts of the last picture and where they are.
         texts: Vec<(String, egui::Pos2)>,
         commands: mpsc::Receiver<Command>,
+        /// The user's name with its menu is drawn above the page.
+        header: bool,
     }
 
     impl PhonePage {
@@ -4321,7 +4413,7 @@ mod tests {
             app.enter_demo(variant);
             let (tx, commands) = mpsc::channel(16);
             app.commands = Some(tx);
-            let mut page = PhonePage { app, ctx, time: 0.0, pointer: egui::pos2(5.0, 5.0), texts: Vec::new(), commands };
+            let mut page = PhonePage { app, ctx, time: 0.0, pointer: egui::pos2(5.0, 5.0), texts: Vec::new(), commands, header: false };
             page.draw(0.1, vec![]);
             page.draw(0.1, vec![]);
             page
@@ -4331,8 +4423,11 @@ mod tests {
             self.time += seconds;
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 590.0));
             let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, focused: true, ..Default::default() };
-            let app = &mut self.app;
+            let (app, header) = (&mut self.app, self.header);
             let mut output = self.ctx.run_ui(input, |ui| {
+                if header {
+                    app.own_status(ui, 200.0);
+                }
                 egui::CentralPanel::default().show(ui, |ui| app.phone_page(ui));
             });
             output.textures_delta.clear(); // nothing is drawn for real
@@ -4414,6 +4509,47 @@ mod tests {
         page.click("Max Beispiel");
         assert_eq!(page.app.dial, "1002");
         assert!(page.commands.try_recv().is_err() && !page.shows("Max Beispiel"));
+    }
+
+    #[test]
+    fn disconnects_and_connects_the_phone() {
+        let mut page = PhonePage::new("status");
+        page.header = true;
+        for _ in 0..3 {
+            page.draw(0.1, vec![]);
+        }
+        page.click("Trennen");
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Disconnect)));
+        assert!(page.app.offline.is_none(), "not before the server was told");
+        page.app.state.registered = false;
+        page.app.offline = Some(End::Evicted);
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        assert!(page.shows(offline_text(End::Evicted)) && !page.shows("Trennen"));
+        page.click("Verbinden");
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Connect)));
+        assert!(page.app.offline.is_none());
+        // Not during a call, which would end.
+        let mut page = PhonePage::new("call");
+        (page.header, page.app.demo_status_menu) = (true, true);
+        for _ in 0..3 {
+            page.draw(0.1, vec![]);
+        }
+        page.click("Trennen");
+        assert!(page.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn waits_until_the_user_connects_again() {
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let (tx, mut rx) = mpsc::channel(8);
+        for command in [Command::Disconnect, Command::Hangup, Command::Connect, Command::Mute(true), Command::Quit] {
+            tx.try_send(command).unwrap();
+        }
+        assert!(runtime.block_on(connect_again(&mut rx)));
+        assert!(!runtime.block_on(connect_again(&mut rx)), "the user quits");
+        drop(tx);
+        assert!(!runtime.block_on(connect_again(&mut rx)));
     }
 
     #[test]
