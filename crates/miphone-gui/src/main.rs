@@ -2811,8 +2811,7 @@ impl App {
 
         egui::Panel::top("header").exact_size(44.0).frame(chrome.inner_margin(egui::Margin::symmetric(14, 0))).show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                // "DW" is the usual short form of "Durchwahl", the extension.
-                let number = format!("{} {}", tr!("DW", "Ext"), self.number.as_deref().unwrap_or("–"));
+                let number = self.number.as_deref().unwrap_or("–");
                 ui.label(egui::RichText::new(number).monospace().size(12.0).color(palette.soft)).on_hover_text(tr!("Nebenstelle", "Extension"));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     let width = ui.available_width();
