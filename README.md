@@ -27,6 +27,7 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Hot desking**: follows the server's hot desk login and logout.
 - **Presence**: shows and sets the own status, shows the status of contacts.
 - **Phone book**: the corporate directory and the user's contact groups, with search.
+  While a number is dialled, the contacts it fits are offered.
 - **Ringtone**: two built-in tones or a sound file of your own, on one or several output
   devices, with its own volume.
 - **Headset buttons**: answer, hang up and mute with the buttons of a USB headset, which
@@ -108,9 +109,9 @@ book is downloaded at every start and kept encrypted for the next one. Their con
 not listed; a search in the company contacts finds them, and they give callers their names.
 
 `miphone-gui --demo` opens the window with sample data and without any network
-connection, which is useful when working on the layout. Variants: `--demo=call`,
+connection, which is useful when working on the layout. Variants: `--demo=dial`, `call`,
 `incoming`, `history`, `settings`, `status`, `update`, `contacts`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
-`login`, `reset`.
+`login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses.
 
 ## Using the command line version
 
@@ -145,5 +146,6 @@ MIT, see `LICENSE`.
 
 ## Third-party material
 
-The window uses the Open Sans typeface, licensed under the SIL Open Font License 1.1 (see
-`crates/miphone-gui/assets/fonts/OFL.txt`).
+The window uses the typefaces Inter and JetBrains Mono, licensed under the SIL Open Font
+License 1.1 (see `Inter-OFL.txt` and `JetBrainsMono-OFL.txt` in
+`crates/miphone-gui/assets/fonts`).
