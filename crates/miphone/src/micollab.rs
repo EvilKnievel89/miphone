@@ -24,6 +24,8 @@ pub struct Status {
     pub available_for_calls: bool,
     /// The status mirrors one of Microsoft Teams; the server sets it, not the user.
     pub from_teams: bool,
+    /// The user's personal message; only up to date in the current status.
+    pub message: Option<String>,
 }
 
 impl Status {
@@ -38,8 +40,27 @@ impl Status {
             // Without the field we cannot tell; do not claim "do not disturb".
             _ => true,
         };
-        Some(Status { id, name, im_status: v.get("imStatus").and_then(Value::as_str).unwrap_or("").to_string(), available_for_calls, from_teams: v.get("msTeamsStatus").and_then(Value::as_bool) == Some(true) })
+        Some(Status { id, name, im_status: v.get("imStatus").and_then(Value::as_str).unwrap_or("").to_string(), available_for_calls, from_teams: v.get("msTeamsStatus").and_then(Value::as_bool) == Some(true), message: v.get("imInlineText").and_then(Value::as_str).map(one_line) })
     }
+}
+
+/// A personal message without line breaks and the space around it.
+pub fn one_line(text: &str) -> String {
+    text.replace("\r\n", " ").replace(char::is_control, " ").trim().to_string()
+}
+
+/// JSON in ASCII only, as the MiCollab client sends it: the request does not name its
+/// character set, and the server is not to guess.
+fn ascii_json(value: &Value) -> String {
+    let mut out = String::new();
+    for c in value.to_string().chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            out.extend(c.encode_utf16(&mut [0; 2]).iter().map(|unit| format!("\\u{unit:04x}")));
+        }
+    }
+    out
 }
 
 /// The name of a status that comes from Teams in the user's language. The server sends these
@@ -236,7 +257,7 @@ impl Client {
             .post(&self.url)
             .basic_auth(&self.user, Some(&self.password))
             .header("Content-type", "application/json")
-            .body(body.to_string())
+            .body(ascii_json(&body))
             .send()
             .await
             .with_context(|| trf!("{name}: keine Verbindung zum MiCollab-Server", "{name}: no connection to the MiCollab server"))?;
@@ -301,6 +322,12 @@ impl Client {
 
     pub async fn set_status(&self, id: &Value) -> Result<()> {
         self.rpc("SetCurrentStatusId", json!({ "statusId": id })).await.map(|_| ())
+    }
+
+    /// Sets the user's personal message, which others see in their contact lists. An empty
+    /// text deletes it. It can be changed even if the status comes from Teams.
+    pub async fn set_message(&self, text: &str) -> Result<()> {
+        self.rpc("SetCurrentStatusIMInlineText", json!({ "imInlineText": text })).await.map(|_| ())
     }
 
     /// The picture of a contact, as the file the server has. `None` if there is none.
@@ -448,6 +475,22 @@ mod tests {
         let single = parse_answer("GetStatuses", 200, r#"{"result":{"status":{"id":1,"name":"Im Büro"}}}"#).unwrap();
         assert_eq!(parse_statuses(&single).len(), 1);
         assert!(parse_statuses(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn reads_the_personal_message() {
+        let message = |v: Value| Status::parse(&v).unwrap().message;
+        assert_eq!(message(json!({"id":1,"name":"Im Büro","imInlineText":" Bis 12 Uhr\r\nim Termin\n"})).as_deref(), Some("Bis 12 Uhr im Termin"));
+        assert_eq!(message(json!({"id":1,"name":"Im Büro","imInlineText":""})).as_deref(), Some(""));
+        assert_eq!(message(json!({"id":1,"name":"Im Büro"})), None);
+    }
+
+    #[test]
+    fn sends_ascii_only() {
+        let value = json!({"imInlineText":"Grüße \"😀\" \\ €"});
+        let text = ascii_json(&value);
+        assert_eq!(text, r#"{"imInlineText":"Gr\u00fc\u00dfe \"\ud83d\ude00\" \\ \u20ac"}"#);
+        assert_eq!(serde_json::from_str::<Value>(&text).unwrap(), value);
     }
 
     #[test]

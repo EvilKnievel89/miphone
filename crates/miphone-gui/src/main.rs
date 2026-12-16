@@ -7,6 +7,7 @@
 
 mod place;
 mod available;
+mod message;
 mod numbers;
 mod pictures;
 mod popup;
@@ -195,6 +196,8 @@ enum Backend {
     StatusSettings(statuses::Reply),
     OwnNumbers(numbers::Reply),
     StatusError(String),
+    /// The server did not take the user's personal message.
+    MessageError(String),
     /// The server's event channel is up; status changes now arrive at once.
     EventChannel,
     Presence(Presence),
@@ -246,8 +249,8 @@ struct ContactGroup {
 
 /// The window's connections into the background tasks that talk to the MiCollab server.
 struct ServerLinks {
-    /// Status ids the user picked.
-    choices: mpsc::Receiver<serde_json::Value>,
+    /// Changes of the user's own status.
+    choices: mpsc::Receiver<OwnChange>,
     /// Where calls go in the statuses, asked for or changed by the user.
     status_settings: mpsc::Receiver<statuses::Request>,
     /// The user's numbers, asked for or changed by the user.
@@ -262,6 +265,14 @@ struct ServerLinks {
     refresh_directory: mpsc::Receiver<()>,
     /// Contacts whose picture is to be loaded, with the link to it.
     pictures: mpsc::UnboundedReceiver<(String, String)>,
+}
+
+/// What the user changes about their own status.
+enum OwnChange {
+    /// Another status, by its id.
+    Status(serde_json::Value),
+    /// The personal message; empty to delete it.
+    Message(String),
 }
 
 /// Sends a message to the window and wakes it up.
@@ -396,7 +407,7 @@ async fn presence(
     password: String,
     client: Arc<micollab::Client>,
     notify: Notifier,
-    mut choices: mpsc::Receiver<serde_json::Value>,
+    mut choices: mpsc::Receiver<OwnChange>,
     watchlist: Watchlist,
     watch_changed: mpsc::UnboundedReceiver<()>,
 ) {
@@ -457,9 +468,15 @@ async fn presence(
                 None => {}
             },
             choice = choices.recv() => match choice {
-                Some(id) => {
+                Some(OwnChange::Status(id)) => {
                     if let Err(e) = client.set_status(&id).await {
                         notify.send(Backend::StatusError(format!("{e:#}")));
+                    }
+                }
+                // Read again afterwards like the status, so the window shows what the server has.
+                Some(OwnChange::Message(text)) => {
+                    if let Err(e) = client.set_message(&text).await {
+                        notify.send(Backend::MessageError(format!("{e:#}")));
                     }
                 }
                 None => return,
@@ -811,7 +828,8 @@ struct App {
     status_from_teams: Option<bool>,
     /// Our presence as the server sees it; `None` until the event channel delivered it.
     presence: Option<Presence>,
-    status_choice: Option<mpsc::Sender<serde_json::Value>>,
+    own_message: message::OwnMessage,
+    status_choice: Option<mpsc::Sender<OwnChange>>,
     status_requests: Option<mpsc::Sender<statuses::Request>>,
     /// The window in which the statuses are managed.
     status_window: bool,
@@ -1254,6 +1272,7 @@ impl App {
             current_status: None,
             status_from_teams: None,
             presence: None,
+            own_message: Default::default(),
             status_choice: None,
             status_requests: None,
             status_window: false,
@@ -1930,9 +1949,10 @@ impl App {
             started: now - chrono::Duration::minutes(minutes),
             duration: answered.then(|| Duration::from_secs(secs)),
         };
-        let status = |id: i64, name: &str, im: &str, calls| Status { id: id.into(), name: name.into(), im_status: im.into(), available_for_calls: calls, from_teams: false };
+        let status = |id: i64, name: &str, im: &str, calls| Status { id: id.into(), name: name.into(), im_status: im.into(), available_for_calls: calls, from_teams: false, message: None };
         self.statuses = vec![status(1, "Im Büro", "Idle", true), status(2, "Mobil", "Away", true), status(3, "Nicht stören", "Away", false)];
         self.current_status = self.statuses.first().cloned();
+        self.own_message.on_server(Some(if variant == "message" { String::new() } else { "Bis 12 Uhr im Termin".into() }));
         let person = |id: &str, first: &str, last: &str, dept: &str, numbers: &[&str]| Contact {
             id: id.into(),
             first_name: first.into(),
@@ -1966,9 +1986,10 @@ impl App {
             available_for_calls: true,
             ..Presence::default()
         };
+        let saying = |text: &str, presence| Presence { message: Some(text.into()), ..presence };
         self.contact_presence = HashMap::from([
-            ("c1@demo".to_string(), seen("Idle", "Default", "Im Büro")),
-            ("c2@demo".to_string(), seen("In A Call", "Default", "Im Büro")),
+            ("c1@demo".to_string(), saying("Heute Nachmittag auf der Messe, dringende Fragen bitte an Max Beispiel", seen("Idle", "Default", "Im Büro"))),
+            ("c2@demo".to_string(), saying("", seen("In A Call", "Default", "Im Büro"))),
             ("c3@demo".to_string(), seen("Idle", "Away", "Abwesend")),
         ]);
         self.history = vec![entry("Erika Muster (1001)", true, true, 95, 312), entry("0170 1234567", false, true, 40, 75), entry("1002", true, false, 12, 0)];
@@ -2024,6 +2045,7 @@ impl App {
                 }
             }
             "status" => self.demo_status_menu = true,
+            "message" => self.own_message.edit(),
             "offline" => {
                 self.demo_status_menu = true;
                 self.state.registered = false;
@@ -2159,6 +2181,7 @@ impl App {
         self.current_status = None;
         self.status_from_teams = None;
         self.presence = None;
+        self.own_message = Default::default();
         self.user_name.clear();
         self.watch_signal = None;
         self.refresh_directory = None;
@@ -2757,11 +2780,18 @@ impl App {
                     self.on_state(Snapshot::default(), ctx);
                 }
                 Backend::Statuses(list) => self.statuses = list,
-                Backend::CurrentStatus(status) => self.current_status = Some(status),
+                Backend::CurrentStatus(status) => {
+                    self.own_message.on_server(status.message.clone());
+                    self.current_status = Some(status);
+                }
                 Backend::StatusSettings(reply) => self.status_page.on_reply(reply),
                 Backend::OwnNumbers(reply) => self.numbers_page.on_reply(reply),
                 Backend::StatusFromTeams(from_teams) => self.status_from_teams = Some(from_teams),
                 Backend::StatusError(text) => self.status_line = format!("Status: {text}"),
+                Backend::MessageError(text) => {
+                    self.own_message.on_refused();
+                    self.status_line = trf!("Persönliche Nachricht: {text}", "Personal message: {text}");
+                }
                 Backend::EventChannel => self.status_line = tr!("Ereigniskanal zum MiCollab-Server verbunden.", "Event channel to the MiCollab server connected.").into(),
                 Backend::ContactPresence { id, presence } => {
                     self.contact_presence.insert(id, presence);
@@ -2786,6 +2816,7 @@ impl App {
                     if let Some(status) = self.statuses.iter().find(|s| s.id == p.status_id) {
                         self.current_status = Some(status.clone());
                     }
+                    self.own_message.on_server(p.message.clone());
                     self.presence = Some(p);
                 }
                 Backend::Ua(Event::Log(line)) => {
@@ -2992,10 +3023,26 @@ impl App {
         }
         if let Some(status) = chosen {
             if let Some(tx) = &self.status_choice {
-                let _ = tx.try_send(status.id.clone());
+                let _ = tx.try_send(OwnChange::Status(status.id.clone()));
             }
             // Shown at once; the next message from the server confirms or corrects it.
             self.current_status = Some(status);
+        }
+    }
+
+    /// The user's name and, below it, their personal message once the server has told it.
+    fn own_lines(&mut self, ui: &mut egui::Ui) {
+        let area = ui.available_rect_before_wrap();
+        let (name, message) = (28.0, 20.0);
+        let height = if self.own_message.known() { name + message } else { name };
+        let top = egui::Rect::from_min_size(egui::pos2(area.left(), area.center().y - height / 2.0), egui::vec2(area.width(), name));
+        ui.scope_builder(egui::UiBuilder::new().max_rect(top), |ui| self.own_status(ui, top.width()));
+        let below = egui::Rect::from_min_size(top.left_bottom(), egui::vec2(area.width(), message));
+        if let Some(text) = self.own_message.show(ui, below) {
+            let sent = self.status_choice.as_ref().is_some_and(|tx| tx.try_send(OwnChange::Message(text)).is_ok());
+            if !sent {
+                self.own_message.on_refused();
+            }
         }
     }
 
@@ -3117,13 +3164,12 @@ impl App {
             });
         });
 
-        egui::Panel::top("header").exact_size(44.0).frame(chrome.inner_margin(egui::Margin::symmetric(14, 0))).show(ui, |ui| {
+        egui::Panel::top("header").exact_size(54.0).frame(chrome.inner_margin(egui::Margin::symmetric(14, 0))).show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let number = self.number.as_deref().unwrap_or("–");
                 ui.label(egui::RichText::new(number).monospace().size(12.0).color(palette.soft)).on_hover_text(tr!("Nebenstelle", "Extension"));
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let width = ui.available_width();
-                    self.own_status(ui, width);
+                    self.own_lines(ui);
                 });
             });
         });
@@ -3629,12 +3675,17 @@ impl App {
                         avatar.on_hover_text(tr!("Aus einem externen Adressbuch", "From an external address book"));
                     }
                     ui.vertical(|ui| {
+                        // The call button comes after the texts.
+                        let width = ui.available_width() - 48.0;
                         ui.label(theme::bold(if name.is_empty() { tr!("(ohne Namen)", "(no name)") } else { &name }));
                         let details: Vec<&str> = [contact.department.as_str(), contact.company.as_str()].into_iter().filter(|d| !d.is_empty()).collect();
                         let status = presence.map(|p| p.status_name.as_str()).filter(|s| !s.is_empty()).map(|s| if teams { micollab::teams_status_name(s) } else { s });
                         let line = details.into_iter().chain(status).collect::<Vec<_>>().join(" · ");
                         if !line.is_empty() {
                             ui.label(egui::RichText::new(line).color(ui.visuals().text_color()).small());
+                        }
+                        if let Some(text) = presence.and_then(|p| p.message.as_deref()).filter(|text| !text.is_empty()) {
+                            message::of_contact(ui, text, width);
                         }
                     });
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4716,6 +4767,8 @@ mod tests {
         commands: mpsc::Receiver<Command>,
         /// The user's name with its menu is drawn above the page.
         header: bool,
+        /// The window is in use, not another program.
+        focused: bool,
     }
 
     impl PhonePage {
@@ -4726,7 +4779,7 @@ mod tests {
             app.enter_demo(variant);
             let (tx, commands) = mpsc::channel(16);
             app.commands = Some(tx);
-            let mut page = PhonePage { app, ctx, time: 0.0, pointer: egui::pos2(5.0, 5.0), texts: Vec::new(), commands, header: false };
+            let mut page = PhonePage { app, ctx, time: 0.0, pointer: egui::pos2(5.0, 5.0), texts: Vec::new(), commands, header: false, focused: true };
             page.draw(0.1, vec![]);
             page.draw(0.1, vec![]);
             page
@@ -4735,11 +4788,11 @@ mod tests {
         fn draw(&mut self, seconds: f64, events: Vec<egui::Event>) {
             self.time += seconds;
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(340.0, 590.0));
-            let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, focused: true, ..Default::default() };
+            let input = egui::RawInput { screen_rect: Some(screen), time: Some(self.time), events, focused: self.focused, ..Default::default() };
             let (app, header) = (&mut self.app, self.header);
             let mut output = self.ctx.run_ui(input, |ui| {
                 if header {
-                    app.own_status(ui, 200.0);
+                    egui::Panel::top("header").exact_size(54.0).show(ui, |ui| app.own_lines(ui));
                 }
                 egui::CentralPanel::default().show(ui, |ui| app.phone_page(ui));
             });
@@ -4850,6 +4903,77 @@ mod tests {
         }
         page.click("Trennen");
         assert!(page.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn changes_and_deletes_the_personal_message() {
+        let mut page = PhonePage::new("phone");
+        let (tx, mut changes) = mpsc::channel(4);
+        (page.header, page.app.status_choice) = (true, Some(tx));
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() };
+        let all = || egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        let mut sent = || if let Ok(OwnChange::Message(text)) = changes.try_recv() { Some(text) } else { None };
+
+        // With a number in the field, which neither the digits nor Enter are to touch.
+        page.app.dial = "1002".into();
+        page.click("Bis 12 Uhr im Termin");
+        page.draw(0.1, vec![all()]);
+        page.type_text("Bis 15 Uhr");
+        page.draw(0.1, vec![egui::Event::Text("0".into()), key(egui::Key::Enter)]);
+        page.draw(0.1, vec![]);
+        assert_eq!(sent().as_deref(), Some("Bis 15 Uhr0"));
+        assert!(page.shows("Bis 15 Uhr0"), "shown at once");
+        assert_eq!(page.app.dial, "1002");
+        assert!(page.commands.try_recv().is_err(), "no call");
+
+        // Going to another program and back leaves the field open and sends nothing.
+        page.click("Bis 15 Uhr0");
+        page.type_text(" im");
+        page.focused = false;
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        assert_eq!(sent(), None);
+        page.focused = true;
+        page.type_text(" Haus");
+        page.draw(0.1, vec![key(egui::Key::Enter)]);
+        assert_eq!(sent().as_deref(), Some("Bis 15 Uhr0 im Haus"));
+        page.app.own_message.on_refused();
+        page.app.own_message.on_server(Some("Bis 15 Uhr0".into()));
+        page.draw(0.1, vec![]);
+
+        // Escape leaves it, and so does a click elsewhere without a change, even if another
+        // client changed the message meanwhile.
+        page.click("Bis 15 Uhr0");
+        page.type_text("x");
+        page.draw(0.1, vec![key(egui::Key::Escape)]);
+        page.draw(0.1, vec![]);
+        assert!(page.shows("Bis 15 Uhr0"));
+        page.click("Bis 15 Uhr0");
+        page.app.own_message.on_server(Some("Im Lager".into()));
+        page.click("5");
+        assert!(page.shows("Im Lager"));
+        assert_eq!(sent(), None);
+        // With a change the click elsewhere saves.
+        page.click("Im Lager");
+        page.type_text(" 2");
+        page.click("5");
+        assert_eq!(sent().as_deref(), Some("Im Lager 2"));
+
+        // The server refuses: what it has is shown again.
+        page.app.own_message.on_refused();
+        page.draw(0.1, vec![]);
+        assert!(page.shows("Im Lager"));
+        page.click(egui_material_icons::icons::ICON_CLOSE.codepoint);
+        assert_eq!(sent().as_deref(), Some(""));
+        assert!(page.shows("Nachricht eingeben ..."));
+        // A notification that does not name the message says nothing about it.
+        page.app.own_message.on_server(None);
+        assert_eq!(page.app.own_message.text(), Some(""));
+        page.app.logout();
+        page.draw(0.1, vec![]);
+        assert!(!page.app.own_message.known() && !page.shows("Nachricht eingeben ..."));
     }
 
     #[test]

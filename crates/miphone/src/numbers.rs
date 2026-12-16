@@ -247,6 +247,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sets_the_personal_message() {
+        let (client, asked) = serve(vec![json!({"result":{}}), json!({"apperror":{"code":"X"}})]).await;
+        client.set_message("Bis 12 Uhr außer Haus").await.unwrap();
+        assert!(client.set_message("").await.is_err());
+        let asked = asked.await.unwrap();
+        assert_eq!(asked[0], json!({"class":"com.mitel.ucs.ws.model.SetCurrentStatusIMInlineText","method":"setCurrentStatusIMInlineText","req":{"imInlineText":"Bis 12 Uhr außer Haus"}}));
+        assert_eq!(asked[1]["req"]["imInlineText"], "");
+    }
+
+    #[tokio::test]
     async fn adds_changes_and_deletes_own_numbers() {
         let list = || json!({"result":destinations()});
         let (client, asked) = serve(vec![json!({"result":{"id":17}}), list(), json!({"result":{}}), list(), json!({"result":{}})]).await;

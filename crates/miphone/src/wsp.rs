@@ -65,6 +65,8 @@ pub struct Presence {
     pub status_id: Value,
     pub available_for_calls: bool,
     pub available_for_chat: bool,
+    /// The personal message; `None` if the notification does not say.
+    pub message: Option<String>,
 }
 
 /// What the status dot shows.
@@ -96,6 +98,7 @@ impl Presence {
             status_id: notification.get("statusId").cloned().unwrap_or(Value::Null),
             available_for_calls: has("AvailableCall"),
             available_for_chat: has("AvailableIM"),
+            message: notification.get("inlineText").and_then(Value::as_str).map(crate::micollab::one_line),
         }
     }
 
@@ -415,7 +418,7 @@ mod tests {
 
     fn presence(telephony: &str, external: &str, im: &str, availabilities: &[&str]) -> Presence {
         let frame = json!({"notification":{"telephonyState":telephony,"activity":"x","availabilities":{"availability":availabilities},
-            "externalPresence":external,"calendarAdv":"","statusId":1267,"statusName":"Available","imState":im},
+            "externalPresence":external,"calendarAdv":"","statusId":1267,"statusName":"Available","imState":im,"inlineText":"Bis 12 Uhr\nim Termin"},
             "service":"statusSnapShot","context":"","source":"pres","id":"Alice@example.org@mc.example.org"});
         let (login, account, watch) = (login(), account(), Watchlist::default());
         let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: true, highest_seq: 0, ack_pending: false };
@@ -432,6 +435,7 @@ mod tests {
         let p = presence("Idle", "Default", "Idle", &both);
         assert_eq!((p.status_name.as_str(), p.status_id.clone(), p.available_for_calls), ("Available", json!(1267), true));
         assert_eq!(p.indicator(), Indicator::Available);
+        assert_eq!(p.message.as_deref(), Some("Bis 12 Uhr im Termin"));
         assert_eq!(presence("Idle", "Away", "Idle", &both).indicator(), Indicator::Away);
         assert_eq!(presence("Ringing", "Away", "Idle", &both).indicator(), Indicator::Away);
         assert_eq!(presence("Idle", "Busy", "Idle", &both).indicator(), Indicator::Busy);
