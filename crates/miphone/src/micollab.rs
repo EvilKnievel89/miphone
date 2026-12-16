@@ -193,7 +193,7 @@ pub struct Account {
 
 pub struct Client {
     http: reqwest::Client,
-    url: String,
+    pub(crate) url: String,
     /// Folder with the pictures of the contacts.
     pictures_url: String,
     /// Address of the settings the administrator made for the user.

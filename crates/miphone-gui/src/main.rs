@@ -7,6 +7,7 @@
 
 mod place;
 mod available;
+mod numbers;
 mod pictures;
 mod popup;
 mod statuses;
@@ -192,6 +193,7 @@ enum Backend {
     /// Whether the server takes the user's status from Microsoft Teams.
     StatusFromTeams(bool),
     StatusSettings(statuses::Reply),
+    OwnNumbers(numbers::Reply),
     StatusError(String),
     /// The server's event channel is up; status changes now arrive at once.
     EventChannel,
@@ -248,6 +250,8 @@ struct ServerLinks {
     choices: mpsc::Receiver<serde_json::Value>,
     /// Where calls go in the statuses, asked for or changed by the user.
     status_settings: mpsc::Receiver<statuses::Request>,
+    /// The user's numbers, asked for or changed by the user.
+    own_numbers: mpsc::Receiver<numbers::Request>,
     /// Contacts whose presence is shown, and the signal that the list changed.
     watchlist: Watchlist,
     watch_changed: mpsc::UnboundedReceiver<()>,
@@ -365,6 +369,28 @@ async fn status_settings(client: Arc<micollab::Client>, notify: Notifier, mut re
     }
 }
 
+/// The same for the user's numbers.
+async fn own_numbers(client: Arc<micollab::Client>, notify: Notifier, mut requests: mpsc::Receiver<numbers::Request>) {
+    use numbers::{Reply, Request};
+    while let Some(request) = requests.recv().await {
+        let changed = match &request {
+            Request::Load => None,
+            Request::Add(entry) => Some(client.add_number(entry).await),
+            Request::Edit { id, entry } => Some(client.edit_number(id, entry).await),
+            Request::Delete(id) => Some(client.delete_number(id).await),
+        };
+        if let Some(changed) = changed {
+            let failed = changed.is_err();
+            notify.send(Backend::OwnNumbers(Reply::Changed(changed.map_err(|e| format!("{e:#}")))));
+            if failed {
+                continue;
+            }
+        }
+        let numbers = client.numbers().await.map_err(|e| format!("{e:#}"));
+        notify.send(Backend::OwnNumbers(Reply::Loaded(numbers)));
+    }
+}
+
 async fn presence(
     login: MicollabConfig,
     password: String,
@@ -475,6 +501,7 @@ async fn session(
             let client = Arc::new(client);
             tokio::spawn(presence(login.clone(), password.clone(), client.clone(), notify.clone(), links.choices, links.watchlist, links.watch_changed));
             tokio::spawn(status_settings(client.clone(), notify.clone(), links.status_settings));
+            tokio::spawn(own_numbers(client.clone(), notify.clone(), links.own_numbers));
             let loaded = notify.clone();
             tokio::spawn(pictures::load(client.clone(), links.pictures, move |picture| loaded.send(Backend::Picture(picture))));
             tokio::spawn(directory(client, notify.clone(), links.directory_since, links.have_directory, links.refresh_directory));
@@ -789,6 +816,10 @@ struct App {
     /// The window in which the statuses are managed.
     status_window: bool,
     status_page: statuses::Page,
+    number_requests: Option<mpsc::Sender<numbers::Request>>,
+    /// The window with the user's numbers.
+    numbers_window: bool,
+    numbers_page: numbers::Page,
     state: Snapshot,
     status_line: String,
     /// The status line last written to the console of the debug build.
@@ -1165,7 +1196,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|dialing|incoming|history|settings|status|teams|offline|managestatus|editstatus|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=dial|call|dialing|incoming|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1227,6 +1258,9 @@ impl App {
             status_requests: None,
             status_window: false,
             status_page: Default::default(),
+            number_requests: None,
+            numbers_window: false,
+            numbers_page: Default::default(),
             state: Snapshot::default(),
             status_line: String::new(),
             echoed_status: String::new(),
@@ -1524,6 +1558,37 @@ impl App {
     fn request_statuses(&mut self, request: statuses::Request) {
         if !self.status_requests.as_ref().is_some_and(|tx| tx.try_send(request).is_ok()) {
             self.status_page.not_connected();
+        }
+    }
+
+    /// The window with the user's numbers.
+    fn own_numbers_window(&mut self, ctx: &egui::Context) {
+        if !self.numbers_window {
+            return;
+        }
+        let title = tr!("Meine Nummern – miphone", "My numbers – miphone");
+        let builder = egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_decorations(false)
+            .with_inner_size([440.0, 520.0 + TITLE_BAR_HEIGHT])
+            .with_min_inner_size([340.0, 360.0 + TITLE_BAR_HEIGHT])
+            .with_icon(window_icon());
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("own_numbers"), builder, |ui, _class| {
+            title_bar(ui, title);
+            window_edges(ui.ctx());
+            let request = egui::CentralPanel::default().show(ui, |ui| self.numbers_page.show(ui)).inner;
+            if let Some(request) = request {
+                self.request_numbers(request);
+            }
+            if ui.ctx().input(|input| input.viewport().close_requested()) {
+                self.numbers_window = false;
+            }
+        });
+    }
+
+    fn request_numbers(&mut self, request: numbers::Request) {
+        if !self.number_requests.as_ref().is_some_and(|tx| tx.try_send(request).is_ok()) {
+            self.numbers_page.not_connected();
         }
     }
 
@@ -1980,6 +2045,13 @@ impl App {
                     self.status_page.open(0);
                 }
             }
+            "mynumbers" | "editnumber" => {
+                self.page = Page::Settings;
+                (self.numbers_window, self.numbers_page) = (true, numbers::Page::sample());
+                if variant == "editnumber" {
+                    self.numbers_page.open(Some(5));
+                }
+            }
             "update" => {
                 self.update = UpdateState::Available(Release::sample("9.9.9"));
                 self.update_window = true;
@@ -2005,6 +2077,7 @@ impl App {
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
         let (choice_tx, choice_rx) = mpsc::channel(4);
         let (status_tx, status_rx) = mpsc::channel(2);
+        let (number_tx, number_rx) = mpsc::channel(2);
         let (watch_tx, watch_rx) = mpsc::unbounded_channel();
         let (refresh_tx, refresh_rx) = mpsc::channel(2);
         // Start from the cached directory if it belongs to this account.
@@ -2020,6 +2093,7 @@ impl App {
         let links = ServerLinks {
             choices: choice_rx,
             status_settings: status_rx,
+            own_numbers: number_rx,
             watchlist: self.watchlist.clone(),
             watch_changed: watch_rx,
             directory_since: self.directory_timestamp.clone(),
@@ -2051,6 +2125,7 @@ impl App {
         self.commands = Some(cmd_tx);
         self.status_choice = Some(choice_tx);
         self.status_requests = Some(status_tx);
+        self.number_requests = Some(number_tx);
         self.login.busy = true;
         self.login.error = None;
         self.login.notice = None;
@@ -2076,8 +2151,10 @@ impl App {
         self.commands = None;
         self.status_choice = None;
         self.status_requests = None;
+        self.number_requests = None;
         self.offline = None;
         (self.status_window, self.status_page) = (false, Default::default());
+        (self.numbers_window, self.numbers_page) = (false, Default::default());
         self.statuses.clear();
         self.current_status = None;
         self.status_from_teams = None;
@@ -2682,6 +2759,7 @@ impl App {
                 Backend::Statuses(list) => self.statuses = list,
                 Backend::CurrentStatus(status) => self.current_status = Some(status),
                 Backend::StatusSettings(reply) => self.status_page.on_reply(reply),
+                Backend::OwnNumbers(reply) => self.numbers_page.on_reply(reply),
                 Backend::StatusFromTeams(from_teams) => self.status_from_teams = Some(from_teams),
                 Backend::StatusError(text) => self.status_line = format!("Status: {text}"),
                 Backend::EventChannel => self.status_line = tr!("Ereigniskanal zum MiCollab-Server verbunden.", "Event channel to the MiCollab server connected.").into(),
@@ -3789,6 +3867,15 @@ impl App {
         ui.label(egui::RichText::new(tr!("Legt fest, wohin Anrufe in den einzelnen Status gehen.", "Sets where calls go in each status.")).weak().small());
         ui.add_space(16.0);
 
+        ui.label(theme::bold(tr!("Nummern", "Numbers")));
+        if ui.button(tr!("Meine Nummern ...", "My numbers ...")).clicked() && !self.numbers_window {
+            self.numbers_window = true;
+            let request = self.numbers_page.load();
+            self.request_numbers(request);
+        }
+        ui.label(egui::RichText::new(tr!("Eigene Nummern anlegen, an die Anrufe gehen können.", "Add numbers of your own that calls can go to.")).weak().small());
+        ui.add_space(16.0);
+
         ui.label(theme::bold(tr!("Kontakte", "Contacts")));
         ui.horizontal(|ui| {
             let before = self.last_name_first;
@@ -4429,6 +4516,7 @@ impl eframe::App for App {
         self.update_window(&ctx);
         self.books_window(&ctx);
         self.statuses_window(&ctx);
+        self.own_numbers_window(&ctx);
         self.call_popup(&ctx, frame);
         self.closing_notice(&ctx);
     }

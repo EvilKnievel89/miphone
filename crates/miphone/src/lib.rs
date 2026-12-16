@@ -9,6 +9,7 @@ pub mod headset;
 pub mod lang;
 pub mod media;
 pub mod micollab;
+pub mod numbers;
 pub mod provision;
 pub mod ringtone;
 pub mod routing;
