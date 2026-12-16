@@ -7,6 +7,7 @@
 
 mod place;
 mod available;
+mod pictures;
 mod popup;
 mod statuses;
 mod theme;
@@ -32,7 +33,7 @@ use miphone::media::{self, AudioCodec, AudioSettings, Law};
 use miphone::micollab::{self, Contact, Status};
 use miphone::provision;
 use miphone::ringtone::{self, Ringer, Tone};
-use miphone::store::{AddressBook, CallRecord, DirectoryCache, Settings, Store, WindowPlace};
+use miphone::store::{AddressBook, CallRecord, DirectoryCache, PictureCache, Settings, Store, WindowPlace};
 use miphone::ua::{self, CallPhase, CallSnapshot, Command, End, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
@@ -203,6 +204,7 @@ enum Backend {
     Directory { contacts: Vec<Contact>, deleted: Vec<String>, timestamp: serde_json::Value, full: bool },
     Groups(Vec<ContactGroup>),
     DirectoryError(String),
+    Picture(pictures::Loaded),
     /// The softphone signed off at the telephone system for good.
     SignedOff,
 }
@@ -254,6 +256,8 @@ struct ServerLinks {
     have_directory: bool,
     /// Asks for another directory sync.
     refresh_directory: mpsc::Receiver<()>,
+    /// Contacts whose picture is to be loaded, with the link to it.
+    pictures: mpsc::UnboundedReceiver<(String, String)>,
 }
 
 /// Sends a message to the window and wakes it up.
@@ -471,6 +475,8 @@ async fn session(
             let client = Arc::new(client);
             tokio::spawn(presence(login.clone(), password.clone(), client.clone(), notify.clone(), links.choices, links.watchlist, links.watch_changed));
             tokio::spawn(status_settings(client.clone(), notify.clone(), links.status_settings));
+            let loaded = notify.clone();
+            tokio::spawn(pictures::load(client.clone(), links.pictures, move |picture| loaded.send(Backend::Picture(picture))));
             tokio::spawn(directory(client, notify.clone(), links.directory_since, links.have_directory, links.refresh_directory));
         }
         Err(e) => notify.send(Backend::StatusError(format!("{e:#}"))),
@@ -697,6 +703,7 @@ impl ContactForm {
             email: self.email.trim().to_string(),
             phones,
             presence_id: None,
+            picture: None,
         }
     }
 }
@@ -925,6 +932,11 @@ struct App {
     refresh_directory: Option<mpsc::Sender<()>>,
     /// Names of all contacts by dialled digits, to show names instead of bare numbers.
     names_by_number: HashMap<String, String>,
+    /// Who of the directory has a picture, by dialled digits: the contact's id and the link.
+    pictures_by_number: HashMap<String, (String, String)>,
+    pictures: pictures::Pictures,
+    /// The picture of the caller for the popup.
+    caller_photo: Option<pictures::Photo>,
 }
 
 /// How long the window stays open after the softphone signed off, for the rest of the sign-off.
@@ -1012,14 +1024,18 @@ fn blinking(ui: &egui::Ui, colour: egui::Color32, blink: bool) -> egui::Color32 
     if ui.input(|i| i.time).fract() < 0.5 { colour } else { colour.gamma_multiply(0.25) }
 }
 
-/// The initials of a contact on a small card and, if given, a status dot (colour, blinking)
-/// in its corner.
-fn avatar_widget(ui: &mut egui::Ui, size: f32, text: &str, dot: Option<(egui::Color32, bool)>) -> egui::Response {
+/// The picture of a contact or else the initials on a small card and, if given, a status dot
+/// (colour, blinking) in its corner.
+fn avatar_widget(ui: &mut egui::Ui, size: f32, photo: Option<&pictures::Photo>, text: &str, dot: Option<(egui::Color32, bool)>) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let palette = Palette::of(ui);
     let painter = ui.painter();
-    painter.rect_filled(rect, theme::RADIUS, palette.accent_tint);
-    painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.38), palette.accent);
+    if let Some(photo) = photo {
+        photo.paint(ui, rect, theme::RADIUS);
+    } else {
+        painter.rect_filled(rect, theme::RADIUS, palette.accent_tint);
+        painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.38), palette.accent);
+    }
     if let Some((colour, blink)) = dot {
         // A ring in the background colour separates the dot from the avatar.
         let centre = rect.right_bottom() - egui::vec2(size * 0.1, size * 0.1);
@@ -1285,6 +1301,9 @@ impl App {
             watch_signal: None,
             refresh_directory: None,
             names_by_number: HashMap::new(),
+            pictures_by_number: HashMap::new(),
+            pictures: Default::default(),
+            caller_photo: None,
         }
     }
 
@@ -1397,7 +1416,7 @@ impl App {
     /// Stores what the external address books hold, for the next start.
     fn save_address_books(&mut self) {
         self.ensure_store();
-        let cache = |book: &AddressBook| self.book_contacts.get(&book.id).map(|contacts| DirectoryCache { owner: book.id.clone(), timestamp: serde_json::Value::Null, contacts: contacts.clone() });
+        let cache = |book: &AddressBook| self.book_contacts.get(&book.id).map(|contacts| DirectoryCache { owner: book.id.clone(), timestamp: serde_json::Value::Null, contacts: contacts.clone(), with_pictures: false });
         let caches: Vec<DirectoryCache> = self.address_books.iter().filter_map(cache).collect();
         if let Some(Err(e)) = self.store.as_ref().map(|s| s.save_address_books(&caches)) {
             self.status_line = trf!("Adressbücher konnten nicht gespeichert werden: {e:#}", "The address books could not be saved: {e:#}");
@@ -1854,6 +1873,12 @@ impl App {
             person("c3", "Anna", "Schmidt", "Buchhaltung", &["1003"]),
             person("c4", "Jonas", "Weber", "Technik", &["1004"]),
         ]);
+        // Two of them have a picture.
+        for (contact, background, clothes) in [("c1", [120, 170, 200], [40, 60, 90]), ("c4", [200, 180, 140], [70, 110, 90])] {
+            self.pictures.insert_sample(contact, "demo", pictures::sample(background, clothes));
+            self.contacts.iter_mut().filter(|c| c.id == contact).for_each(|c| c.picture = Some("demo".into()));
+        }
+        self.rebuild_names();
         self.groups = vec![ContactGroup { name: "Favoriten".into(), members: vec!["c1".into(), "c4".into()] }];
         self.set_own_contacts(vec![
             Contact { company: "Beispiel Handwerk".into(), presence_id: None, ..person("own-1", "Petra", "Klein", "", &["030 5550100"]) },
@@ -1970,7 +1995,11 @@ impl App {
         let (refresh_tx, refresh_rx) = mpsc::channel(2);
         // Start from the cached directory if it belongs to this account.
         let cache = self.store.as_ref().map(Store::load_directory).filter(|c| c.owner == self.directory_owner()).unwrap_or_default();
-        self.directory_timestamp = cache.timestamp;
+        // Without the links to the pictures the directory is loaded anew; until then it will do.
+        self.directory_timestamp = if cache.with_pictures { cache.timestamp } else { serde_json::Value::Null };
+        let stored = self.store.as_ref().map(Store::load_pictures).filter(|c| c.owner == self.directory_owner()).unwrap_or_default();
+        let (pictures, picture_rx) = pictures::Pictures::start(stored.pictures);
+        self.pictures = pictures;
         self.set_contacts(cache.contacts);
         self.directory_loading = true;
         self.watchlist.lock().unwrap().clear();
@@ -1982,6 +2011,7 @@ impl App {
             directory_since: self.directory_timestamp.clone(),
             have_directory: !self.contacts.is_empty(),
             refresh_directory: refresh_rx,
+            pictures: picture_rx,
         };
         let notify = Notifier { tx, ctx: ctx.clone() };
         let password = std::mem::take(&mut self.login.password);
@@ -2016,6 +2046,8 @@ impl App {
     fn logout(&mut self) {
         self.switch_account.store(false, Ordering::SeqCst);
         self.send(Command::Quit);
+        self.save_pictures();
+        (self.pictures, self.caller_photo) = (Default::default(), None);
         // Logging out also forgets the stored password, the chosen extension and the choice of
         // SIP account, so the next login starts from the profile; server and user name stay.
         self.saved_password = None;
@@ -2098,6 +2130,27 @@ impl App {
             .flat_map(|c| c.phones.iter().map(|p| (number_key(&p.number), c.name())))
             .filter(|(key, _)| !key.is_empty())
             .collect();
+        // Of several contacts with the same number the one whose name is shown counts, even if
+        // it has no picture: the name must not go with the picture of somebody else.
+        self.pictures_by_number.clear();
+        for contact in self.contacts.iter().filter(|c| !c.name().is_empty()) {
+            for key in contact.phones.iter().map(|p| number_key(&p.number)).filter(|key| !key.is_empty()) {
+                match &contact.picture {
+                    Some(link) => self.pictures_by_number.insert(key, (contact.id.clone(), link.clone())),
+                    None => self.pictures_by_number.remove(&key),
+                };
+            }
+        }
+    }
+
+    /// Stores the pictures that came since the last time.
+    fn save_pictures(&mut self) {
+        if let Some(pictures) = self.pictures.to_save(&self.contacts) {
+            let cache = PictureCache { owner: self.directory_owner(), pictures };
+            if let Some(Err(e)) = self.store.as_ref().map(|s| s.save_pictures(&cache)) {
+                self.status_line = format!("{e:#}");
+            }
+        }
     }
 
     /// Stores the contact of the form and closes it; on failure the form stays open.
@@ -2147,7 +2200,7 @@ impl App {
         self.directory_timestamp = timestamp;
         self.directory_loading = false;
         self.ensure_store();
-        let cache = DirectoryCache { owner: self.directory_owner(), timestamp: self.directory_timestamp.clone(), contacts: self.contacts.clone() };
+        let cache = DirectoryCache { owner: self.directory_owner(), timestamp: self.directory_timestamp.clone(), contacts: self.contacts.clone(), with_pictures: true };
         if let Some(Err(e)) = self.store.as_ref().map(|s| s.save_directory(&cache)) {
             self.status_line = trf!("Verzeichnis konnte nicht gespeichert werden: {e:#}", "The directory could not be saved: {e:#}");
         }
@@ -2413,7 +2466,7 @@ impl App {
     fn popup_call(&self) -> Option<popup::Content> {
         self.popup_corner?;
         let Some(call) = &self.state.call else {
-            return self.popup_preview.map(|_| popup::Content { peer: "Erika Muster (1001)".into(), talk: None });
+            return self.popup_preview.map(|_| popup::Content { peer: "Erika Muster (1001)".into(), photo: None, talk: None });
         };
         if !call.incoming || self.popup_closed || self.closing.is_some() {
             return None;
@@ -2423,7 +2476,7 @@ impl App {
             CallPhase::Dialing => return None,
             CallPhase::Active | CallPhase::Held => Some(popup::Talk { since: self.tracked.as_ref()?.connected?, held: call.phase == CallPhase::Held, muted: call.muted }),
         };
-        Some(popup::Content { peer: self.named(&call.peer), talk })
+        Some(popup::Content { peer: self.named(&call.peer), photo: self.caller_photo.clone(), talk })
     }
 
     /// Acts on what was clicked in the popup and ends the sample of it after a while.
@@ -2453,6 +2506,14 @@ impl App {
                 Some(rest) if self.page == Page::Settings && self.logged_in => ctx.request_repaint_after(rest),
                 _ => self.popup_preview = None,
             }
+        }
+        let caller = self.state.call.as_ref().filter(|call| call.incoming).map(|call| number_key(&number_of(&call.peer)));
+        let picture = caller.and_then(|key| self.pictures_by_number.get(&key));
+        self.caller_photo = picture.and_then(|(contact, link)| self.pictures.get(contact, link));
+        match self.pictures.save_in() {
+            Some(Duration::ZERO) => self.save_pictures(),
+            Some(rest) => ctx.request_repaint_after(rest),
+            None => {}
         }
         // The popup comes, changes and goes when the main window is drawn, which it is not by
         // itself while it is minimised or covered.
@@ -2602,6 +2663,7 @@ impl App {
                     self.contact_group = self.contact_group.filter(|i| *i < self.groups.len());
                 }
                 Backend::SignedOff => self.signed_off = Some(Instant::now()),
+                Backend::Picture(loaded) => self.pictures.on_loaded(loaded),
                 Backend::DirectoryError(text) => {
                     self.directory_loading = false;
                     self.status_line = trf!("Verzeichnis: {text}", "Directory: {text}");
@@ -3442,7 +3504,10 @@ impl App {
                 let presence = contact.presence_id.as_ref().and_then(|id| self.contact_presence.get(&id.to_lowercase()));
                 ui.horizontal(|ui| {
                     let name = if self.last_name_first { contact.name_last_first() } else { contact.name() };
-                    let avatar = avatar_widget(ui, 30.0, &initials(&contact.name()), presence.map(|p| indicator_dot(Palette::of(ui), p.indicator())));
+                    // Only for rows in sight, so that not the pictures of everybody are loaded.
+                    let row = egui::Rect::from_min_size(ui.cursor().min, egui::Vec2::splat(30.0));
+                    let photo = if ui.is_rect_visible(row) { self.pictures.of(contact) } else { None };
+                    let avatar = avatar_widget(ui, 30.0, photo.as_ref(), &initials(&contact.name()), presence.map(|p| indicator_dot(Palette::of(ui), p.indicator())));
                     if contact.id.starts_with(carddav::ID_PREFIX) {
                         external_badge(ui, avatar.rect);
                         avatar.on_hover_text(tr!("Aus einem externen Adressbuch", "From an external address book"));
@@ -4332,6 +4397,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self) {
         self.store_window_place();
+        self.save_pictures();
         // Normally the sign-off is through by now, see `handle_close`. This is for a window
         // closed in another way, e.g. during login: sign off and give the server a moment.
         if self.commands.is_some() {
@@ -4703,7 +4769,7 @@ mod tests {
     #[test]
     fn popup_shows_a_call_that_came_in() {
         let mut app = PhonePage::new("incoming").app;
-        assert_eq!(app.popup_call(), Some(popup::Content { peer: "Erika Muster (1001)".into(), talk: None }));
+        assert_eq!(app.popup_call(), Some(popup::Content { peer: "Erika Muster (1001)".into(), photo: None, talk: None }));
         app.popup_corner = None;
         assert_eq!(app.popup_call(), None, "switched off");
         app.popup_corner = Some(Corner::TopLeft);
@@ -4939,6 +5005,30 @@ mod tests {
         }
         assert!(has(&filtered, "Person0003") && has(&filtered, "Person0999") && !has(&filtered, "Person0004"));
         assert_eq!(app.available_scan.progress(), None);
+    }
+
+    #[test]
+    fn shows_the_picture_of_the_caller() {
+        let page = PhonePage::new("incoming");
+        let (mut app, ctx) = (page.app, page.ctx);
+        let photo = |app: &mut App, peer: &str| {
+            app.state.call.as_mut().unwrap().peer = peer.into();
+            app.update_popup(&ctx);
+            app.popup_call().unwrap().photo
+        };
+        let erika = photo(&mut app, "Erika Muster (1001)");
+        assert!(erika.is_some());
+        // The number alone tells who it is, in any way of writing it.
+        assert_eq!(photo(&mut app, "00491701234567"), erika);
+        assert_eq!(photo(&mut app, "1002"), None, "has no picture");
+        assert_eq!(photo(&mut app, "0301112223"), None, "unknown");
+        // A number two contacts share goes with the one whose name is shown.
+        let picture = Some("demo".to_string());
+        let shared = |first: &str, last: &str, picture: &Option<String>| Contact { id: "c1".into(), picture: picture.clone(), ..contact(first, last, "77") };
+        app.set_contacts(vec![shared("Anna", "A", &picture), shared("Berta", "B", &None)]);
+        assert_eq!((app.named("77").as_str(), photo(&mut app, "77")), ("Berta B (77)", None));
+        app.set_contacts(vec![shared("Anna", "A", &None), shared("Berta", "B", &picture)]);
+        assert!(photo(&mut app, "77").is_some());
     }
 
     #[test]

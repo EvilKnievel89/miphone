@@ -11,6 +11,8 @@
 //! * `window.dat` - where the main window was and how large, one encrypted JSON document.
 //! * `contacts.dat` - the corporate directory as last loaded from the server, one encrypted
 //!   JSON document.
+//! * `pictures.dat` - the pictures of the contacts that were shown so far, one encrypted JSON
+//!   document.
 //! * `carddav.dat` - the external address books as last loaded, a list of the same form.
 //! * `history.db` - the call history, an SQLite database in which each row holds one
 //!   encrypted call record. Only the number of calls and the order they were made in are
@@ -139,6 +141,43 @@ pub struct DirectoryCache {
     pub owner: String,
     pub timestamp: serde_json::Value,
     pub contacts: Vec<Contact>,
+    /// False for a directory stored by a version that did not know of pictures. Asking for
+    /// the changes would not bring them, so such a directory has to be loaded again.
+    pub with_pictures: bool,
+}
+
+/// The pictures of contacts as loaded from the server.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PictureCache {
+    /// Server and user the pictures were loaded for, as in [`DirectoryCache`].
+    pub owner: String,
+    pub pictures: Vec<StoredPicture>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredPicture {
+    /// The id of the contact.
+    pub contact: String,
+    /// The link the contact had when the picture was loaded, see [`Contact::picture`].
+    pub link: String,
+    /// The picture file.
+    #[serde(with = "as_base64")]
+    pub data: Vec<u8>,
+}
+
+/// Bytes as text, which takes far less room in JSON than a list of numbers.
+mod as_base64 {
+    use base64::{prelude::BASE64_STANDARD, Engine};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(data: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&BASE64_STANDARD.encode(data))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        BASE64_STANDARD.decode(String::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
 }
 
 pub struct Store {
@@ -244,6 +283,23 @@ impl Store {
         let tmp = self.dir.join("contacts.tmp");
         std::fs::write(&tmp, blob)?;
         std::fs::rename(&tmp, self.dir.join("contacts.dat")).context(tr!("Verzeichnis kann nicht gespeichert werden", "The directory cannot be saved"))?;
+        Ok(())
+    }
+
+    /// The stored pictures; empty if there are none or they cannot be decrypted.
+    pub fn load_pictures(&self) -> PictureCache {
+        std::fs::read(self.dir.join("pictures.dat"))
+            .ok()
+            .and_then(|blob| self.protection.unprotect(&blob).ok())
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_pictures(&self, pictures: &PictureCache) -> Result<()> {
+        let blob = self.protection.protect(&serde_json::to_vec(pictures)?)?;
+        let tmp = self.dir.join("pictures.tmp");
+        std::fs::write(&tmp, blob)?;
+        std::fs::rename(&tmp, self.dir.join("pictures.dat")).context(tr!("Kontaktfotos können nicht gespeichert werden", "The contacts' pictures cannot be saved"))?;
         Ok(())
     }
 
@@ -518,11 +574,30 @@ mod tests {
                 phones: vec![Phone { number: "1001".into(), label: "Work".into() }],
                 ..Contact::default()
             }],
+            with_pictures: true,
         };
         store.save_directory(&cache).unwrap();
         let raw = std::fs::read(dir.path().join("contacts.dat")).unwrap();
         assert!(!contains(&raw, b"Erika") && !contains(&raw, b"1001") && !contains(&raw, b"contacts"));
         assert_eq!(store.load_directory(), cache);
+    }
+
+    #[test]
+    fn pictures_are_stored_encrypted() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open_in(dir.path()).unwrap();
+        assert_eq!(store.load_pictures(), PictureCache::default());
+        let picture = StoredPicture { contact: "c-1".into(), link: "https://mc.example.org/c-1?1".into(), data: vec![0, 255, 216, 7] };
+        let cache = PictureCache { owner: "mc.example.org|alice".into(), pictures: vec![picture] };
+        store.save_pictures(&cache).unwrap();
+        assert!(!contains(&std::fs::read(dir.path().join("pictures.dat")).unwrap(), b"c-1"));
+        assert_eq!(store.load_pictures(), cache);
+    }
+
+    #[test]
+    fn directory_of_an_older_version_has_no_pictures() {
+        let old: DirectoryCache = serde_json::from_str(r#"{"owner":"a","timestamp":"t","contacts":[{"id":"c-1","first_name":"Erika"}]}"#).unwrap();
+        assert!(!old.with_pictures && old.contacts[0].picture.is_none() && old.contacts[0].first_name == "Erika");
     }
 
     #[test]

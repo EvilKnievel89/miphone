@@ -9,6 +9,7 @@ use eframe::egui;
 use egui_material_icons::icons::{ICON_CALL, ICON_CALL_END, ICON_CLOSE, ICON_MIC, ICON_MIC_OFF};
 use miphone::{tr, trf};
 
+use crate::pictures::Photo;
 use crate::theme::{self, Palette, Sign, Tile};
 use crate::{format_duration, number_of};
 
@@ -97,6 +98,8 @@ pub enum Choice {
 pub struct Content {
     /// The caller, written as `Name (number)` or just the number.
     pub peer: String,
+    /// The picture of the caller, if there is one.
+    pub photo: Option<Photo>,
     /// `None` while it rings.
     pub talk: Option<Talk>,
 }
@@ -113,6 +116,8 @@ pub struct Talk {
 pub const PREVIEW: Duration = Duration::from_secs(4);
 
 const SIZE: egui::Vec2 = egui::vec2(290.0, 146.0);
+/// Edge length of the picture, as high as the lines of text beside it.
+const PHOTO: f32 = 54.0;
 /// Distance to the edges of the screen.
 const MARGIN: f32 = 12.0;
 
@@ -224,10 +229,28 @@ fn move_on(ctx: &egui::Context, slide: &Slide, area: egui::Rect, scale: f32) {
 }
 
 fn contents(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
+    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+    let closed = match &content.photo {
+        Some(photo) => {
+            let beside = |ui: &mut egui::Ui| {
+                let (square, _) = ui.allocate_exact_size(egui::Vec2::splat(PHOTO), egui::Sense::hover());
+                photo.paint(ui, square, theme::RADIUS);
+                ui.add_space(2.0);
+                ui.vertical(|ui| caller(ui, content)).inner
+            };
+            ui.horizontal_top(beside).inner
+        }
+        None => caller(ui, content),
+    };
+    ui.add_space(4.0);
+    closed.or(buttons(ui, content))
+}
+
+/// Who calls and the state of the call, with the button to close the popup.
+fn caller(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
     let palette = Palette::of(ui);
     let number = number_of(&content.peer);
     let name = content.peer.strip_suffix(&format!("({number})")).unwrap_or(&content.peer).trim();
-    ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
     let mut choice = None;
 
     let (state, colour) = match &content.talk {
@@ -253,8 +276,12 @@ fn contents(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
     ui.add(egui::Label::new(theme::bold(name).size(16.0)).truncate().selectable(false));
     // A caller without a name is shown by the number alone.
     ui.add(egui::Label::new(egui::RichText::new(if name == number { "" } else { &number }).monospace().size(12.0).color(palette.soft)).truncate().selectable(false));
-    ui.add_space(4.0);
+    choice
+}
 
+/// The two buttons for what can be done about the call.
+fn buttons(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
+    let mut choice = None;
     let size = egui::vec2((ui.available_width() - 8.0) / 2.0, ui.available_height());
     ui.horizontal(|ui| {
         let mut tile = |icon, text: &str, lit, fill, meaning| {
@@ -435,7 +462,14 @@ mod tests {
 
     /// Draws the popup and clicks on this text; returns what came of it.
     fn click(peer: &str, talk: Option<Talk>, text: &str) -> Option<Choice> {
-        let content = Content { peer: peer.into(), talk };
+        let choice = click_in(Content { peer: peer.into(), photo: None, talk: talk.clone() }, text);
+        // It works the same with a picture.
+        let photo = Photo::new(crate::pictures::sample([120, 170, 200], [40, 60, 90]));
+        assert_eq!(click_in(Content { peer: peer.into(), photo: Some(photo), talk }, text), choice);
+        choice
+    }
+
+    fn click_in(content: Content, text: &str) -> Option<Choice> {
         let ctx = egui::Context::default();
         theme::install(&ctx);
         let mut at = egui::Pos2::ZERO;

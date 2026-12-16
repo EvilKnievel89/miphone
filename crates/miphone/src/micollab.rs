@@ -75,6 +75,9 @@ pub struct Contact {
     pub phones: Vec<Phone>,
     /// Identity on the event channel under which the contact's presence is reported.
     pub presence_id: Option<String>,
+    /// Link to the contact's picture as the server gives it; `None` without a picture. It
+    /// ends with the time of the picture, so it changes with it.
+    pub picture: Option<String>,
 }
 
 impl Contact {
@@ -111,9 +114,12 @@ impl Contact {
         let email = preferred.and_then(|e| e.get("address")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| text("primaryEmail"));
         let presence_id = nested(v, "presences", "presence").first().and_then(|p| p.get("login")).and_then(Value::as_str).map(str::to_string);
         let department = Some(text("departmentName")).filter(|d| !d.is_empty()).unwrap_or_else(|| text("department"));
-        Some(Contact { id, first_name: text("firstName"), last_name: text("lastName"), company: text("companyName"), department, email, phones, presence_id })
+        Some(Contact { id, first_name: text("firstName"), last_name: text("lastName"), company: text("companyName"), department, email, phones, presence_id, picture: Some(text("pictureUrl")).filter(|link| !link.is_empty()) })
     }
 }
+
+/// A picture larger than this is not loaded.
+const MAX_PICTURE: usize = 4 * 1024 * 1024;
 
 /// What changed in the directory since a point in time.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -188,6 +194,8 @@ pub struct Account {
 pub struct Client {
     http: reqwest::Client,
     url: String,
+    /// Folder with the pictures of the contacts.
+    pictures_url: String,
     /// Address of the settings the administrator made for the user.
     admin_settings_url: String,
     user: String,
@@ -204,6 +212,7 @@ impl Client {
         Ok(Client {
             http,
             url: format!("https://{}/ucs/json/JsonServlet", cfg.server),
+            pictures_url: format!("https://{}/ucs/fs/contact", cfg.server),
             admin_settings_url: format!("https://{}/ucs/rest/api/v1/me/adminsettings", cfg.server),
             user: cfg.user.clone(),
             password: password.to_string(),
@@ -294,6 +303,32 @@ impl Client {
         self.rpc("SetCurrentStatusId", json!({ "statusId": id })).await.map(|_| ())
     }
 
+    /// The picture of a contact, as the file the server has. `None` if there is none.
+    pub async fn picture(&self, contact: &str) -> Result<Option<Vec<u8>>> {
+        let name = "image";
+        // Asked for by the id as the MiCollab client does, so that the login goes to this
+        // server only, wherever the link in the directory points.
+        let rsp = self
+            .http
+            .get(picture_url(&self.pictures_url, contact)?)
+            .basic_auth(&self.user, Some(&self.password))
+            .send()
+            .await
+            .with_context(|| trf!("{name}: keine Verbindung zum MiCollab-Server", "{name}: no connection to the MiCollab server"))?;
+        if rsp.status().as_u16() == 404 {
+            return Ok(None);
+        }
+        let mut rsp = rsp.error_for_status()?;
+        let mut data = Vec::new();
+        while let Some(part) = rsp.chunk().await? {
+            data.extend_from_slice(&part);
+            if data.len() > MAX_PICTURE {
+                bail!(trf!("{name}: Das Bild ist zu groß", "{name}: the picture is too large"));
+            }
+        }
+        Ok(Some(data).filter(|data| !data.is_empty()))
+    }
+
     /// Whether the administrator has the status taken from Microsoft Teams, so that the user
     /// cannot choose it here.
     pub async fn status_from_teams(&self) -> Result<bool> {
@@ -312,6 +347,13 @@ impl Client {
         }
         parse_status_from_teams(status, &rsp.text().await?)
     }
+}
+
+/// Where the picture of a contact is.
+fn picture_url(base: &str, contact: &str) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base)?;
+    url.path_segments_mut().map_err(|()| anyhow!("{base}"))?.push(contact).push("image");
+    Ok(url)
 }
 
 fn parse_answer(name: &str, status: u16, text: &str) -> Result<Value> {
@@ -424,10 +466,11 @@ mod tests {
     fn parses_directory_contacts() {
         let result = json!({"contact":[
             {"id":"c-1","firstName":"Erika","lastName":"Muster","companyName":"Beispiel GmbH","departmentName":"Vertrieb",
+             "pictureUrl":"https://mc.example.org/ucs/fs/contact/c-1/image/display.jpg?1763973380000",
              "emails":{"email":[{"address":"alt@example.org","name":"Alt"},{"address":"erika@example.org","preferred":true}]},
              "phones":{"phone":[{"number":"1001","name":"Work"},{"number":"0170 1","name":"Mobile","published":false},{"number":"1001","name":"Softphone"},{"number":" ","name":"x"}]},
              "presences":{"presence":[{"login":"erika@example.org@mc.example.org","name":"IM"}]}},
-            {"id":7,"firstName":null,"lastName":"Nur Nachname","phones":{"phone":{"number":"+49 30 1","name":"Work"}},"primaryEmail":"n@example.org"},
+            {"id":7,"firstName":null,"lastName":"Nur Nachname","pictureUrl":"","phones":{"phone":{"number":"+49 30 1","name":"Work"}},"primaryEmail":"n@example.org"},
             {"firstName":"ohne","lastName":"Id"}
         ]});
         let list = parse_contacts(&result);
@@ -436,12 +479,55 @@ mod tests {
         assert_eq!((erika.name().as_str(), erika.company.as_str(), erika.department.as_str(), erika.email.as_str()), ("Erika Muster", "Beispiel GmbH", "Vertrieb", "erika@example.org"));
         assert_eq!(erika.phones, vec![Phone { number: "1001".into(), label: "Work".into() }], "unpublished, duplicate and empty numbers are dropped");
         assert_eq!(erika.presence_id.as_deref(), Some("erika@example.org@mc.example.org"));
+        assert_eq!((erika.picture.as_deref(), &list[1].picture), (Some("https://mc.example.org/ucs/fs/contact/c-1/image/display.jpg?1763973380000"), &None));
         assert_eq!((list[1].id.as_str(), list[1].name().as_str(), list[1].email.as_str()), ("7", "Nur Nachname", "n@example.org"));
         assert_eq!((erika.name_last_first().as_str(), list[1].name_last_first().as_str()), ("Muster, Erika", "Nur Nachname"));
         assert_eq!(list[1].phones[0].number, "+49 30 1");
         // A single contact may arrive without the array.
         assert_eq!(parse_contacts(&json!({"contact":{"id":"x","lastName":"Solo"}})).len(), 1);
         assert!(parse_contacts(&Value::Null).is_empty());
+    }
+
+    #[test]
+    fn asks_for_pictures_by_the_contact() {
+        let url = |id: &str| picture_url("https://mc.example.org/ucs/fs/contact", id).unwrap().to_string();
+        assert_eq!(url("9a-1"), "https://mc.example.org/ucs/fs/contact/9a-1/image");
+        // An id cannot lead to another place.
+        assert_eq!(url("a/b?c"), "https://mc.example.org/ucs/fs/contact/a%2Fb%3Fc/image");
+    }
+
+    #[tokio::test]
+    async fn loads_pictures() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = MicollabConfig { server: "mc.example.org".into(), user: "alice".into(), user_agent: None, number: None, teleworker: None, tls_insecure: false };
+        let mut client = Client::new(&cfg, "pw").unwrap();
+        assert_eq!(client.pictures_url, "https://mc.example.org/ucs/fs/contact");
+        client.pictures_url = format!("http://{}/ucs/fs/contact", server.local_addr().unwrap());
+        let large = format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{}", "x".repeat(MAX_PICTURE + 1));
+        let answers = ["HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nJPEG", "HTTP/1.1 404 Not Found\r\nContent-Length: 2\r\nConnection: close\r\n\r\nno", "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", large.as_str()].map(str::to_string);
+        let serve = tokio::spawn(async move {
+            let mut first = String::new();
+            for answer in answers {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let _ = socket.write_all(answer.as_bytes()).await; // the client may have seen enough
+                if first.is_empty() {
+                    first = String::from_utf8(request).unwrap();
+                }
+            }
+            first
+        });
+        assert_eq!(client.picture("c-1").await.unwrap().as_deref(), Some(&b"JPEG"[..]));
+        assert_eq!(client.picture("c-2").await.unwrap(), None);
+        assert!(client.picture("c-3").await.is_err());
+        assert!(client.picture("c-4").await.is_err(), "too large");
+        let request = serve.await.unwrap();
+        assert!(request.starts_with("GET /ucs/fs/contact/c-1/image HTTP/1.1"), "{request}");
+        assert!(request.to_lowercase().contains("authorization: basic ywxpy2u6chc="), "{request}");
     }
 
     #[test]

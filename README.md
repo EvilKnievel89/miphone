@@ -32,11 +32,12 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Manage status**: sets for each status where calls go: to which phones, and where to
   when busy or not answered. Opened from the settings; kept on the server like in MiCollab.
 - **Phone book**: the corporate directory and the user's contact groups, with search and a
-  filter for the contacts who are available.
+  filter for the contacts who are available. Contacts are shown with their picture if the
+  server has one.
   While a number is dialled, the contacts it fits are offered.
 - **Ringtone**: two built-in tones or a sound file of your own, on one or several output
   devices, with its own volume.
-- **Popup for incoming calls**: a small window above all others, with the caller and
+- **Popup for incoming calls**: a small window above all others, with the caller, their picture and
   buttons to answer and decline, in a corner of the main screen chosen in the settings. It
   stays until the call ends, with buttons to mute and hang up, unless it is closed. The
   main window stays in the background; it comes to the front only if the popup is switched
