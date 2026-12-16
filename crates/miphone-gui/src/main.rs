@@ -855,12 +855,16 @@ struct App {
     /// Show contacts as "Last, First" sorted by last name instead of "First Last" sorted by
     /// first name.
     last_name_first: bool,
-    /// Where the popup for a call that comes in appears; `None` shows none.
+    /// Where the popup for a call appears; `None` shows none.
     popup_corner: Option<Corner>,
     /// What the popup on the screen shows.
     popup_shown: Option<popup::Content>,
     /// The user closed the popup for the rest of this call.
     popup_closed: bool,
+    /// Since when the user works with another program.
+    elsewhere_since: Option<Instant>,
+    /// That has been so long enough for the popup of a call the user makes.
+    elsewhere: bool,
     popup_clicked: popup::Clicked,
     /// The popup on its way into its corner.
     popup_slide: Option<popup::Slide>,
@@ -935,7 +939,7 @@ struct App {
     /// Who of the directory has a picture, by dialled digits: the contact's id and the link.
     pictures_by_number: HashMap<String, (String, String)>,
     pictures: pictures::Pictures,
-    /// The picture of the caller for the popup.
+    /// The picture of the other side of the call for the popup.
     caller_photo: Option<pictures::Photo>,
 }
 
@@ -946,6 +950,10 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The popup does not mute this soon after the call was answered.
 const MUTE_GRACE: Duration = Duration::from_millis(600);
+
+/// The popup of a call the user makes waits this long after they left the windows of the
+/// program: on the way from one of them to another none has the focus for a moment.
+const LEAVE_GRACE: Duration = Duration::from_millis(300);
 
 /// Volume of the ringtone in percent until the user chooses one.
 const DEFAULT_RING_VOLUME: u8 = 70;
@@ -1157,7 +1165,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|incoming|history|settings|status|teams|offline|managestatus|editstatus|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=dial|call|dialing|incoming|history|settings|status|teams|offline|managestatus|editstatus|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1259,6 +1267,8 @@ impl App {
             popup_corner: Some(Corner::default()),
             popup_shown: None,
             popup_closed: false,
+            elsewhere_since: None,
+            elsewhere: false,
             popup_clicked: popup::Clicked::default(),
             popup_slide: None,
             popup_preview: None,
@@ -1904,6 +1914,10 @@ impl App {
                 self.state.call = Some(call(CallPhase::Active));
                 self.tracked = Some(Tracked { peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()) });
             }
+            "dialing" => {
+                self.state.call = Some(CallSnapshot { incoming: false, codec: None, ..call(CallPhase::Dialing) });
+                self.tracked = Some(Tracked { peer: "Erika Muster (1001)".into(), incoming: false, started: now, connected: None });
+            }
             "incoming" => self.state.call = Some(CallSnapshot { codec: None, ..call(CallPhase::Incoming) }),
             "history" => self.page = Page::History,
             "contacts" => self.page = Page::Contacts,
@@ -2423,7 +2437,7 @@ impl App {
             match (button, call) {
                 (Button::Answer, Some((CallPhase::Incoming, _))) => self.send(Command::Answer),
                 (Button::HangUp, Some((CallPhase::Dialing | CallPhase::Active | CallPhase::Held, _))) => self.send(Command::Hangup),
-                (Button::ToggleMute, Some((CallPhase::Active | CallPhase::Held, muted))) => self.send(Command::Mute(!muted)),
+                (Button::ToggleMute, Some((CallPhase::Dialing | CallPhase::Active | CallPhase::Held, muted))) => self.send(Command::Mute(!muted)),
                 _ => {}
             }
         }
@@ -2462,37 +2476,57 @@ impl App {
     }
 
     /// What the popup shows: a call that came in, from the ringing to its end, or a made-up
-    /// one for the settings. A call the user makes is watched in the main window.
+    /// one for the settings. A call the user makes is watched in the main window, so the popup
+    /// shows it only while they work with another program.
     fn popup_call(&self) -> Option<popup::Content> {
         self.popup_corner?;
         let Some(call) = &self.state.call else {
             return self.popup_preview.map(|_| popup::Content { peer: "Erika Muster (1001)".into(), photo: None, talk: None });
         };
-        if !call.incoming || self.popup_closed || self.closing.is_some() {
+        if !(call.incoming || self.elsewhere) || self.popup_closed || self.closing.is_some() {
             return None;
         }
         let talk = match call.phase {
             CallPhase::Incoming => None,
-            CallPhase::Dialing => return None,
-            CallPhase::Active | CallPhase::Held => Some(popup::Talk { since: self.tracked.as_ref()?.connected?, held: call.phase == CallPhase::Held, muted: call.muted }),
+            CallPhase::Dialing => Some(popup::Talk { since: None, held: false, muted: call.muted }),
+            CallPhase::Active | CallPhase::Held => Some(popup::Talk { since: Some(self.tracked.as_ref()?.connected?), held: call.phase == CallPhase::Held, muted: call.muted }),
         };
         Some(popup::Content { peer: self.named(&call.peer), photo: self.caller_photo.clone(), talk })
+    }
+
+    /// Finds out whether the user works with another program. The popup does not count as a
+    /// window of this one: it would go away as soon as it is clicked.
+    fn update_elsewhere(&mut self, ctx: &egui::Context) {
+        let windows: Vec<_> = ctx.input(|i| i.raw.viewports.iter().filter(|(id, _)| **id != popup::viewport()).map(|(id, window)| (*id, window.focused)).collect());
+        let main = windows.iter().any(|(id, focused)| *id == egui::ViewportId::ROOT && *focused != Some(false));
+        let other = windows.iter().any(|(id, focused)| *id != egui::ViewportId::ROOT && *focused == Some(true));
+        if main || other {
+            (self.elsewhere_since, self.elsewhere) = (None, false);
+        } else {
+            let since = self.elsewhere_since.get_or_insert_with(Instant::now).elapsed();
+            self.elsewhere = since >= LEAVE_GRACE;
+        }
+        // What is known of the windows beside the main one is as old as the last picture.
+        if self.state.call.as_ref().is_some_and(|call| !call.incoming) && !main && !self.elsewhere {
+            ctx.request_repaint_after(LEAVE_GRACE);
+        }
     }
 
     /// Acts on what was clicked in the popup and ends the sample of it after a while.
     fn update_popup(&mut self, ctx: &egui::Context) {
         use popup::Choice;
+        self.update_elsewhere(ctx);
         let clicked = self.popup_clicked.lock().unwrap().take();
         if let Some(choice) = clicked {
             // The call may have changed just before the click, so the click has to fit it.
             match (choice, self.state.call.as_ref().map(|call| call.phase)) {
                 (Choice::Answer, Some(CallPhase::Incoming)) => self.send(Command::Answer),
                 (Choice::Decline, Some(CallPhase::Incoming)) => self.send(Command::Hangup),
-                (Choice::HangUp, Some(CallPhase::Active | CallPhase::Held)) => self.send(Command::Hangup),
-                // The button is where the one to answer was: a double click there is no wish
-                // to be muted.
-                (Choice::Mute(muted), Some(CallPhase::Active | CallPhase::Held)) => {
-                    if self.tracked.as_ref().and_then(|t| t.connected).is_some_and(|since| since.elapsed() >= MUTE_GRACE) {
+                (Choice::HangUp, Some(CallPhase::Dialing | CallPhase::Active | CallPhase::Held)) => self.send(Command::Hangup),
+                // With a call that came in the button is where the one to answer was: a double
+                // click there is no wish to be muted.
+                (Choice::Mute(muted), Some(CallPhase::Dialing | CallPhase::Active | CallPhase::Held)) => {
+                    if self.tracked.as_ref().is_some_and(|t| !t.incoming || t.connected.is_some_and(|since| since.elapsed() >= MUTE_GRACE)) {
                         self.send(Command::Mute(muted));
                     }
                 }
@@ -2507,8 +2541,8 @@ impl App {
                 _ => self.popup_preview = None,
             }
         }
-        let caller = self.state.call.as_ref().filter(|call| call.incoming).map(|call| number_key(&number_of(&call.peer)));
-        let picture = caller.and_then(|key| self.pictures_by_number.get(&key));
+        let peer = self.state.call.as_ref().map(|call| number_key(&number_of(&call.peer)));
+        let picture = peer.and_then(|key| self.pictures_by_number.get(&key));
         self.caller_photo = picture.and_then(|(contact, link)| self.pictures.get(contact, link));
         match self.pictures.save_in() {
             Some(Duration::ZERO) => self.save_pictures(),
@@ -2523,7 +2557,7 @@ impl App {
         }
     }
 
-    /// The popup for a call that came in, a small window above all others in a corner of the
+    /// The popup for a call, a small window above all others in a corner of the
     /// main screen. It does not take the keyboard from the program the user works with.
     fn call_popup(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         let content = self.popup_call();
@@ -3359,7 +3393,11 @@ impl App {
                             }
                         }
                         CallPhase::Dialing => {
-                            if tile(ICON_CALL_END, tr!("Abbrechen", "Cancel"), false, Some(theme::REJECT), 1.0) {
+                            let (icon, text) = if call.muted { (ICON_MIC, tr!("Ton an", "Unmute")) } else { (ICON_MIC_OFF, tr!("Stumm", "Mute")) };
+                            if tile(icon, text, call.muted, None, 2.0) {
+                                self.send(Command::Mute(!call.muted));
+                            }
+                            if tile(ICON_CALL_END, tr!("Abbrechen", "Cancel"), false, Some(theme::REJECT), 2.0) {
                                 self.send(Command::Hangup);
                             }
                         }
@@ -3723,7 +3761,7 @@ impl App {
         });
         ui.add_space(16.0);
 
-        ui.label(theme::bold(tr!("Popup bei eingehendem Anruf", "Popup for incoming calls")));
+        ui.label(theme::bold(tr!("Popup bei Anrufen", "Popup for calls")));
         let before = self.popup_corner;
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("popup_corner").width(180.0).selected_text(popup::label(self.popup_corner)).show_ui(ui, |ui| {
@@ -3739,7 +3777,7 @@ impl App {
         if self.popup_corner != before {
             self.persist();
         }
-        ui.label(egui::RichText::new(tr!("Ecke des Hauptbildschirms, in der ein Anruf bis zum Auflegen angezeigt wird. Ohne Popup kommt stattdessen das Hauptfenster nach vorn.", "The corner of the main screen in which a call is shown until it ends. Without the popup the main window comes to the front instead.")).weak().small());
+        ui.label(egui::RichText::new(tr!("Ecke des Hauptbildschirms, in der ein eingehender Anruf bis zum Auflegen angezeigt wird. Ein ausgehender erscheint dort, solange du mit einem anderen Programm arbeitest. Ohne Popup kommt bei einem eingehenden Anruf das Hauptfenster nach vorn.", "The corner of the main screen in which an incoming call is shown until it ends. An outgoing one appears there while you work with another program. Without the popup the main window comes to the front for an incoming call.")).weak().small());
         ui.add_space(16.0);
 
         ui.label(theme::bold("Status"));
@@ -4785,12 +4823,59 @@ mod tests {
         app.popup_closed = true;
         assert_eq!(app.popup_call(), None);
         app.popup_closed = false;
-        // A call the user makes is watched in the main window, and no sample covers that.
+        // A call the user makes is watched in the main window while that is in use, and no
+        // sample covers that.
         app.state.call.as_mut().unwrap().incoming = false;
         app.popup_preview = Some(Instant::now());
         assert_eq!(app.popup_call(), None);
         app.state.call = None;
         assert!(app.popup_call().is_some());
+    }
+
+    #[test]
+    fn popup_shows_a_call_the_user_makes_while_they_are_elsewhere() {
+        let mut page = PhonePage::new("dialing");
+        let (app, ctx) = (&mut page.app, page.ctx.clone());
+        // The windows with their focus, as the program is told; whether the popup is there.
+        let popup = |app: &mut App, windows: &[(egui::ViewportId, bool)]| {
+            let info = |focused| egui::ViewportInfo { focused: Some(focused), ..Default::default() };
+            let viewports = windows.iter().map(|(id, focused)| (*id, info(*focused))).collect();
+            let mut output = ctx.run_ui(egui::RawInput { viewports, ..Default::default() }, |ui| app.update_popup(ui.ctx()));
+            output.textures_delta.clear();
+            app.popup_call()
+        };
+        let (main, books) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("address_books"));
+        let wait = |app: &mut App| app.elsewhere_since = Instant::now().checked_sub(LEAVE_GRACE);
+        assert_eq!(popup(app, &[(main, true)]), None);
+        assert_eq!(popup(app, &[(main, false)]), None, "may be on the way to another window of the program");
+        wait(app);
+        let content = popup(app, &[(main, false)]).expect("the popup");
+        assert_eq!(content.talk, Some(popup::Talk { since: None, held: false, muted: false }));
+        assert!(content.photo.is_some());
+        // A click on the popup gives it the focus, and it stays.
+        assert!(popup(app, &[(main, false), (popup::viewport(), true)]).is_some());
+        assert_eq!(popup(app, &[(main, false), (books, true)]), None, "another window of the program");
+        wait(app);
+        assert!(popup(app, &[(main, false), (books, false)]).is_some());
+        // It follows the call when the other side answers, and goes with the return.
+        app.on_state(Snapshot { call: Some(CallSnapshot { phase: CallPhase::Active, ..app.state.call.clone().unwrap() }), ..Snapshot::default() }, &page.ctx);
+        assert!(popup(app, &[(main, false)]).unwrap().talk.unwrap().since.is_some());
+        assert_eq!(popup(app, &[(main, true)]), None);
+    }
+
+    #[test]
+    fn a_call_the_user_makes_can_be_muted_and_ended_before_it_is_answered() {
+        let mut page = PhonePage::new("dialing");
+        for choice in [popup::Choice::Mute(true), popup::Choice::HangUp] {
+            *page.app.popup_clicked.lock().unwrap() = Some(choice);
+            page.app.update_popup(&page.ctx);
+            let sent = page.commands.try_recv().expect("a command");
+            assert!(matches!((choice, sent), (popup::Choice::Mute(_), Command::Mute(true)) | (popup::Choice::HangUp, Command::Hangup)));
+        }
+        page.click(tr!("Stumm", "Mute"));
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Mute(true))));
+        page.click(tr!("Abbrechen", "Cancel"));
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Hangup)));
     }
 
     #[test]

@@ -1,5 +1,6 @@
-//! The popup for a call that came in: a small window of its own in a corner of the main
-//! screen, from the ringing to the end of the call.
+//! The popup for a call: a small window of its own in a corner of the main screen. One that
+//! came in is shown from the ringing to its end, one the user makes while they work with
+//! another program.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -96,18 +97,19 @@ pub enum Choice {
 /// What the popup shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Content {
-    /// The caller, written as `Name (number)` or just the number.
+    /// The other side, written as `Name (number)` or just the number.
     pub peer: String,
-    /// The picture of the caller, if there is one.
+    /// Their picture, if there is one.
     pub photo: Option<Photo>,
-    /// `None` while it rings.
+    /// `None` while it rings here.
     pub talk: Option<Talk>,
 }
 
-/// The call once it was answered.
+/// A call that was answered, or one the user makes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Talk {
-    pub since: Instant,
+    /// `None` until the other side answers.
+    pub since: Option<Instant>,
     pub held: bool,
     pub muted: bool,
 }
@@ -246,7 +248,7 @@ fn contents(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
     closed.or(buttons(ui, content))
 }
 
-/// Who calls and the state of the call, with the button to close the popup.
+/// Who it is and the state of the call, with the button to close the popup.
 fn caller(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
     let palette = Palette::of(ui);
     let number = number_of(&content.peer);
@@ -255,17 +257,18 @@ fn caller(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
 
     let (state, colour) = match &content.talk {
         None => (tr!("Eingehender Anruf", "Incoming call").to_string(), palette.accent),
-        Some(talk) => {
+        Some(Talk { since: None, .. }) => (tr!("Ruft an ...", "Calling ...").to_string(), palette.accent),
+        Some(Talk { since: Some(since), held, .. }) => {
             ui.ctx().request_repaint_after(Duration::from_millis(500)); // keeps the timer running
-            let elapsed = format_duration(talk.since.elapsed());
-            if talk.held { (trf!("Gehalten  {elapsed}", "On hold  {elapsed}"), palette.amber) } else { (trf!("Im Gespräch  {elapsed}", "In a call  {elapsed}"), palette.accent) }
+            let elapsed = format_duration(since.elapsed());
+            if *held { (trf!("Gehalten  {elapsed}", "On hold  {elapsed}"), palette.amber) } else { (trf!("Im Gespräch  {elapsed}", "In a call  {elapsed}"), palette.accent) }
         }
     };
     let line = ui.add(egui::Label::new(egui::RichText::new(state).size(11.0).color(colour)).selectable(false));
     // A ringing call has to be answered or declined; one in progress may go on without the popup.
     if content.talk.is_some() {
         let place = egui::Rect::from_center_size(egui::pos2(ui.max_rect().right() - 6.0, line.rect.center().y), egui::vec2(22.0, 22.0));
-        let label = tr!("Popup schließen, das Gespräch geht weiter", "Close the popup, the call goes on");
+        let label = tr!("Popup schließen, der Anruf geht weiter", "Close the popup, the call goes on");
         let close = ui.interact(place, ui.scope_id().with("close"), egui::Sense::click()).on_hover_text(label);
         close.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         theme::icon_at(ui, place.center(), ICON_CLOSE, 15.0, if close.hovered() || close.has_focus() { palette.accent } else { palette.soft });
@@ -507,7 +510,7 @@ mod tests {
 
     #[test]
     fn stays_during_the_call() {
-        let talk = |held, muted| Some(Talk { since: Instant::now(), held, muted });
+        let talk = |held, muted| Some(Talk { since: Some(Instant::now()), held, muted });
         let click = |talk, text: &str| click("Erika Muster (1001)", talk, text);
         assert_eq!(click(talk(false, false), tr!("Stumm", "Mute")), Some(Choice::Mute(true)));
         assert_eq!(click(talk(false, true), tr!("Ton an", "Unmute")), Some(Choice::Mute(false)));
@@ -515,5 +518,15 @@ mod tests {
         assert_eq!(click(talk(false, false), ICON_CLOSE.codepoint), Some(Choice::Close));
         assert_eq!(click(talk(false, false), tr!("Im Gespräch  00:00", "In a call  00:00")), None);
         assert_eq!(click(talk(true, false), tr!("Gehalten  00:00", "On hold  00:00")), None);
+    }
+
+    #[test]
+    fn mutes_and_hangs_up_before_the_other_side_answers() {
+        let click = |muted, text: &str| click("Erika Muster (1001)", Some(Talk { since: None, held: false, muted }), text);
+        assert_eq!(click(false, tr!("Ruft an ...", "Calling ...")), None);
+        assert_eq!(click(false, tr!("Stumm", "Mute")), Some(Choice::Mute(true)));
+        assert_eq!(click(true, tr!("Ton an", "Unmute")), Some(Choice::Mute(false)));
+        assert_eq!(click(false, tr!("Auflegen", "Hang up")), Some(Choice::HangUp));
+        assert_eq!(click(false, ICON_CLOSE.codepoint), Some(Choice::Close));
     }
 }

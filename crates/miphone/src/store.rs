@@ -63,7 +63,7 @@ pub struct Settings {
     pub noise_suppression: Option<bool>,
     /// The loudness of the other side is evened out; `None` is the program's default (off).
     pub compressor: Option<bool>,
-    /// Corner of the main screen for the popup of an incoming call, e.g. `bottom-right`, or
+    /// Corner of the main screen for the popup of a call, e.g. `bottom-right`, or
     /// `off`; `None` is the program's default (bottom right).
     pub call_popup: Option<String>,
     /// The buttons and lights of USB headsets are used; `None` is the program's default (off).
