@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use eframe::egui;
 use egui_material_icons::icons::ICON_SUPPORT_AGENT;
-use miphone::cx::{self, AgentState, Mode, Reasons, Wanted};
+use miphone::cx::{self, AgentState, Change, Member, Mode, Reasons, Team, Wanted};
 use miphone::store::CxLogin;
 use miphone::{tr, trf};
 use tokio::sync::mpsc;
@@ -28,9 +28,16 @@ type Report = (u64, Reply);
 /// What the task in the background reports.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Reply {
-    /// Signed in, with the reasons to choose from and the current state.
-    Ready { reasons: Reasons, state: AgentState },
+    /// Signed in as the employee with the id `employee`, with the reasons to choose from and
+    /// the current state.
+    Ready { employee: String, reasons: Reasons, state: AgentState },
     State(AgentState),
+    /// The user's agent groups with their agents, as read anew.
+    Team(Team),
+    /// The team could not be read.
+    TeamFailed(String),
+    /// An agent of the team changed their state.
+    Member(Member),
     /// Signing in or reading failed; it is tried again.
     Failed(String),
     /// The server did not take the state the user chose.
@@ -70,17 +77,34 @@ async fn run(login: cx::Login, report: impl Fn(Reply) + Send + 'static, mut want
         report(Reply::Failed(format!("{e:#}")));
         Reasons::default()
     });
-    report(Reply::Ready { reasons, state: current.clone() });
+    report(Reply::Ready { employee: employee.clone(), reasons, state: current.clone() });
+    let agents = match client.team().await {
+        Ok(team) => {
+            let agents = team.members.iter().map(|m| m.agent.clone()).collect();
+            report(Reply::Team(team));
+            agents
+        }
+        Err(e) => {
+            report(Reply::TeamFailed(format!("{e:#}")));
+            Vec::new()
+        }
+    };
 
-    let (states_tx, mut states) = mpsc::unbounded_channel();
+    let (changes_tx, mut changes) = mpsc::unbounded_channel();
     // Dropping `_stop` at the end of this function ends the events.
     let (_stop, stop_rx) = mpsc::channel(1);
-    tokio::spawn(follow(client.clone(), employee.clone(), states_tx, stop_rx));
+    tokio::spawn(follow(client.clone(), employee.clone(), agents, changes_tx, stop_rx));
     loop {
+        let mut refresh = false;
         let read_again = tokio::select! {
-            Some(state) = states.recv() => {
-                current = state;
-                report(Reply::State(current.clone()));
+            Some(change) = changes.recv() => {
+                match change {
+                    Change::Own(state) => {
+                        current = state;
+                        report(Reply::State(current.clone()));
+                    }
+                    Change::Agent(member) => report(Reply::Member(member)),
+                }
                 false
             }
             choice = wanted.recv() => match choice {
@@ -92,19 +116,29 @@ async fn run(login: cx::Login, report: impl Fn(Reply) + Send + 'static, mut want
                     true
                 }
             },
-            _ = tokio::time::sleep(REFRESH) => true,
+            _ = tokio::time::sleep(REFRESH) => {
+                refresh = true;
+                true
+            }
         };
         if read_again && let Ok((_, state)) = client.me().await {
             current = state;
             report(Reply::State(current.clone()));
         }
+        // A change of an agent that was missed, or one who joined or left the group.
+        if refresh {
+            match client.team().await {
+                Ok(team) => report(Reply::Team(team)),
+                Err(e) => report(Reply::TeamFailed(format!("{e:#}"))),
+            }
+        }
     }
 }
 
 /// Follows the changes the server pushes, and connects again when the line drops.
-async fn follow(client: Arc<cx::Client>, employee: String, states: mpsc::UnboundedSender<AgentState>, mut stop: mpsc::Receiver<()>) {
+async fn follow(client: Arc<cx::Client>, employee: String, agents: Vec<String>, changes: mpsc::UnboundedSender<Change>, mut stop: mpsc::Receiver<()>) {
     loop {
-        match client.follow(&employee, &states, &mut stop).await {
+        match client.follow(&employee, &agents, &changes, &mut stop).await {
             Ok(()) => return,
             // The state is still read now and then; the error does not reach the user.
             Err(e) => crate::console(&format!("{e:#}")),
@@ -113,6 +147,24 @@ async fn follow(client: Arc<cx::Client>, employee: String, states: mpsc::Unbound
             _ = tokio::time::sleep(Duration::from_secs(10)) => {}
             _ = stop.recv() => return,
         }
+    }
+}
+
+/// Whether the agent is in the wrap-up time after a call.
+pub fn wrapping_up(state: &AgentState) -> bool {
+    state.mode == Mode::Busy && state.reason.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("WorkTimer"))
+}
+
+/// The colour for a state and its name.
+pub fn look(palette: &Palette, state: &AgentState) -> (egui::Color32, &'static str) {
+    match state.mode {
+        Mode::Available => (palette.available, tr!("Verfügbar", "Available")),
+        Mode::Pause => (palette.away, "Pause"),
+        Mode::DoNotDisturb => (palette.do_not_disturb, tr!("Nicht stören", "Do not disturb")),
+        Mode::Offline => (palette.offline, "Offline"),
+        Mode::Busy if wrapping_up(state) => (palette.busy, tr!("Nachbearbeitung", "Wrap-up")),
+        Mode::Busy => (palette.busy, tr!("Im Gespräch", "In a call")),
+        Mode::Unknown => (palette.offline, tr!("Unbekannt", "Unknown")),
     }
 }
 
@@ -128,13 +180,19 @@ pub struct Agent {
     pub ready: bool,
     /// Why signing in or reading failed, until it works again.
     pub problem: Option<String>,
+    /// The id of the signed-in employee, to find the user among the team.
+    pub employee: Option<String>,
+    /// The user's agent groups with their agents; `None` until read.
+    pub team: Option<Team>,
+    /// Why the team could not be read, until it can.
+    pub team_problem: Option<String>,
     /// Demo mode only: show the menu opened.
     pub demo_menu: bool,
 }
 
 impl Default for Agent {
     fn default() -> Agent {
-        Agent { generation: 0, wanted: None, results: std_mpsc::channel(), state: None, reasons: Reasons::default(), ready: false, problem: None, demo_menu: false }
+        Agent { generation: 0, wanted: None, results: std_mpsc::channel(), state: None, reasons: Reasons::default(), ready: false, problem: None, employee: None, team: None, team_problem: None, demo_menu: false }
     }
 }
 
@@ -176,8 +234,9 @@ impl Agent {
                 continue;
             }
             match reply {
-                Reply::Ready { reasons, state } => {
+                Reply::Ready { employee, reasons, state } => {
                     (self.reasons, self.state, self.ready, self.problem) = (reasons, Some(state), true, None);
+                    self.employee = Some(employee);
                     line = Some(tr!("Am CX-Server angemeldet.", "Signed in at the CX server.").to_string());
                 }
                 Reply::State(state) => {
@@ -189,6 +248,13 @@ impl Agent {
                     self.problem = Some(error);
                 }
                 Reply::Refused(error) => line = Some(trf!("CX: {error}", "CX: {error}")),
+                Reply::Team(team) => (self.team, self.team_problem) = (Some(team), None),
+                Reply::TeamFailed(error) => self.team_problem = Some(error),
+                Reply::Member(member) => {
+                    if let Some(team) = &mut self.team {
+                        team.update(member);
+                    }
+                }
             }
         }
         line
@@ -215,15 +281,12 @@ impl Agent {
             let text = if self.problem.is_some() { "CX" } else { "CX …" };
             return (palette.offline, text.to_string());
         };
-        match state.mode {
-            Mode::Available => (palette.available, tr!("Verfügbar", "Available").into()),
-            Mode::Pause => (palette.away, state.reason.clone().unwrap_or_else(|| "Pause".into())),
-            Mode::DoNotDisturb => (palette.do_not_disturb, tr!("Nicht stören", "Do not disturb").into()),
-            Mode::Offline => (palette.offline, "Offline".into()),
-            Mode::Busy if state.reason.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("WorkTimer")) => (palette.busy, tr!("Nachbearbeitung", "Wrap-up").into()),
-            Mode::Busy => (palette.busy, tr!("Im Gespräch", "In a call").into()),
-            Mode::Unknown => (palette.offline, tr!("Unbekannt", "Unknown").into()),
-        }
+        let (colour, kind) = look(palette, state);
+        let text = match state.mode {
+            Mode::Pause => state.reason.clone().unwrap_or_else(|| kind.to_string()),
+            _ => kind.to_string(),
+        };
+        (colour, text)
     }
 
     /// The button with the state: an agent with a headset in the colour of the state, in a
@@ -306,7 +369,30 @@ impl Agent {
             pause: vec![reason("p1", "Pause"), reason("p2", "Kundengespräch"), reason("p3", "Online Meeting"), reason("p4", "Erweiterte Nachbearbeitung")],
             do_not_disturb: vec![reason("d1", "No DND Reason Code")],
         };
-        Agent { state: Some(AgentState { mode: Mode::Pause, reason: Some("Online Meeting".into()) }), reasons, ready: true, demo_menu: open, ..Agent::default() }
+        let member = |n: usize, first: &str, last: &str, current: &str, reason: &str, minutes: i64| Member {
+            agent: format!("a{n}"),
+            employee: format!("e{n}"),
+            first_name: first.into(),
+            last_name: last.into(),
+            reporting: format!("100{n}"),
+            state: AgentState::of_agent(&serde_json::json!({ "currentState": current, "reason": reason })),
+            since: Some((chrono::Local::now() - chrono::Duration::minutes(minutes)).to_rfc3339()),
+        };
+        let team = Team {
+            groups: vec!["Kundenservice".into()],
+            members: vec![
+                member(1, "Max", "Mustermann", "MakeBusy", "Online Meeting", 12),
+                member(2, "Erika", "Muster", "Idle", "", 3),
+                member(3, "Max", "Beispiel", "Acd", "", 5),
+                member(4, "Anna", "Schmidt", "NonAcd", "Pause (System)", 1),
+                member(5, "Jonas", "Weber", "WorkTimer", "", 0),
+                member(6, "Petra", "Klein", "MakeBusy", "Pause", 48),
+                member(7, "Tom", "Berger", "DoNotDisturb", "No DND Reason Code", 95),
+                member(8, "Lena", "Hoffmann", "LoggedOut", "", 260),
+                member(9, "Paul", "Neumann", "LoggedOut", "", 1440),
+            ],
+        };
+        Agent { state: Some(AgentState { mode: Mode::Pause, reason: Some("Online Meeting".into()) }), reasons, ready: true, employee: Some("e1".into()), team: Some(team), demo_menu: open, ..Agent::default() }
     }
 }
 
@@ -443,7 +529,7 @@ mod tests {
         agent.results.0.send((1, Reply::State(state.clone()))).unwrap();
         assert_eq!(agent.poll(), None);
         assert_eq!(agent.state, None);
-        agent.results.0.send((2, Reply::Ready { reasons: Reasons::default(), state: state.clone() })).unwrap();
+        agent.results.0.send((2, Reply::Ready { employee: "e1".into(), reasons: Reasons::default(), state: state.clone() })).unwrap();
         assert!(agent.poll().is_some());
         assert_eq!((agent.state, agent.ready), (Some(state), true));
     }

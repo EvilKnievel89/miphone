@@ -14,6 +14,7 @@ mod numbers;
 mod pictures;
 mod popup;
 mod statuses;
+mod team;
 mod theme;
 
 use std::collections::HashMap;
@@ -25,7 +26,7 @@ use std::time::{Duration, Instant};
 use eframe::egui;
 use egui_material_icons::icons::{
     ICON_ADD, ICON_ARROW_DOWNWARD, ICON_ARROW_UPWARD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_END, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_DELETE, ICON_EDIT, ICON_HISTORY,
-    ICON_FILTER_ALT, ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
+    ICON_FILTER_ALT, ICON_GROUPS, ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::carddav;
@@ -618,6 +619,8 @@ enum Page {
     Phone,
     Contacts,
     History,
+    /// The agents of the user's agent groups; only with a login at the contact center.
+    Team,
     Settings,
 }
 
@@ -2067,6 +2070,10 @@ impl App {
             }
             "status" => self.demo_status_menu = true,
             "agent" => self.agent = agent::Agent::sample(true),
+            "team" => {
+                self.agent = agent::Agent::sample(false);
+                self.page = Page::Team;
+            }
             "cx" => {
                 self.page = Page::Settings;
                 self.agent = agent::Agent::sample(false);
@@ -3199,6 +3206,11 @@ impl App {
             for (page, icon, label) in [(Page::Phone, ICON_CALL, tr!("Telefon", "Phone")), (Page::Contacts, ICON_PEOPLE, tr!("Kontakte", "Contacts")), (Page::History, ICON_HISTORY, tr!("Verlauf", "History"))] {
                 self.nav_entry(ui, page, icon, label, label);
             }
+            if self.agent.active() {
+                self.nav_entry(ui, Page::Team, ICON_GROUPS, "Team", tr!("Team im Contact Center", "Team in the contact center"));
+            } else if self.page == Page::Team {
+                self.page = Page::Phone;
+            }
             ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
                 ui.add_space(5.0);
                 if nav_button(ui, false, ICON_LOGOUT, tr!("Abmelden", "Sign out"), tr!("Abmelden", "Sign out")).clicked() {
@@ -3232,6 +3244,7 @@ impl App {
             Page::Phone => self.phone_page(ui),
             Page::Contacts => self.contacts_page(ui),
             Page::History => self.history_page(ui),
+            Page::Team => team::page(ui, &self.agent, self.last_name_first),
             Page::Settings => {
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_page(ui));
             }

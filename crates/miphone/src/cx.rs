@@ -24,8 +24,9 @@ use tokio_tungstenite::tungstenite::Message;
 const IDENTIFIER: &str = "miphone";
 /// The version of the SignalR protocol the server speaks, as its web client gives it.
 const SIGNALR_PROTOCOL: &str = "2.1";
-/// The SignalR hub that reports the state of employees.
-const HUB: &str = "employeehub";
+/// The SignalR hubs that report the state of employees and of agents.
+const EMPLOYEE_HUB: &str = "employeehub";
+const AGENT_HUB: &str = "agenthub";
 
 /// Where the contact center is and who signs in there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -136,6 +137,94 @@ impl Reasons {
     }
 }
 
+impl AgentState {
+    /// Reads the state of an agent as `agents/.../states` and `onAgentStateChanged` give it:
+    /// `currentState` and `reason`.
+    pub fn of_agent(agent: &Value) -> AgentState {
+        let text = |key: &str| agent.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+        let current = text("currentState").unwrap_or_default();
+        let reason = text("reason").map(str::to_string);
+        let mode = match current.to_ascii_lowercase().as_str() {
+            "idle" => Mode::Available,
+            "makebusy" => Mode::Pause,
+            "donotdisturb" => Mode::DoNotDisturb,
+            "loggedout" | "unknownloggedout" => Mode::Offline,
+            "acd" | "nonacd" | "outbound" | "ringing" | "hold" | "holdacd" | "holdnonacd" | "holdoutbound" | "worktimer" | "busy" => Mode::Busy,
+            _ => Mode::Unknown,
+        };
+        let reason = match mode {
+            Mode::Pause | Mode::DoNotDisturb => reason,
+            // What the agent does in a call; a pause reason that stays set meanwhile is not of interest.
+            Mode::Busy => Some(current.to_string()),
+            _ => None,
+        };
+        AgentState { mode, reason }
+    }
+}
+
+/// An agent of the user's agent groups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Member {
+    /// The agent's id; changes are reported by it.
+    pub agent: String,
+    /// The id of the employee the agent belongs to.
+    pub employee: String,
+    pub first_name: String,
+    pub last_name: String,
+    /// The agent's number in the reports, usually the extension.
+    pub reporting: String,
+    pub state: AgentState,
+    /// Since when the agent is in this state, as the server wrote it (ISO 8601).
+    pub since: Option<String>,
+}
+
+impl Member {
+    pub fn parse(agent: &Value) -> Option<Member> {
+        let text = |key: &str| agent.get(key).and_then(Value::as_str).unwrap_or_default().trim().to_string();
+        let id = text("id");
+        if id.is_empty() {
+            return None;
+        }
+        let since = Some(text("enteredStateOn")).filter(|s| !s.is_empty());
+        Some(Member { agent: id, employee: text("employeeRefId"), first_name: text("firstName"), last_name: text("lastName"), reporting: text("reporting"), state: AgentState::of_agent(agent), since })
+    }
+
+    pub fn name(&self) -> String {
+        format!("{} {}", self.first_name, self.last_name).trim().to_string()
+    }
+}
+
+/// The user's agent groups and their agents.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Team {
+    /// The names of the groups.
+    pub groups: Vec<String>,
+    /// Every agent once, also one who is in several of the groups.
+    pub members: Vec<Member>,
+}
+
+impl Team {
+    /// Takes in a changed agent. False if the agent is not one of the team.
+    pub fn update(&mut self, changed: Member) -> bool {
+        match self.members.iter_mut().find(|m| m.agent == changed.agent) {
+            Some(member) => {
+                *member = changed;
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// A change the server pushed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// The user's own state.
+    Own(AgentState),
+    /// The state of an agent of the team.
+    Agent(Member),
+}
+
 /// The state the user chooses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Wanted {
@@ -170,13 +259,14 @@ struct Frame {
     initialized: bool,
     /// The server asks the client to go away and connect anew.
     disconnect: bool,
-    /// The own state as it changed.
-    states: Vec<AgentState>,
+    /// The own state and those of the team as they changed.
+    changes: Vec<Change>,
     /// An error the server gave for one of our calls.
     error: Option<String>,
 }
 
-/// Reads a frame of the server. Changes of other employees than `employee` are left out.
+/// Reads a frame of the server. Changes of the state of other employees than `employee` are
+/// left out; those of agents are all passed on.
 fn read_frame(text: &str, employee: &str) -> Frame {
     let mut frame = Frame::default();
     let Ok(value) = serde_json::from_str::<Value>(text) else { return frame };
@@ -185,13 +275,14 @@ fn read_frame(text: &str, employee: &str) -> Frame {
     frame.error = value.get("E").and_then(Value::as_str).map(str::to_string);
     for message in value.get("M").and_then(Value::as_array).into_iter().flatten() {
         let method = message.get("M").and_then(Value::as_str).unwrap_or_default();
-        if !method.eq_ignore_ascii_case("employeeStateChanged") {
-            continue;
-        }
+        let own = method.eq_ignore_ascii_case("employeeStateChanged");
+        let agent = method.eq_ignore_ascii_case("onAgentStateChanged");
         for argument in message.get("A").and_then(Value::as_array).into_iter().flatten() {
             let id = argument.get("id").and_then(Value::as_str).unwrap_or_default();
-            if id.eq_ignore_ascii_case(employee) && let Some(state) = AgentState::parse(argument) {
-                frame.states.push(state);
+            if own && id.eq_ignore_ascii_case(employee) && let Some(state) = AgentState::parse(argument) {
+                frame.changes.push(Change::Own(state));
+            } else if agent && let Some(member) = Member::parse(argument) {
+                frame.changes.push(Change::Agent(member));
             }
         }
     }
@@ -335,6 +426,23 @@ impl Client {
         Ok(Reasons::parse(&answer))
     }
 
+    /// The user's agent groups with all their agents, and their states.
+    pub async fn team(&self) -> Result<Team> {
+        let groups = self.call(reqwest::Method::GET, "/MiccSdk/api/v1/employees/me/agentgroups", None).await?;
+        let mut team = Team::default();
+        for group in groups.get("_embedded").and_then(|e| e.get("items")).and_then(Value::as_array).into_iter().flatten() {
+            let Some(id) = group.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else { continue };
+            team.groups.push(group.get("name").and_then(Value::as_str).unwrap_or(id).to_string());
+            let states = self.call(reqwest::Method::GET, &format!("/MiccSdk/api/v1/agents/groups/{id}/states"), None).await?;
+            for member in states.get("_embedded").and_then(|e| e.get("items")).and_then(Value::as_array).into_iter().flatten().filter_map(Member::parse) {
+                if !team.members.iter().any(|m| m.agent == member.agent) {
+                    team.members.push(member);
+                }
+            }
+        }
+        Ok(team)
+    }
+
     /// Sets the state of the employee with the id `employee`, who is in the state `now`.
     pub async fn set_state(&self, employee: &str, wanted: &Wanted, now: Mode) -> Result<()> {
         self.call(reqwest::Method::PUT, &format!("/MiccSdk/api/v1/employees/{employee}/state"), Some(&wanted.body(now))).await.map(drop)
@@ -343,16 +451,16 @@ impl Client {
     /// The query every SignalR request carries.
     fn signalr_query(&self, token: &str, extra: &[(&str, &str)]) -> String {
         let session = format!("Bearer {token}");
-        let data = json!([{ "name": HUB }]).to_string();
+        let data = json!([{ "name": AGENT_HUB }, { "name": EMPLOYEE_HUB }]).to_string();
         let mut pairs = vec![("clientProtocol", SIGNALR_PROTOCOL), ("sessionid", session.as_str()), ("connectionData", data.as_str())];
         pairs.extend_from_slice(extra);
         form(&pairs)
     }
 
-    /// Follows the state of the employee `employee` over SignalR and passes every change to
-    /// `states`. Returns `Ok` when `stop` fires or its sender is dropped, and `Err` when the
-    /// connection fails; the caller connects again.
-    pub async fn follow(&self, employee: &str, states: &mpsc::UnboundedSender<AgentState>, stop: &mut mpsc::Receiver<()>) -> Result<()> {
+    /// Follows the state of the employee `employee` and of the agents `agents` over SignalR
+    /// and passes every change to `changes`. Returns `Ok` when `stop` fires or its sender is
+    /// dropped, and `Err` when the connection fails; the caller connects again.
+    pub async fn follow(&self, employee: &str, agents: &[String], changes: &mpsc::UnboundedSender<Change>, stop: &mut mpsc::Receiver<()>) -> Result<()> {
         let token = self.token().await?;
         let negotiate = self.http.get(format!("{}?{}", self.url("/MiccSdk/signalr/negotiate"), self.signalr_query(&token, &[]))).send().await.context(tr!("CX-Ereignisse: keine Verbindung", "CX events: no connection"))?;
         if negotiate.status() == reqwest::StatusCode::UNAUTHORIZED {
@@ -396,11 +504,15 @@ impl Client {
                         started = true;
                         let start = format!("{}?{}", self.url("/MiccSdk/signalr/start"), self.signalr_query(&token, &[("transport", "webSockets"), ("connectionToken", &connection)]));
                         self.http.get(start).send().await.and_then(reqwest::Response::error_for_status).context(tr!("CX-Ereignisse: Start abgelehnt", "CX events: start refused"))?;
-                        let monitor = json!({ "H": HUB, "M": "addSelfMonitor", "A": [], "I": 0 });
+                        let monitor = json!({ "H": EMPLOYEE_HUB, "M": "addSelfMonitor", "A": [], "I": 0 });
                         ws.send(Message::text(monitor.to_string())).await?;
+                        if !agents.is_empty() {
+                            let monitor = json!({ "H": AGENT_HUB, "M": "addStateMonitor", "A": [agents], "I": 1 });
+                            ws.send(Message::text(monitor.to_string())).await?;
+                        }
                     }
-                    for state in frame.states {
-                        let _ = states.send(state);
+                    for change in frame.changes {
+                        let _ = changes.send(change);
                     }
                 }
                 _ = sleep_until(deadline) => bail!(tr!("CX-Ereignisse: keine Antwort mehr vom Server", "CX events: the server stopped answering")),
@@ -436,6 +548,30 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_states_of_agents() {
+        let state = |current: &str, reason: &str| AgentState::of_agent(&json!({ "currentState": current, "reason": reason }));
+        assert_eq!(state("Idle", ""), AgentState { mode: Mode::Available, reason: None });
+        assert_eq!(state("MakeBusy", "Pause (System)"), AgentState { mode: Mode::Pause, reason: Some("Pause (System)".into()) });
+        assert_eq!(state("NonAcd", "Pause (System)"), AgentState { mode: Mode::Busy, reason: Some("NonAcd".into()) });
+        assert_eq!(state("Outbound", "").mode, Mode::Busy);
+        assert_eq!(state("WorkTimer", "").reason.as_deref(), Some("WorkTimer"));
+        assert_eq!(state("DoNotDisturb", "No DND Reason Code").mode, Mode::DoNotDisturb);
+        assert_eq!(state("LoggedOut", "").mode, Mode::Offline);
+        assert_eq!(state("Whatever", "").mode, Mode::Unknown);
+    }
+
+    #[test]
+    fn keeps_the_team_up_to_date() {
+        let member = |id: &str, current: &str| Member::parse(&json!({ "id": id, "firstName": "A", "lastName": id, "currentState": current })).unwrap();
+        let mut team = Team { groups: vec!["Support".into()], members: vec![member("a1", "Idle"), member("a2", "LoggedOut")] };
+        assert!(team.update(member("a2", "MakeBusy")));
+        assert_eq!(team.members[1].state.mode, Mode::Pause);
+        assert!(!team.update(member("a9", "Idle")));
+        assert_eq!(team.members.len(), 2);
+        assert_eq!(Member::parse(&json!({ "firstName": "no id" })), None);
+    }
+
+    #[test]
     fn reads_the_reasons() {
         let answer = json!({ "count": 3, "_embedded": { "items": [
             { "id": "a", "name": "Pause", "reporting": "10", "type": "Busy" },
@@ -465,10 +601,13 @@ mod tests {
         let change = json!({ "C": "d-2", "M": [
             { "H": "employeeHub", "M": "employeeStateChanged", "A": [employee_state("Busy", Some("Pause"), "MakeBusy", true)] },
             { "H": "employeeHub", "M": "employeeStateChanged", "A": [{ "id": "other", "presence": { "aggregate": { "state": "Available" } } }] },
-            { "H": "agentHub", "M": "onAgentStateChanged", "A": [{ "id": "e1" }] }
+            { "H": "queueHub", "M": "onQueueStateChanged", "A": [{ "id": "e1" }] }
         ] });
         let frame = read_frame(&change.to_string(), "E1");
-        assert_eq!(frame.states, vec![AgentState { mode: Mode::Pause, reason: Some("Pause".into()) }]);
+        assert_eq!(frame.changes, vec![Change::Own(AgentState { mode: Mode::Pause, reason: Some("Pause".into()) })]);
+        let agent = json!({ "M": [{ "H": "agentHub", "M": "onAgentStateChanged", "A": [{ "id": "a7", "firstName": "Erika", "lastName": "Muster", "reporting": "1001", "employeeRefId": "e7", "currentState": "MakeBusy", "reason": "Pause", "enteredStateOn": "2026-12-17T09:14:30+01:00" }] }] });
+        let Change::Agent(member) = &read_frame(&agent.to_string(), "e1").changes[0] else { panic!("no agent") };
+        assert_eq!((member.agent.as_str(), member.name(), member.state.mode, member.since.as_deref()), ("a7", "Erika Muster".to_string(), Mode::Pause, Some("2026-12-17T09:14:30+01:00")));
         assert_eq!(read_frame(r#"{"I":"0","E":"no access"}"#, "e1").error.as_deref(), Some("no access"));
     }
 

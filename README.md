@@ -39,6 +39,9 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
   offline. Changes made elsewhere, e.g. in CX Ignite or by the server, show at once. The
   server and its own login (which need not be the MiCollab one) are entered in the settings;
   without them there is no button.
+- **Team**: with that login, a page of its own lists the agents of the user's agent groups,
+  grouped by what they do (available, in a call, wrap-up, pause, do not disturb, signed off),
+  with the reason, how long and their extension, updated as it changes.
 - **Manage status**: sets for each status where calls go: to which phones, and where to
   when busy or not answered. Opened from the settings; kept on the server like in MiCollab.
 - **My numbers**: shows the user's numbers on the server. Own ones can be added, changed,
@@ -137,7 +140,7 @@ not listed; a search in the company contacts finds them, and they give callers t
 
 `miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=dial`, `call`, `dialing`,
-`incoming`, `history`, `settings`, `status`, `agent`, `cx`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
+`incoming`, `history`, `settings`, `status`, `agent`, `team`, `cx`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
 `login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call and `--demo=dialing` the one of a call you make, both once another program has the focus.
 
 ## Using the command line version
