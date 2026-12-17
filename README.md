@@ -23,6 +23,8 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
   phone system, as the profile says. If the profile leaves the choice to the user, it can be
   changed in the settings without signing in again.
 - **Calls**: outgoing and incoming audio calls, hold and resume, blind transfer, mute, DTMF.
+  Two bars show live how loud the other side and the own microphone are, with a mark at the
+  loudest moment of the call.
 - **Audio**: G.722 (wideband), G.711 A-law and µ-law, offered in this order; Opus (wideband) on request. Like the Mitel client, miphone takes the codecs the MiCollab profile prefers (`sip_use_basic_codecs`), unless they are chosen in the settings or with `sip.codecs`. Selectable microphone and speaker.
 - **Hot desking**: follows the server's hot desk login and logout. If another client takes
   the phone over, a click on the own name offers to connect again; the same button

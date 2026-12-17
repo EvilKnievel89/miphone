@@ -16,7 +16,9 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 pub use misip::g711::Law;
 
 mod compressor;
+mod levels;
 use compressor::Compressor;
+pub use levels::{Levels, Meter};
 use misip::g722;
 use misip::rtp::{dtmf_event, dtmf_payload, RtpPacket};
 use misip::sdp::Codec;
@@ -188,6 +190,7 @@ struct Shared {
     rate: AtomicU32,
     capture: Mutex<VecDeque<i16>>,
     playback: Mutex<VecDeque<i16>>,
+    levels: Arc<Levels>,
 }
 
 impl Shared {
@@ -216,6 +219,7 @@ impl Media {
             rate: AtomicU32::new(8000),
             capture: Mutex::new(VecDeque::new()),
             playback: Mutex::new(VecDeque::new()),
+            levels: Arc::default(),
         });
         if let Some(settings) = audio {
             let settings = settings.clone();
@@ -231,6 +235,11 @@ impl Media {
 
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// How loud both sides are, for the display.
+    pub fn levels(&self) -> Arc<Levels> {
+        self.shared.levels.clone()
     }
 
     pub fn configure(&self, cfg: MediaConfig) {
@@ -353,6 +362,7 @@ fn send_thread(sh: Arc<Shared>) {
         if muted {
             pcm.iter_mut().for_each(|s| *s = 0);
         }
+        sh.levels.own.feed(&pcm);
         match codec {
             AudioCodec::G711(law) => {
                 (encoder, g722) = (None, None);
@@ -417,6 +427,7 @@ fn receive_thread(sh: Arc<Shared>) {
                 }
             }
         }
+        sh.levels.peer.feed(&pcm);
         let mut play = sh.playback.lock().unwrap();
         play.extend(pcm.iter());
         let excess = play.len().saturating_sub(sh.max_buffered());
@@ -899,6 +910,17 @@ mod tests {
         assert!(heard.len() >= FRAME * 5, "only {} samples arrived", heard.len());
         assert!(heard.iter().filter(|s| (**s - 8000).abs() < 300).count() >= FRAME * 4, "level was not transported");
         assert!(a.shared.playback.lock().unwrap().len() >= FRAME * 5);
+        // Both show how loud it was on this way, and that nothing came back on the other.
+        let (sent, received) = (a.levels().own.loudest(), b.levels().peer.loudest());
+        assert!((sent - 0.796).abs() < 0.01 && (received - sent).abs() < 0.01, "{sent} {received}");
+        assert!(b.levels().own.loudest() == 0.0 && a.levels().peer.loudest() < 0.1);
+        // What a muted microphone picks up is not sent, so it is not shown either.
+        a.levels().start_over();
+        a.set_muted(true);
+        a.shared.capture.lock().unwrap().extend(std::iter::repeat_n(8000i16, FRAME * 3));
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(a.levels().own.loudest(), 0.0);
+        a.set_muted(false);
 
         // DTMF goes out as telephone-event packets, which must not end up as audio.
         let probe = UdpSocket::bind("127.0.0.1:0").unwrap();

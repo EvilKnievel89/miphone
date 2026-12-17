@@ -7,6 +7,7 @@
 
 mod place;
 mod available;
+mod levels;
 mod message;
 mod numbers;
 mod pictures;
@@ -922,6 +923,8 @@ struct App {
     window_stored: Option<WindowPlace>,
     /// The popup is shown as a sample, since then.
     popup_preview: Option<Instant>,
+    /// How loud both sides of the call are.
+    level_bars: levels::Bars,
     /// The buttons and lights of USB headsets are used for calls.
     headset_enabled: bool,
     /// The connection to the headsets while that is on, with the buttons pressed on them.
@@ -1325,6 +1328,7 @@ impl App {
             popup_clicked: popup::Clicked::default(),
             popup_slide: None,
             popup_preview: None,
+            level_bars: Default::default(),
             window_place: None,
             window_stored: None,
             headset_enabled: false,
@@ -1993,11 +1997,11 @@ impl App {
             ("c3@demo".to_string(), seen("Idle", "Away", "Abwesend")),
         ]);
         self.history = vec![entry("Erika Muster (1001)", true, true, 95, 312), entry("0170 1234567", false, true, 40, 75), entry("1002", true, false, 12, 0)];
-        let call = |phase| CallSnapshot { peer: "Erika Muster (1001)".into(), incoming: true, phase, muted: false, codec: Some("opus".into()) };
+        let call = |phase| CallSnapshot { peer: "Erika Muster (1001)".into(), incoming: true, phase, muted: false, codec: Some("opus".into()), levels: None };
         match variant {
             "dial" => self.dial = "03012".into(),
             "call" => {
-                self.state.call = Some(call(CallPhase::Active));
+                self.state.call = Some(CallSnapshot { levels: Some(levels::sample()), ..call(CallPhase::Active) });
                 self.tracked = Some(Tracked { peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()) });
             }
             "dialing" => {
@@ -3419,7 +3423,14 @@ impl App {
         });
         self.day_summary(ui);
         if self.tracked.as_ref().is_some_and(|t| t.connected.is_some()) {
-            ui.ctx().request_repaint_after(Duration::from_millis(500)); // keeps the call timer running
+            // Keeps the call timer running, and the bars moving while there is something to see.
+            let seen = ui.input(|i| i.viewport().visible()) != Some(false);
+            let moving = seen && self.state.call.as_ref().is_some_and(|c| c.phase == CallPhase::Active);
+            ui.ctx().request_repaint_after(match (moving, self.software) {
+                (false, _) => Duration::from_millis(500),
+                (true, true) => levels::SOFTWARE_FRAME,
+                (true, false) => levels::FRAME,
+            });
         }
     }
 
@@ -3542,6 +3553,8 @@ impl App {
                     }
                 });
                 if matches!(call.phase, CallPhase::Active | CallPhase::Held) {
+                    ui.add_space(KEY_GAP);
+                    self.level_bars.show(ui, call.levels.as_deref(), call.muted, width);
                     ui.add_space(KEY_GAP);
                     let target = self.dial.trim().to_string();
                     let label = if target.is_empty() { tr!("Vermitteln: Nummer eingeben", "Transfer: enter the number").to_string() } else { trf!("Vermitteln an {target}", "Transfer to {target}") };
@@ -5096,7 +5109,7 @@ mod tests {
             let mut page = PhonePage::new("phone");
             page.app.popup_corner = corner;
             page.app.page = super::Page::History;
-            let call = CallSnapshot { peer: "1001".into(), incoming: true, phase: CallPhase::Incoming, muted: false, codec: None };
+            let call = CallSnapshot { peer: "1001".into(), incoming: true, phase: CallPhase::Incoming, muted: false, codec: None, levels: None };
             let state = Snapshot { registered: true, call: Some(call), ..Snapshot::default() };
             let (app, ctx) = (&mut page.app, page.ctx.clone());
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.on_state(state.clone(), ui.ctx()));

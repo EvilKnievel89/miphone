@@ -19,7 +19,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep_until, timeout, Duration, Instant};
 
 use crate::config::SipConfig;
-use crate::media::{AudioCodec, AudioSettings, Media, MediaConfig};
+use crate::media::{AudioCodec, AudioSettings, Levels, Media, MediaConfig};
 use crate::ringtone::{Ringer, Signal};
 
 /// Reports a line of text to the user (console or user interface), given in German and English.
@@ -51,6 +51,8 @@ pub struct CallSnapshot {
     pub muted: bool,
     /// Negotiated audio codec, once known.
     pub codec: Option<String>,
+    /// How loud both sides are, once there is sound. Changes without a new snapshot.
+    pub levels: Option<std::sync::Arc<Levels>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -428,6 +430,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             },
             muted: c.muted,
             codec: c.codec.as_ref().filter(|_| c.state == CallState::Established).map(|k| k.name.clone()),
+            levels: c.media.as_ref().map(Media::levels),
         });
         Snapshot { registered: self.registered, call }
     }
@@ -791,6 +794,9 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             return Ok(());
         }
         call.state = CallState::Established;
+        if let Some(media) = &call.media {
+            media.levels().start_over(); // the ringback tone does not count
+        }
         call.session = session_from_response(rsp);
         say!(self, "Verbunden mit {}.", "Connected to {}.", call.peer);
         // The answer may already have arrived in a provisional response; then the 200 has no SDP.
