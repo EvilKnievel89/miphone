@@ -33,6 +33,12 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
   the status from Microsoft Teams, it can only be changed there, and miphone says so.
 - **Personal message**: a short text below the own name that colleagues see in their contact
   lists, changed with a click on it. Theirs are shown in the phone book.
+- **Agent status of the contact center**: for ACD agents of a Mitel MiContact Center ("CX
+  Ignite" in the browser), a button beside the own name shows the agent status and sets it:
+  available, pause with one of the reasons the administrator set up, do not disturb and
+  offline. Changes made elsewhere, e.g. in CX Ignite or by the server, show at once. The
+  server and its own login (which need not be the MiCollab one) are entered in the settings;
+  without them there is no button.
 - **Manage status**: sets for each status where calls go: to which phones, and where to
   when busy or not answered. Opened from the settings; kept on the server like in MiCollab.
 - **My numbers**: shows the user's numbers on the server. Own ones can be added, changed,
@@ -131,7 +137,7 @@ not listed; a search in the company contacts finds them, and they give callers t
 
 `miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=dial`, `call`, `dialing`,
-`incoming`, `history`, `settings`, `status`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
+`incoming`, `history`, `settings`, `status`, `agent`, `cx`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
 `login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call and `--demo=dialing` the one of a call you make, both once another program has the focus.
 
 ## Using the command line version
@@ -153,7 +159,7 @@ account can also be entered by hand in the `[sip]` section, without a MiCollab s
 | Path | Contents |
 |---|---|
 | `crates/misip` | SIP messages, digest authentication, SDP, RTP, G.711, G.722. No I/O. |
-| `crates/miphone` | Provisioning, the SIP user agent, audio, the MiCollab server API, the event channel, encrypted storage, and the command line program. |
+| `crates/miphone` | Provisioning, the SIP user agent, audio, the MiCollab server API, the event channel, the agent status of the contact center, encrypted storage, and the command line program. |
 | `crates/miphone-gui` | The window, built with egui. |
 
 ## Relation to the original client

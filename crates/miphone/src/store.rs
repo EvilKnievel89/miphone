@@ -79,6 +79,25 @@ pub struct Settings {
     pub address_books: Vec<AddressBook>,
     /// Audio codecs by name, in the order they are offered; `None` is the program's default.
     pub codecs: Option<Vec<String>>,
+    /// The login at a contact center for the agent status; without a server there is none.
+    pub cx: CxLogin,
+}
+
+/// Where the agent status is kept (a Mitel MiContact Center, "CX") and the login there, which
+/// need not be the MiCollab one. The password is kept like those of the address books.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CxLogin {
+    pub server: String,
+    pub user: String,
+    pub password: String,
+}
+
+impl CxLogin {
+    /// Whether there is enough to sign in.
+    pub fn complete(&self) -> bool {
+        !self.server.trim().is_empty() && !self.user.trim().is_empty() && !self.password.is_empty()
+    }
 }
 
 /// Where the main window was the last time, and how large.
@@ -504,10 +523,11 @@ mod tests {
             skipped_update: Some("1.2.3".into()),
             address_books: vec![AddressBook { id: "b1".into(), kind: AddressBook::CARDDAV.into(), name: "Kunden".into(), url: "https://dav.example.org/".into(), user: "bob".into(), password: "Hunter2!".into() }],
             codecs: Some(vec!["opus".into(), "PCMA".into()]),
+            cx: CxLogin { server: "cx.example.org".into(), user: "carol".into(), password: "Sw0rdf1sh".into() },
         };
         store.save_settings(&settings).unwrap();
         let raw = std::fs::read(dir.path().join("settings.dat")).unwrap();
-        for plain in ["mc.example.org", "alice", "Tr0ub4dor", "Headset", "password", "dav.example.org", "Hunter2"] {
+        for plain in ["mc.example.org", "alice", "Tr0ub4dor", "Headset", "password", "dav.example.org", "Hunter2", "cx.example.org", "carol", "Sw0rdf1sh"] {
             assert!(!contains(&raw, plain.as_bytes()), "{plain} is readable in settings.dat");
         }
         // A second instance reads the same values back.

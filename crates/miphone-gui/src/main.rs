@@ -6,6 +6,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod place;
+mod agent;
 mod available;
 mod levels;
 mod message;
@@ -36,7 +37,7 @@ use miphone::media::{self, AudioCodec, AudioSettings, Law};
 use miphone::micollab::{self, Contact, Status};
 use miphone::provision;
 use miphone::ringtone::{self, Ringer, Tone};
-use miphone::store::{AddressBook, CallRecord, DirectoryCache, PictureCache, Settings, Store, WindowPlace};
+use miphone::store::{AddressBook, CallRecord, CxLogin, DirectoryCache, PictureCache, Settings, Store, WindowPlace};
 use miphone::ua::{self, CallPhase, CallSnapshot, Command, End, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
@@ -996,6 +997,11 @@ struct App {
     pictures: pictures::Pictures,
     /// The picture of the other side of the call for the popup.
     caller_photo: Option<pictures::Photo>,
+    /// The login at the contact center as saved, and as it is being entered in the settings.
+    cx_login: CxLogin,
+    cx_form: agent::Form,
+    /// The agent status of the contact center, while there is a login for it.
+    agent: agent::Agent,
 }
 
 /// How long the window stays open after the softphone signed off, for the rest of the sign-off.
@@ -1374,6 +1380,9 @@ impl App {
             pictures_by_number: HashMap::new(),
             pictures: Default::default(),
             caller_photo: None,
+            cx_login: CxLogin::default(),
+            cx_form: agent::Form::default(),
+            agent: agent::Agent::default(),
         }
     }
 
@@ -1413,6 +1422,8 @@ impl App {
         self.update_check = settings.update_check.unwrap_or(true);
         self.skipped_update = settings.skipped_update;
         self.address_books = settings.address_books;
+        self.cx_form = agent::Form::of(&settings.cx);
+        self.cx_login = settings.cx;
         self.ring_outputs = settings.ring_outputs;
         self.ring_tone = Tone::from_setting(&settings.ringtone);
         self.ring_volume = settings.ring_volume.unwrap_or(DEFAULT_RING_VOLUME).min(100);
@@ -1851,6 +1862,8 @@ impl App {
         (self.books_window, self.book_form, self.book_delete) = (false, None, None);
         self.set_phone_book(Vec::new());
         self.directory_timestamp = serde_json::Value::Null;
+        (self.cx_login, self.cx_form) = Default::default();
+        self.agent.stop();
         *self.audio.lock().unwrap() = Default::default();
         self.automatic_codecs_again();
         self.popup_corner = Some(Corner::default());
@@ -1935,6 +1948,7 @@ impl App {
             address_books: self.address_books.clone(),
             // Only a choice of the user is stored; otherwise the profile or the default decides.
             codecs: self.codecs_chosen.then(|| self.enabled_codecs()),
+            cx: self.cx_login.clone(),
         };
         if let Err(e) = store.save_settings(&settings) {
             self.status_line = trf!("Speichern fehlgeschlagen: {e:#}", "Saving failed: {e:#}");
@@ -2052,6 +2066,13 @@ impl App {
                 }
             }
             "status" => self.demo_status_menu = true,
+            "agent" => self.agent = agent::Agent::sample(true),
+            "cx" => {
+                self.page = Page::Settings;
+                self.agent = agent::Agent::sample(false);
+                self.cx_login = CxLogin { server: "cx.example.org".into(), user: "max.mustermann@example.org".into(), password: "geheim".into() };
+                self.cx_form = agent::Form::of(&self.cx_login);
+            }
             "message" => self.own_message.edit(),
             "offline" => {
                 self.demo_status_menu = true;
@@ -2092,6 +2113,18 @@ impl App {
                 self.login.confirm_reset = true;
             }
             _ => {}
+        }
+    }
+
+    /// Signs in at the contact center, if there is a login for it, to show the agent status.
+    fn start_agent(&mut self, ctx: &egui::Context) {
+        if self.demo || !self.logged_in {
+            return;
+        }
+        if self.cx_login.complete() {
+            self.agent.start(&self.runtime, ctx, &self.cx_login);
+        } else {
+            self.agent.stop();
         }
     }
 
@@ -2184,6 +2217,7 @@ impl App {
         self.offline = None;
         (self.status_window, self.status_page) = (false, Default::default());
         (self.numbers_window, self.numbers_page) = (false, Default::default());
+        self.agent.stop();
         self.statuses.clear();
         self.current_status = None;
         self.status_from_teams = None;
@@ -2771,6 +2805,7 @@ impl App {
                     self.saved_password = self.pending_password.take().filter(|_| self.login.stay_logged_in);
                     self.persist();
                     self.logged_in = true;
+                    self.start_agent(ctx);
                     self.login.busy = false;
                     self.number = number;
                     self.teleworker = teleworker;
@@ -3177,6 +3212,11 @@ impl App {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let number = self.number.as_deref().unwrap_or("–");
                 ui.label(egui::RichText::new(number).monospace().size(12.0).color(palette.soft)).on_hover_text(tr!("Nebenstelle", "Extension"));
+                if self.agent.active() {
+                    ui.add_space(4.0);
+                    self.agent.button(ui);
+                    ui.add_space(4.0);
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     self.own_lines(ui);
                 });
@@ -3945,6 +3985,22 @@ impl App {
         ui.label(egui::RichText::new(tr!("Eigene Nummern anlegen, an die Anrufe gehen können.", "Add numbers of your own that calls can go to.")).weak().small());
         ui.add_space(16.0);
 
+        match self.cx_form.show(ui, &self.cx_login, &self.agent) {
+            agent::Action::None => {}
+            agent::Action::Save(login) => {
+                self.cx_login = login;
+                self.persist();
+                let ctx = ui.ctx().clone();
+                self.start_agent(&ctx);
+            }
+            agent::Action::Remove => {
+                self.cx_login = CxLogin::default();
+                self.persist();
+                self.agent.stop();
+            }
+        }
+        ui.add_space(16.0);
+
         ui.label(theme::bold(tr!("Kontakte", "Contacts")));
         ui.horizontal(|ui| {
             let before = self.last_name_first;
@@ -4557,6 +4613,9 @@ impl eframe::App for App {
         }
         self.poll_backend(ctx);
         self.update_address_books();
+        if let Some(line) = self.agent.poll() {
+            self.status_line = line;
+        }
         // Whatever set the status line, the console of the debug build gets it too.
         if VERBOSE && self.status_line != self.echoed_status {
             self.echoed_status = self.status_line.clone();
