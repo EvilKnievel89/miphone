@@ -23,7 +23,7 @@ jobs:
       run:
         shell: pwsh
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Check that the tag is the version of the crates
         run: |
@@ -66,7 +66,7 @@ jobs:
           cp crates/miphone/assets/ringtones/NOTICE.txt "$name/ringtones-NOTICE.txt"
           zip -r "$name.zip" "$name"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.system }}
           path: miphone-${{ github.ref_name }}-${{ matrix.system }}.zip
@@ -81,7 +81,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           merge-multiple: true
 
