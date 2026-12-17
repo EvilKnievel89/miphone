@@ -42,6 +42,9 @@ pub fn of(window: &Window, before: Option<WindowPlace>) -> Option<WindowPlace> {
 
 /// Puts the window, which is not shown yet, where it was the last time.
 pub fn restore(window: &Window, place: WindowPlace) {
+    // The system holds only the user to the smallest size, and an older version allowed less.
+    let [width, height] = crate::MIN_SIZE.map(|side| side.ceil() as u32);
+    let place = WindowPlace { width: place.width.max(width), height: place.height.max(height), ..place };
     let main = window.primary_monitor();
     let others = window.available_monitors().filter(|screen| Some(screen) != main.as_ref());
     let screens: Vec<Screen> = main

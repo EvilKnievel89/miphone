@@ -98,7 +98,7 @@ fn main() -> eframe::Result {
             .with_title(window_title())
             .with_decorations(false)
             .with_inner_size([400.0 * UI_SCALE, 660.0 * UI_SCALE])
-            .with_min_inner_size([360.0 * UI_SCALE, 560.0 * UI_SCALE])
+            .with_min_inner_size(MIN_SIZE)
             .with_icon(window_icon()),
         ..Default::default()
     };
@@ -133,6 +133,9 @@ fn argument_in(args: impl Iterator<Item = String>, name: &str) -> Option<String>
 /// Everything (texts, icons, spacing) is drawn this much larger than egui's default size.
 /// The window grows by the same factor, so the layout stays as designed.
 const UI_SCALE: f32 = 1.1;
+
+/// The smallest main window: the dial pad just fits below a call.
+const MIN_SIZE: [f32; 2] = [360.0 * UI_SCALE, 585.0 * UI_SCALE];
 
 /// The program's icon. It holds a drawing of its own for each usual size.
 const ICO: &[u8] = include_bytes!("../../../icon.ico");
