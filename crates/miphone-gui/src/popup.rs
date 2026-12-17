@@ -1,6 +1,5 @@
 //! The popup for a call: a small window of its own in a corner of the main screen. One that
-//! came in is shown from the ringing to its end, one the user makes while they work with
-//! another program.
+//! came in is shown while it rings, one in progress while the user works with another program.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

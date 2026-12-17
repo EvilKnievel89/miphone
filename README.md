@@ -44,11 +44,11 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Ringtone**: two built-in tones or a sound file of your own, on one or several output
   devices, with its own volume.
 - **Popup for calls**: a small window above all others, with the caller, their picture and
-  buttons to answer and decline, in a corner of the main screen chosen in the settings. It
-  stays until the call ends, with buttons to mute and hang up, unless it is closed. The
-  main window stays in the background; it comes to the front only if the popup is switched
-  off. A call you make is shown the same way while you work with another program. On Wayland
-  the desktop decides where the popup appears.
+  buttons to answer and decline, in a corner of the main screen chosen in the settings. During
+  a call, and for a call you make, it is there only while you work with another program,
+  with buttons to mute and hang up, unless it is closed. The main window stays in the
+  background; it comes to the front only if the popup is switched off. On Wayland the
+  desktop decides where the popup appears.
 - **Headset buttons**: answer, hang up and mute with the buttons of a USB headset, which
   shows ringing and the call in progress (standard USB HID telephony, no software of the
   maker needed). Off until switched on in the settings. Windows only so far.
@@ -132,7 +132,7 @@ not listed; a search in the company contacts finds them, and they give callers t
 `miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=dial`, `call`, `dialing`,
 `incoming`, `history`, `settings`, `status`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
-`login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call, `--demo=dialing` the one of a call you make, once another program has the focus.
+`login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call and `--demo=dialing` the one of a call you make, both once another program has the focus.
 
 ## Using the command line version
 
