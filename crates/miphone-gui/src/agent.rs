@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
-use egui_material_icons::icons::ICON_KEYBOARD_ARROW_DOWN;
+use egui_material_icons::icons::ICON_SUPPORT_AGENT;
 use miphone::cx::{self, AgentState, Mode, Reasons, Wanted};
 use miphone::store::CxLogin;
 use miphone::{tr, trf};
@@ -19,8 +19,8 @@ use crate::theme::{self, Palette};
 const REFRESH: Duration = Duration::from_secs(60);
 /// How long to wait before signing in or connecting again after a failure.
 const RETRY: Duration = Duration::from_secs(30);
-/// The most room the state takes in the button.
-const LABEL_WIDTH: f32 = 120.0;
+/// The side of the square button.
+const BUTTON: f32 = 28.0;
 
 /// A report of the task in the background, with the start it belongs to.
 type Report = (u64, Reply);
@@ -226,19 +226,18 @@ impl Agent {
         }
     }
 
-    /// The button with the state. A click opens the list of states to choose from.
+    /// The button with the state: an agent with a headset in the colour of the state, in a
+    /// thin square frame. The state itself is said when the mouse rests on it. A click opens
+    /// the list of states to choose from.
     pub fn button(&mut self, ui: &mut egui::Ui) {
         let palette = Palette::of(ui);
         let (colour, label) = self.look(palette);
-        let (dot, arrow, pad) = (16.0, 18.0, 6.0);
-        let text = egui::WidgetText::from(egui::RichText::new(&label).size(12.0)).into_galley(ui, Some(egui::TextWrapMode::Truncate), LABEL_WIDTH, egui::TextStyle::Body);
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(pad + dot + text.size().x + arrow, 26.0), egui::Sense::click());
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(BUTTON, BUTTON), egui::Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {label}", tr!("Agentenstatus", "Agent status"))));
-        let fill = if response.hovered() || response.has_focus() { palette.surface_hovered } else { palette.surface };
-        ui.painter().rect(rect, theme::RADIUS, fill, egui::Stroke::new(1.0, palette.control), egui::StrokeKind::Inside);
-        ui.painter().circle_filled(egui::pos2(rect.left() + pad + 4.0, rect.center().y), 4.0, colour);
-        ui.painter().galley(egui::pos2(rect.left() + pad + dot, rect.center().y - text.size().y / 2.0), text, palette.strong);
-        theme::icon_at(ui, egui::pos2(rect.right() - 10.0, rect.center().y), ICON_KEYBOARD_ARROW_DOWN, 14.0, palette.muted);
+        // No background; the frame grows darker under the mouse instead.
+        let frame = if response.hovered() || response.has_focus() { palette.soft } else { palette.control };
+        ui.painter().rect_stroke(rect, theme::RADIUS, egui::Stroke::new(1.0, frame), egui::StrokeKind::Inside);
+        theme::icon_at(ui, rect.center(), ICON_SUPPORT_AGENT, 20.0, colour);
 
         let mut hover = format!("{} (CX)\n{label}", tr!("Agentenstatus", "Agent status"));
         if let Some(problem) = &self.problem {
