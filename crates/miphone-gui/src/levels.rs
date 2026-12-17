@@ -48,7 +48,7 @@ impl Bars {
             self.own = follow(self.own, own, passed as f32);
         }
         let palette = Palette::of(ui);
-        row(ui, width, ICON_VOLUME_UP, palette.soft, self.peer, peer_loudest, tr!("Lautstärke des Gesprächspartners", "Volume of the other side"));
+        row(ui, width, ICON_VOLUME_UP, palette.soft, self.peer, peer_loudest, tr!("Lautstärke des Gesprächspartners, wie du sie hörst", "Volume of the other side as you hear it"));
         ui.add_space(3.0);
         let (icon, colour) = if muted { (ICON_MIC_OFF, palette.danger) } else { (ICON_MIC, palette.soft) };
         row(ui, width, icon, colour, self.own, own_loudest, tr!("Lautstärke deines Mikrofons", "Volume of your microphone"));

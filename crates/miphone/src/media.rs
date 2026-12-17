@@ -18,6 +18,7 @@ pub use misip::g711::Law;
 mod compressor;
 mod levels;
 use compressor::Compressor;
+use levels::Pieces;
 pub use levels::{Levels, Meter};
 use misip::g722;
 use misip::rtp::{dtmf_event, dtmf_payload, RtpPacket};
@@ -427,7 +428,6 @@ fn receive_thread(sh: Arc<Shared>) {
                 }
             }
         }
-        sh.levels.peer.feed(&pcm);
         let mut play = sh.playback.lock().unwrap();
         play.extend(pcm.iter());
         let excess = play.len().saturating_sub(sh.max_buffered());
@@ -617,53 +617,89 @@ impl Resampler {
     }
 }
 
-/// Playback: samples at the codec rate are converted to the rate of the device and, if the
-/// user wants it, evened out by the compressor.
+/// The way of the other side's sound to the speaker: to the rate of the device and, if the
+/// user wants it, through the compressor. What comes out is measured for the display.
+struct Playback {
+    device_rate: u32,
+    resampler: Resampler,
+    compressor: Compressor,
+    compress: bool,
+    /// Nothing plays until the cushion is there.
+    filling: bool,
+    pieces: Pieces,
+}
+
+impl Playback {
+    fn new(codec_rate: u32, device_rate: u32, compress: bool) -> Playback {
+        Playback {
+            device_rate,
+            resampler: Resampler::new(codec_rate, device_rate),
+            compressor: Compressor::new(device_rate),
+            compress,
+            filling: true,
+            pieces: Pieces::new(device_rate),
+        }
+    }
+
+    fn set_compress(&mut self, on: bool) {
+        if on && !self.compress {
+            // Switched on: start from silence rather than from a stale level.
+            self.compressor = Compressor::new(self.device_rate);
+        }
+        self.compress = on;
+    }
+
+    /// To be called before each round of `next`.
+    fn prepare(&mut self, codec_rate: u32, waiting: usize) {
+        if self.resampler.from != codec_rate {
+            self.resampler = Resampler::new(codec_rate, self.device_rate);
+            self.filling = true;
+        }
+        if self.filling && waiting >= codec_rate as usize * PLAYBACK_CUSHION_MS / 1000 {
+            self.filling = false;
+        }
+    }
+
+    /// The next sample for the device (between -1 and 1), made from those in `play`.
+    fn next(&mut self, play: &mut VecDeque<i16>, meter: &Meter) -> f32 {
+        let Playback { resampler, filling, .. } = self;
+        let v = resampler.pull(|| {
+            if *filling {
+                return 0.0;
+            }
+            match play.pop_front() {
+                Some(s) => s as f32 / 32768.0,
+                None => {
+                    *filling = true;
+                    0.0
+                }
+            }
+        });
+        let v = if self.compress { self.compressor.process(v) } else { v.clamp(-1.0, 1.0) };
+        self.pieces.push(v, meter);
+        v
+    }
+}
+
+/// Plays what arrives, see `Playback`.
 fn build_output<T>(device: &cpal::Device, config: &cpal::StreamConfig, sh: Arc<Shared>, settings: AudioSettings) -> anyhow::Result<cpal::Stream>
 where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     let channels = config.channels as usize;
     let device_rate = sample_rate_hz(config);
-    let mut resampler = Resampler::new(sh.rate.load(Ordering::Relaxed), device_rate);
-    let mut compressor = Compressor::new(device_rate);
-    let mut compress = settings.lock().unwrap().compressor;
-    // Nothing plays until the cushion is there.
-    let mut filling = true;
+    let mut playback = Playback::new(sh.rate.load(Ordering::Relaxed), device_rate, settings.lock().unwrap().compressor);
     let stream = device.build_output_stream(
         *config,
         move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
-            let rate = sh.rate.load(Ordering::Relaxed);
-            if resampler.from != rate {
-                resampler = Resampler::new(rate, device_rate);
-                filling = true;
-            }
             // As for the microphone: never wait for the user interface.
             if let Ok(settings) = settings.try_lock() {
-                if settings.compressor && !compress {
-                    // Switched on: start from silence rather than from a stale level.
-                    compressor = Compressor::new(device_rate);
-                }
-                compress = settings.compressor;
+                playback.set_compress(settings.compressor);
             }
             let mut play = sh.playback.lock().unwrap();
-            if filling && play.len() >= rate as usize * PLAYBACK_CUSHION_MS / 1000 {
-                filling = false;
-            }
+            playback.prepare(sh.rate.load(Ordering::Relaxed), play.len());
             for frame in data.chunks_mut(channels) {
-                let v = resampler.pull(|| {
-                    if filling {
-                        return 0.0;
-                    }
-                    match play.pop_front() {
-                        Some(s) => s as f32 / 32768.0,
-                        None => {
-                            filling = true;
-                            0.0
-                        }
-                    }
-                });
-                let v = if compress { compressor.process(v) } else { v.clamp(-1.0, 1.0) };
+                let v = playback.next(&mut play, &sh.levels.peer);
                 for out in frame.iter_mut() {
                     *out = T::from_sample(v);
                 }
@@ -895,6 +931,28 @@ mod tests {
         assert!((15999..=16001).contains(&made), "{made} samples made in a second");
     }
 
+    /// The display shows the other side as it is heard, with what the compressor does to it.
+    #[test]
+    fn shows_the_loudness_after_the_compressor() {
+        // One second of a tone with this peak, from 8 kHz to a device at 48 kHz.
+        let shown = |peak: f32, compress: bool| {
+            let mut play: VecDeque<i16> = (0..8000).map(|i| ((i as f32 * 0.7).sin() * peak * 32768.0) as i16).collect();
+            let mut playback = Playback::new(8000, 48_000, compress);
+            playback.prepare(8000, play.len());
+            let meter = Meter::default();
+            (0..24_000).for_each(|_| _ = playback.next(&mut play, &meter));
+            meter.take(); // until the compressor has settled
+            (0..23_000).for_each(|_| _ = playback.next(&mut play, &meter));
+            meter.take()
+        };
+        // -32 dB peak are -35 dB on average. The compressor lifts that by 12 dB, a fifth of the
+        // scale, and turns a loud voice down.
+        let (quiet, loud) = (shown(0.025, false), shown(0.5, false));
+        assert!((quiet - 0.416).abs() < 0.01, "{quiet}");
+        assert!((shown(0.025, true) - quiet - 0.2).abs() < 0.02, "{}", shown(0.025, true));
+        assert!(shown(0.5, true) < loud - 0.01, "{} {loud}", shown(0.5, true));
+    }
+
     #[test]
     fn rtp_flows_between_two_sessions() {
         const FRAME: usize = 160;
@@ -910,10 +968,9 @@ mod tests {
         assert!(heard.len() >= FRAME * 5, "only {} samples arrived", heard.len());
         assert!(heard.iter().filter(|s| (**s - 8000).abs() < 300).count() >= FRAME * 4, "level was not transported");
         assert!(a.shared.playback.lock().unwrap().len() >= FRAME * 5);
-        // Both show how loud it was on this way, and that nothing came back on the other.
-        let (sent, received) = (a.levels().own.loudest(), b.levels().peer.loudest());
-        assert!((sent - 0.796).abs() < 0.01 && (received - sent).abs() < 0.01, "{sent} {received}");
-        assert!(b.levels().own.loudest() == 0.0 && a.levels().peer.loudest() < 0.1);
+        // The side that spoke shows how loud it was, the other one that it was silent.
+        assert!((a.levels().own.loudest() - 0.796).abs() < 0.01);
+        assert_eq!(b.levels().own.loudest(), 0.0);
         // What a muted microphone picks up is not sent, so it is not shown either.
         a.levels().start_over();
         a.set_muted(true);
