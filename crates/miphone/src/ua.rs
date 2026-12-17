@@ -759,7 +759,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         routes.reverse();
         call.routes = routes;
         if let Some(name) = rsp.header("P-Asserted-Identity").and_then(display_name_of) {
-            call.peer = format!("{name} ({})", call.peer.split(" (").last().unwrap_or(&call.peer).trim_end_matches(')'));
+            call.peer = peer_label(Some(name), number_in(&call.peer));
         }
         let invite_cseq = call.invite.cseq().map(|c| c.0).unwrap_or(0);
 
@@ -978,7 +978,8 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 self.send(&rsp).await
             }
             "UPDATE" if in_call => {
-                // Session refresh without a new offer.
+                // Session refresh without a new offer, or the news that the call was transferred.
+                self.take_over_identity(&req);
                 let mut rsp = self.reply(&req, 200, "OK", None);
                 rsp.add("Contact", self.contact());
                 let timer = accept_session_timer(&req, &mut rsp);
@@ -1057,10 +1058,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         let from = req.header("From").unwrap_or("").to_string();
         let identity = req.header("P-Asserted-Identity").unwrap_or(&from);
         let number = user_of_uri(uri_of(identity)).unwrap_or("unbekannt");
-        let peer = match display_name_of(identity) {
-            Some(name) => format!("{name} ({number})"),
-            None => number.to_string(),
-        };
+        let peer = peer_label(display_name_of(identity), number);
         let trying = self.reply(&req, 100, "Trying", None);
         self.send(&trying).await?;
         let mut ringing = self.reply(&req, 180, "Ringing", Some(&local_tag));
@@ -1106,8 +1104,33 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         Ok(())
     }
 
+    /// Whom we talk to now, from a request inside the dialog. When the peer transfers the call to
+    /// somebody else, the PBX keeps the dialog and names the new party in P-Asserted-Identity,
+    /// usually in an UPDATE without a body. From goes on naming the old party, so a request
+    /// without that header says nothing about a change.
+    fn take_over_identity(&mut self, req: &Message) {
+        let Some(identity) = req.header("P-Asserted-Identity") else { return };
+        let Some(number) = user_of_uri(uri_of(identity)).filter(|n| !n.is_empty()) else { return };
+        let name = display_name_of(identity);
+        let Some(call) = self.call.as_mut() else { return };
+        let same_number = number_in(&call.peer) == number;
+        if same_number && name.is_none() {
+            return; // keep the name we know
+        }
+        // A new number without a name must not inherit the name of the old party.
+        let peer = peer_label(name, number);
+        if peer == call.peer {
+            return;
+        }
+        call.peer = peer.clone();
+        if !same_number {
+            say!(self, "Neuer Gespraechspartner: {peer}.", "The call is now with {peer}.");
+        }
+    }
+
     /// New offer inside the dialog (re-INVITE or UPDATE): codec change, hold, resume, refresh.
     async fn on_reinvite(&mut self, req: Message) -> Result<()> {
+        self.take_over_identity(&req);
         let Some(mut call) = self.call.take() else { return Ok(()) };
         let ip = self.local.ip().to_string();
         let port = call.media.as_ref().map(|m| m.port());
@@ -1421,6 +1444,19 @@ fn sdp_of(m: &Message) -> Option<&str> {
     (is_sdp && !m.body.is_empty()).then(|| m.body_str())
 }
 
+/// How a call names its peer: `Name (number)`, or the number alone.
+fn peer_label(name: Option<&str>, number: &str) -> String {
+    match name {
+        Some(name) => format!("{name} ({number})"),
+        None => number.to_string(),
+    }
+}
+
+/// The number in a label made by [`peer_label`].
+fn number_in(peer: &str) -> &str {
+    peer.rsplit(" (").next().unwrap_or(peer).trim_end_matches(')')
+}
+
 /// Characters of a number that can be dialled.
 fn dialable(number: &str) -> String {
     number.chars().filter(|c| c.is_ascii_digit() || "+*#".contains(*c)).collect()
@@ -1587,15 +1623,21 @@ aastra_id = 'type=\"32\" model=\"02\" version=\"10.3.8.0\" mac=\"001122334455\"'
     }
 
     fn start_with(codecs: &'static str) -> (Server, mpsc::Sender<Command>, JoinHandle<Result<End>>) {
+        let (server, tx, handle, _) = start_watched(codecs);
+        (server, tx, handle)
+    }
+
+    /// Like `start_with`, with the events the UA reports to its front end.
+    fn start_watched(codecs: &'static str) -> (Server, mpsc::Sender<Command>, JoinHandle<Result<End>>, mpsc::UnboundedReceiver<Event>) {
         let (client, server) = tokio::io::duplex(65536);
         let (tx, mut rx) = mpsc::channel(8);
+        let (events, log) = mpsc::unbounded_channel();
         let handle = tokio::spawn(async move {
             let cfg = config(codecs);
             let local: SocketAddr = "10.0.0.5:50000".parse().unwrap();
-            let (events, _log) = mpsc::unbounded_channel();
             run_stream(client, local, &cfg, PASSWORD, false, None, &events, &mut rx).await
         });
-        (Server { stream: server, framer: Framer::new() }, tx, handle)
+        (Server { stream: server, framer: Framer::new() }, tx, handle, log)
     }
 
     /// Checks the digest response of a request against the expected credentials.
@@ -1996,6 +2038,94 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
 
     fn direction_of(m: &Message) -> misip::sdp::Direction {
         AudioSdp::parse(m.body_str()).unwrap().direction
+    }
+
+    /// The peer transfers the call to somebody else, as a MiVoice Business reports it.
+    #[tokio::test]
+    async fn shows_whom_the_call_was_transferred_to() {
+        /// The peer of the call after everything the UA has reported so far.
+        fn peer(events: &mut mpsc::UnboundedReceiver<Event>) -> String {
+            let mut peer = None;
+            while let Ok(event) = events.try_recv() {
+                if let Event::State(Snapshot { call: Some(call), .. }) = event {
+                    peer = Some(call.peer);
+                }
+            }
+            peer.expect("no change was reported")
+        }
+        let (mut server, tx, handle, mut events) = start_watched("[\"PCMA\", \"PCMU\"]");
+        register(&mut server).await;
+        let (invite, ok) = incoming_call(&mut server, &tx, None).await;
+
+        // An OPTIONS is answered after everything before it was handled and reported.
+        async fn settle(server: &mut Server) {
+            let mut ping = Message::request("OPTIONS", CONTACT_URI);
+            ping.add("Via", "SIP/2.0/TLS 10.0.0.1;branch=z9hG4bK-opt");
+            ping.add("From", "<sip:pbx@10.0.0.1>;tag=o1");
+            ping.add("To", format!("<{CONTACT_URI}>"));
+            ping.add("Call-ID", "options-1");
+            ping.add("CSeq", "1 OPTIONS");
+            server.send(&ping).await;
+            assert_eq!(server.recv().await.cseq(), Some((1, "OPTIONS")));
+        }
+        settle(&mut server).await;
+        assert_eq!(peer(&mut events), "Bob (2000)");
+
+        let update = |cseq: u32, identity: Option<&str>| {
+            let mut m = Message::request("UPDATE", CONTACT_URI);
+            m.add("Via", format!("SIP/2.0/TLS 10.0.0.1;branch=z9hG4bK-u{cseq}"));
+            m.add("From", invite.header("From").unwrap());
+            m.add("To", ok.header("To").unwrap());
+            m.add("Call-ID", "call-x");
+            m.add("CSeq", format!("{cseq} UPDATE"));
+            m.add("Session-Expires", "1800;Refresher=uas");
+            if let Some(identity) = identity {
+                m.add("P-Asserted-Identity", identity);
+            }
+            m
+        };
+        // The new party has no name: the old one's must not stay.
+        server.send(&update(2, Some("<sip:00491711234567@10.0.0.1:5061;transport=tls>"))).await;
+        let rsp = server.recv().await;
+        assert_eq!((rsp.status(), rsp.cseq()), (Some(200), Some((2, "UPDATE"))));
+        assert_eq!(rsp.header("Session-Expires"), Some("1800;refresher=uas"));
+        settle(&mut server).await;
+        assert_eq!(peer(&mut events), "00491711234567");
+
+        // The re-INVITE that follows still names the old party in From, and nobody else.
+        let mut reinvite = invite.clone();
+        reinvite.set("Via", "SIP/2.0/TLS 10.0.0.1;branch=z9hG4bK-c3");
+        reinvite.set("To", ok.header("To").unwrap());
+        reinvite.set("CSeq", "3 INVITE");
+        server.send(&reinvite).await;
+        assert_eq!(server.recv().await.status(), Some(200));
+        server.send(&update(4, None)).await;
+        assert_eq!(server.recv().await.status(), Some(200));
+        settle(&mut server).await;
+        while let Ok(event) = events.try_recv() {
+            if let Event::State(state) = event {
+                assert_eq!(state.call.unwrap().peer, "00491711234567");
+            }
+        }
+
+        // A re-INVITE can name the new party as well; a later one without the name keeps it.
+        reinvite.set("Via", "SIP/2.0/TLS 10.0.0.1;branch=z9hG4bK-c5");
+        reinvite.set("CSeq", "5 INVITE");
+        reinvite.add("P-Asserted-Identity", "\"Carol\"<sip:3000@10.0.0.1:5061;transport=tls>");
+        server.send(&reinvite).await;
+        assert_eq!(server.recv().await.status(), Some(200));
+        server.send(&update(6, Some("<sip:3000@10.0.0.1:5061;transport=tls>"))).await;
+        assert_eq!(server.recv().await.status(), Some(200));
+        settle(&mut server).await;
+        assert_eq!(peer(&mut events), "Carol (3000)");
+
+        // The dialog itself is still the one with the old party.
+        tx.send(Command::Hangup).await.unwrap();
+        let bye = server.recv().await;
+        assert_eq!(bye.method(), Some("BYE"));
+        assert_eq!(bye.header("To"), invite.header("From"));
+        server.reply(&bye, 200, None).await;
+        quit(&mut server, tx, handle).await;
     }
 
     #[tokio::test]
