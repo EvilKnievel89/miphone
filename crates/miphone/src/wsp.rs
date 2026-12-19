@@ -43,6 +43,23 @@ pub enum ServerEvent {
     Presence(Presence),
     /// Presence of a watched contact; `id` is the contact's presence identity.
     ContactPresence { id: String, presence: Presence },
+    /// More about a call that rings at one of the user's phones than SIP tells.
+    Call(CallNotice),
+}
+
+/// What the server tells about a call that comes from a queue of the contact center or is
+/// transferred while it rings. In SIP such a call names only who passes it on, e.g. a port of
+/// the announcement system, until it is answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallNotice {
+    /// Number of the phone that rings.
+    pub device: String,
+    /// Number of who passes the call on.
+    pub from: String,
+    /// Who really calls, once the server knows: the number, and the name if it has one.
+    pub caller: Option<(String, Option<String>)>,
+    /// Name of the queue the call comes from.
+    pub queue: Option<String>,
 }
 
 /// Presence identities of the contacts to watch besides ourselves. The front end changes
@@ -150,9 +167,41 @@ struct Session<'a> {
     /// Highest sequence number received; sent with every frame and in acknowledgements.
     highest_seq: u64,
     ack_pending: bool,
+    /// The last call from a queue: its session and the name of the queue. Only the first event
+    /// of a call names the queue, and only a later one the caller.
+    queue: Option<(String, String)>,
 }
 
 impl Session<'_> {
+    /// Reads an event about a call; `None` if it tells nothing that SIP does not.
+    fn call_notice(&mut self, frame: &Value) -> Option<CallNotice> {
+        // What is repeated after a reconnect is about a call that rang before.
+        if frame.get("service")?.as_str()? != "baseCallNotification" || frame.get("replay").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let event: Value = serde_json::from_str(frame.pointer("/message/nameValueList")?.as_str()?).ok()?;
+        let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        if text("EVENT__NAME")? != "CallReceivedEvent" {
+            return None;
+        }
+        let (device, session) = (text("THIS_DEVICE_NUM")?, text("SESSION_ID"));
+        match text("EVENT_CAUSE_TEXT")?.as_str() {
+            "ACDCallReceived" => {
+                let queue = text("DI2_ORIG_DEST_DEVICE_NAME").or_else(|| text("DI_ACD_AGENT_GROUP_NAME"));
+                self.queue = session.zip(queue.clone());
+                Some(CallNotice { device, from: text("DI2_CALLING_DEVICE_DN")?, caller: None, queue })
+            }
+            "TransferredCall" => {
+                let number = text("DI2_CALLING_DEVICE_DN")?;
+                // Without a name the server repeats the number in its place.
+                let name = text("DI2_CALLING_DEVICE_NAME").filter(|name| *name != number);
+                let queue = self.queue.as_ref().filter(|(of, _)| Some(of) == session.as_ref()).map(|(_, name)| name.clone());
+                Some(CallNotice { device, from: text("TRANS_FROM").or_else(|| text("DI2_TRANS_DEVICE_DN"))?, caller: Some((number, name)), queue })
+            }
+            _ => None,
+        }
+    }
+
     /// Handles one frame from the server. Returns the frames to send and the events to report.
     fn on_frame(&mut self, text: &str) -> Result<(Vec<Value>, Vec<ServerEvent>)> {
         let frame: Value = match serde_json::from_str(text) {
@@ -197,6 +246,7 @@ impl Session<'_> {
                 // Watch our own presence, like the MiCollab client does right after logging in.
                 send.push(self.stamped(json!({ "dest": "pres", "service": "setDynamicPresenceLimit", "message": { "limit": 300 } })));
                 send.push(self.subscriptions());
+                send.push(self.stamped(json!({ "dest": "callNotif", "service": "subscribeForCallNotifications", "message": { "enableFlag": true } })));
                 events.push(ServerEvent::Connected);
             }
             Some("pres") => {
@@ -209,6 +259,7 @@ impl Session<'_> {
                     }
                 }
             }
+            Some("callNotif") => events.extend(self.call_notice(&frame).map(ServerEvent::Call)),
             Some("notif") if frame.get("command").and_then(Value::as_u64) == Some(NOTIFY_STATUS_CHANGED) => {
                 events.push(ServerEvent::StatusChanged);
             }
@@ -280,7 +331,7 @@ pub async fn run(
         .await
         .with_context(|| trf!("Ereigniskanal: keine Verbindung zu {}:{PORT}", "Event channel: no connection to {}:{PORT}", login.server))?;
     let own_id = account.presence_id.clone().unwrap_or_else(|| format!("{}@{}", login.user, login.server));
-    let mut session = Session { login, account, own_id, watchlist, attached: false, highest_seq: 0, ack_pending: false };
+    let mut session = Session { login, account, own_id, watchlist, attached: false, highest_seq: 0, ack_pending: false, queue: None };
     let mut ack_at: Option<Instant> = None;
     let mut next_heartbeat = Instant::now() + HEARTBEAT;
     let idle = || Instant::now() + Duration::from_secs(86400);
@@ -355,7 +406,7 @@ mod tests {
     #[test]
     fn attaches_and_registers() {
         let (login, account, watch) = (login(), account(), Watchlist::default());
-        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: false, highest_seq: 0, ack_pending: false };
+        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: false, highest_seq: 0, ack_pending: false, queue: None };
         let (send, events) = s.on_frame(GREETING).unwrap();
         assert!(events.is_empty());
         assert_eq!(
@@ -374,6 +425,7 @@ mod tests {
                 json!({"dest":"pres","service":"setupDynamicPresence","message":{"watcher":"alice@example.org@mc.example.org","increment":false,
                     "addSubscriptions":{"subscriptions":[{"id":"alice@example.org@mc.example.org","context":"","details":true}]},
                     "removeSubscriptions":{"subscriptions":[]}},"wspSeq":0}),
+                json!({"dest":"callNotif","service":"subscribeForCallNotifications","message":{"enableFlag":true},"wspSeq":0}),
             ]
         );
         assert_eq!(s.heartbeat().unwrap(), json!({"dest":"notif","command":1000,"message":{},"tenant":"t1","wspSeq":0}));
@@ -382,7 +434,7 @@ mod tests {
     #[test]
     fn reports_status_changes_and_acknowledges() {
         let (login, account, watch) = (login(), account(), Watchlist::default());
-        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: true, highest_seq: 0, ack_pending: false };
+        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: true, highest_seq: 0, ack_pending: false, queue: None };
         let (send, events) = s.on_frame(r#"{"source":"notif","command":2006,"wspSeq":184,"message":{"id":12,"changeType":"account_status_id"}}"#).unwrap();
         assert!(send.is_empty());
         assert_eq!(events, vec![ServerEvent::StatusChanged]);
@@ -400,10 +452,54 @@ mod tests {
         assert_eq!(events, vec![ServerEvent::StatusChanged]);
     }
 
+    /// A call from a queue as the server reports it: first it names the port of the
+    /// announcement system and the queue, then the caller.
+    #[test]
+    fn tells_who_calls_through_a_queue() {
+        let (login, account, watch) = (login(), account(), Watchlist::default());
+        let mut s = Session { login: &login, account: &account, own_id: String::new(), watchlist: &watch, attached: true, highest_seq: 0, ack_pending: false, queue: None };
+        let mut events = |event: &Value, replay: bool| {
+            let mut frame = json!({"source":"callNotif","service":"baseCallNotification","message":{"nameValueList":event.to_string()}});
+            if replay {
+                frame["replay"] = json!(true);
+            }
+            s.on_frame(&frame.to_string()).unwrap().1
+        };
+        let queued = json!({"EVENT__NAME":"CallReceivedEvent","EVENT_CAUSE_TEXT":"ACDCallReceived","THIS_DEVICE_NUM":"1000","DI2_CALLING_DEVICE_DN":"7001",
+            "DI2_CALLING_DEVICE_NAME":"IVR Ports","DI2_ORIG_DEST_DEVICE_DN":"7105","DI2_ORIG_DEST_DEVICE_NAME":"Support","DI_ACD_AGENT_GROUP_DN":"223",
+            "DI_ACD_AGENT_GROUP_NAME":"Support-Team","SESSION_ID":"AB12_11000"});
+        let transferred = json!({"EVENT__NAME":"CallReceivedEvent","EVENT_CAUSE_TEXT":"TransferredCall","THIS_DEVICE_NUM":"1000","DI2_CALLING_DEVICE_DN":"00301112223",
+            "DI2_CALLING_DEVICE_NAME":"00301112223","DI2_ORIG_DEST_DEVICE_DN":"7001","DI2_ORIG_DEST_DEVICE_NAME":"IVR Ports","TRANS_FROM":"7001","SESSION_ID":"AB12_11000"});
+        let notice = |caller: Option<(&str, Option<&str>)>, queue: Option<&str>| {
+            let caller = caller.map(|(number, name)| (number.to_string(), name.map(str::to_string)));
+            vec![ServerEvent::Call(CallNotice { device: "1000".into(), from: "7001".into(), caller, queue: queue.map(str::to_string) })]
+        };
+        assert_eq!(events(&queued, true), [], "repeated after a reconnect");
+        assert_eq!(events(&queued, false), notice(None, Some("Support")));
+        assert_eq!(events(&transferred, false), notice(Some(("00301112223", None)), Some("Support")));
+
+        // Transferred by somebody, without a queue, and with a name.
+        let mut by_hand = transferred.clone();
+        (by_hand["SESSION_ID"], by_hand["DI2_CALLING_DEVICE_NAME"]) = (json!("CD34_11000"), json!("Carol"));
+        assert_eq!(events(&by_hand, false), notice(Some(("00301112223", Some("Carol"))), None));
+
+        // A caller who hides the number, a direct call and other events tell nothing new.
+        let with = |key: &str, value: &str| {
+            let mut event = transferred.clone();
+            event[key] = json!(value);
+            event
+        };
+        for event in [with("DI2_CALLING_DEVICE_DN", ""), with("EVENT_CAUSE_TEXT", "NewCall"), with("EVENT__NAME", "CallClearedEvent"), json!(null)] {
+            assert_eq!(events(&event, false), []);
+        }
+        let (send, events) = s.on_frame(r#"{"service":"subscribeForCallNotificationsResponse","source":"callNotif","message":{"enabled":true}}"#).unwrap();
+        assert!(send.is_empty() && events.is_empty());
+    }
+
     #[test]
     fn rejected_login_and_new_session() {
         let (login, account, watch) = (login(), account(), Watchlist::default());
-        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: false, highest_seq: 40, ack_pending: false };
+        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: false, highest_seq: 40, ack_pending: false, queue: None };
         let err = s.on_frame(r#"{"source":"wsp","service":"errorValue","message":{"code":"AUTHENTICATION_FAILED"}}"#).unwrap_err();
         assert!(err.to_string().contains("AUTHENTICATION_FAILED"));
         // Without "attached" the server started a new session, so counting starts over.
@@ -412,7 +508,7 @@ mod tests {
         assert!(s.on_frame("not json at all").is_err());
         // Accounts without tenant send no heartbeat.
         let no_tenant = Account { tenant: Value::Null, contact_id: "c".into(), first_name: String::new(), last_name: String::new(), presence_id: None };
-        let s = Session { login: &login, account: &no_tenant, own_id: String::new(), watchlist: &watch, attached: true, highest_seq: 0, ack_pending: false };
+        let s = Session { login: &login, account: &no_tenant, own_id: String::new(), watchlist: &watch, attached: true, highest_seq: 0, ack_pending: false, queue: None };
         assert!(s.heartbeat().is_none());
     }
 
@@ -421,7 +517,7 @@ mod tests {
             "externalPresence":external,"calendarAdv":"","statusId":1267,"statusName":"Available","imState":im,"inlineText":"Bis 12 Uhr\nim Termin"},
             "service":"statusSnapShot","context":"","source":"pres","id":"Alice@example.org@mc.example.org"});
         let (login, account, watch) = (login(), account(), Watchlist::default());
-        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: true, highest_seq: 0, ack_pending: false };
+        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: true, highest_seq: 0, ack_pending: false, queue: None };
         match s.on_frame(&frame.to_string()).unwrap().1.pop() {
             Some(ServerEvent::Presence(p)) => p,
             other => panic!("no presence event: {other:?}"),
@@ -455,7 +551,7 @@ mod tests {
     #[test]
     fn watches_contacts() {
         let (login, account, watch) = (login(), account(), Watchlist::default());
-        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: true, highest_seq: 5, ack_pending: false };
+        let mut s = Session { login: &login, account: &account, own_id: "alice@example.org@mc.example.org".into(), watchlist: &watch, attached: true, highest_seq: 5, ack_pending: false, queue: None };
         // Our own id is never listed twice, even if the front end asks for it.
         *watch.lock().unwrap() = vec!["Bob@example.org@mc.example.org".into(), "ALICE@example.org@mc.example.org".into()];
         assert_eq!(

@@ -39,6 +39,9 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
   offline. Changes made elsewhere, e.g. in CX Ignite or by the server, show at once. The
   server and its own login (which need not be the MiCollab one) are entered in the settings;
   without them there is no button.
+- **Calls from a queue**: who really calls is shown while it still rings, not the number of the
+  announcement system that passes the call on, together with the name of the queue. MiCollab
+  tells this; the login of the contact center is not needed.
 - **Team**: with that login, a page of its own lists the agents of the user's agent groups,
   grouped by what they do (available, in a call, wrap-up, pause, do not disturb, signed off),
   with the reason, how long and their extension, updated as it changes.

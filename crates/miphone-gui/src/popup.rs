@@ -98,6 +98,8 @@ pub enum Choice {
 pub struct Content {
     /// The other side, written as `Name (number)` or just the number.
     pub peer: String,
+    /// Name of the queue of the contact center the call comes from; shown while it rings here.
+    pub queue: Option<String>,
     /// Their picture, if there is one.
     pub photo: Option<Photo>,
     /// `None` while it rings here.
@@ -255,7 +257,10 @@ fn caller(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
     let mut choice = None;
 
     let (state, colour) = match &content.talk {
-        None => (tr!("Eingehender Anruf", "Incoming call").to_string(), palette.accent),
+        None => match &content.queue {
+            Some(queue) => (trf!("Eingehender Anruf über {queue}", "Incoming call through {queue}"), palette.accent),
+            None => (tr!("Eingehender Anruf", "Incoming call").to_string(), palette.accent),
+        },
         Some(Talk { since: None, .. }) => (tr!("Ruft an ...", "Calling ...").to_string(), palette.accent),
         Some(Talk { since: Some(since), held, .. }) => {
             ui.ctx().request_repaint_after(Duration::from_millis(500)); // keeps the timer running
@@ -263,7 +268,7 @@ fn caller(ui: &mut egui::Ui, content: &Content) -> Option<Choice> {
             if *held { (trf!("Gehalten  {elapsed}", "On hold  {elapsed}"), palette.amber) } else { (trf!("Im Gespräch  {elapsed}", "In a call  {elapsed}"), palette.accent) }
         }
     };
-    let line = ui.add(egui::Label::new(egui::RichText::new(state).size(11.0).color(colour)).selectable(false));
+    let line = ui.add(egui::Label::new(egui::RichText::new(state).size(11.0).color(colour)).truncate().selectable(false));
     // A ringing call has to be answered or declined; one in progress may go on without the popup.
     if content.talk.is_some() {
         let place = egui::Rect::from_center_size(egui::pos2(ui.max_rect().right() - 6.0, line.rect.center().y), egui::vec2(22.0, 22.0));
@@ -464,10 +469,10 @@ mod tests {
 
     /// Draws the popup and clicks on this text; returns what came of it.
     fn click(peer: &str, talk: Option<Talk>, text: &str) -> Option<Choice> {
-        let choice = click_in(Content { peer: peer.into(), photo: None, talk: talk.clone() }, text);
+        let choice = click_in(Content { peer: peer.into(), queue: None, photo: None, talk: talk.clone() }, text);
         // It works the same with a picture.
         let photo = Photo::new(crate::pictures::sample([120, 170, 200], [40, 60, 90]));
-        assert_eq!(click_in(Content { peer: peer.into(), photo: Some(photo), talk }, text), choice);
+        assert_eq!(click_in(Content { peer: peer.into(), queue: None, photo: Some(photo), talk }, text), choice);
         choice
     }
 
@@ -505,6 +510,12 @@ mod tests {
         assert_eq!(click("Erika Muster (1001)", "Erika Muster"), None);
         assert_eq!(click("Erika Muster (1001)", "1001"), None);
         assert_eq!(click("0170 1234567", "0170 1234567"), None);
+    }
+
+    #[test]
+    fn names_the_queue_while_it_rings() {
+        let content = Content { peer: "00301112223".into(), queue: Some("Support".into()), photo: None, talk: None };
+        assert_eq!(click_in(content, tr!("Eingehender Anruf über Support", "Incoming call through Support")), None);
     }
 
     #[test]

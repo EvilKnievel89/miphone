@@ -207,6 +207,8 @@ enum Backend {
     /// The server's event channel is up; status changes now arrive at once.
     EventChannel,
     Presence(Presence),
+    /// More about a ringing call than SIP tells.
+    Call(wsp::CallNotice),
     /// The user's name as the server knows it.
     Profile { first_name: String, last_name: String },
     ContactPresence { id: String, presence: Presence },
@@ -466,6 +468,10 @@ async fn presence(
                 Some(ServerEvent::Presence(p)) => {
                     notify.send(Backend::Presence(p));
                     fetch = false; // carries the status itself
+                }
+                Some(ServerEvent::Call(notice)) => {
+                    notify.send(Backend::Call(notice));
+                    fetch = false;
                 }
                 Some(ServerEvent::ContactPresence { id, presence }) => {
                     notify.send(Backend::ContactPresence { id, presence });
@@ -1229,7 +1235,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|dialing|incoming|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=dial|call|dialing|incoming|queue|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -2017,7 +2023,7 @@ impl App {
             ("c3@demo".to_string(), seen("Idle", "Away", "Abwesend")),
         ]);
         self.history = vec![entry("Erika Muster (1001)", true, true, 95, 312), entry("0170 1234567", false, true, 40, 75), entry("1002", true, false, 12, 0)];
-        let call = |phase| CallSnapshot { peer: "Erika Muster (1001)".into(), incoming: true, phase, muted: false, codec: Some("opus".into()), levels: None };
+        let call = |phase| CallSnapshot { peer: "Erika Muster (1001)".into(), queue: None, incoming: true, phase, muted: false, codec: Some("opus".into()), levels: None };
         match variant {
             "dial" => self.dial = "03012".into(),
             "call" => {
@@ -2029,6 +2035,7 @@ impl App {
                 self.tracked = Some(Tracked { peer: "Erika Muster (1001)".into(), incoming: false, started: now, connected: None });
             }
             "incoming" => self.state.call = Some(CallSnapshot { codec: None, ..call(CallPhase::Incoming) }),
+            "queue" => self.state.call = Some(CallSnapshot { queue: Some("Kundendienst".into()), codec: None, ..call(CallPhase::Incoming) }),
             "history" => self.page = Page::History,
             "contacts" => self.page = Page::Contacts,
             "available" => (self.page, self.only_available) = (Page::Contacts, true),
@@ -2629,7 +2636,7 @@ impl App {
     fn popup_call(&self) -> Option<popup::Content> {
         self.popup_corner?;
         let Some(call) = &self.state.call else {
-            return self.popup_preview.map(|_| popup::Content { peer: "Erika Muster (1001)".into(), photo: None, talk: None });
+            return self.popup_preview.map(|_| popup::Content { peer: "Erika Muster (1001)".into(), queue: None, photo: None, talk: None });
         };
         if !(call.phase == CallPhase::Incoming || self.elsewhere) || self.popup_closed || self.closing.is_some() {
             return None;
@@ -2639,7 +2646,7 @@ impl App {
             CallPhase::Dialing => Some(popup::Talk { since: None, held: false, muted: call.muted }),
             CallPhase::Active | CallPhase::Held => Some(popup::Talk { since: Some(self.tracked.as_ref()?.connected?), held: call.phase == CallPhase::Held, muted: call.muted }),
         };
-        Some(popup::Content { peer: self.named(&call.peer), photo: self.caller_photo.clone(), talk })
+        Some(popup::Content { peer: self.named(&call.peer), queue: call.queue.clone(), photo: self.caller_photo.clone(), talk })
     }
 
     /// Finds out whether the user works with another program. A click on the popup changes
@@ -2844,6 +2851,10 @@ impl App {
                     self.status_line = trf!("Persönliche Nachricht: {text}", "Personal message: {text}");
                 }
                 Backend::EventChannel => self.status_line = tr!("Ereigniskanal zum MiCollab-Server verbunden.", "Event channel to the MiCollab server connected.").into(),
+                Backend::Call(notice) => {
+                    let own_phone = self.number.as_ref() == Some(&notice.device);
+                    self.send(Command::Notice { notice, own_phone });
+                }
                 Backend::ContactPresence { id, presence } => {
                     self.contact_presence.insert(id, presence);
                 }
@@ -3567,6 +3578,9 @@ impl App {
                     CallPhase::Held => (trf!("Gehalten  {elapsed}", "On hold  {elapsed}"), palette.amber),
                 };
                 ui.label(egui::RichText::new(text).monospace().size(12.0).color(colour));
+                if let Some(queue) = &call.queue {
+                    ui.add(egui::Label::new(egui::RichText::new(trf!("über {queue}", "through {queue}")).weak().small()).truncate());
+                }
                 if let Some(codec) = &call.codec {
                     ui.label(egui::RichText::new(codec.to_string()).weak().small());
                 }
@@ -5109,7 +5123,7 @@ mod tests {
     #[test]
     fn popup_shows_a_call_that_came_in() {
         let mut app = PhonePage::new("incoming").app;
-        assert_eq!(app.popup_call(), Some(popup::Content { peer: "Erika Muster (1001)".into(), photo: None, talk: None }));
+        assert_eq!(app.popup_call(), Some(popup::Content { peer: "Erika Muster (1001)".into(), queue: None, photo: None, talk: None }));
         app.popup_corner = None;
         assert_eq!(app.popup_call(), None, "switched off");
         app.popup_corner = Some(Corner::TopLeft);
@@ -5205,7 +5219,7 @@ mod tests {
             let mut page = PhonePage::new("phone");
             page.app.popup_corner = corner;
             page.app.page = super::Page::History;
-            let call = CallSnapshot { peer: "1001".into(), incoming: true, phase: CallPhase::Incoming, muted: false, codec: None, levels: None };
+            let call = CallSnapshot { peer: "1001".into(), queue: None, incoming: true, phase: CallPhase::Incoming, muted: false, codec: None, levels: None };
             let state = Snapshot { registered: true, call: Some(call), ..Snapshot::default() };
             let (app, ctx) = (&mut page.app, page.ctx.clone());
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.on_state(state.clone(), ui.ctx()));
