@@ -228,7 +228,7 @@ impl Client {
         let http = reqwest::Client::builder()
             .danger_accept_invalid_certs(cfg.tls_insecure)
             .timeout(std::time::Duration::from_secs(20))
-            .user_agent(cfg.user_agent.clone().unwrap_or_else(|| format!("miphone/{}", env!("CARGO_PKG_VERSION"))))
+            .user_agent(cfg.user_agent.clone().unwrap_or_else(|| crate::identity::HTTP_USER_AGENT.to_string()))
             .build()?;
         Ok(Client {
             http,

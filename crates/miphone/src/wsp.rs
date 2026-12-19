@@ -16,11 +16,10 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::identity::CLIENT_TYPE;
 use crate::micollab::Account;
 use crate::provision::percent_decode;
 
-/// Client type the MiCollab client for Windows reports; the server knows its clients by this.
-const CLIENT_TYPE: &str = "UCA_Win10/10.3.8";
 const PORT: u16 = 36008;
 const HEARTBEAT: Duration = Duration::from_secs(180);
 const ACK_DELAY: Duration = Duration::from_secs(1);
@@ -411,7 +410,7 @@ mod tests {
         assert!(events.is_empty());
         assert_eq!(
             send,
-            vec![json!({"dest":"proxy","user":"alice@example.org","passwd":"pw","clientType":"UCA_Win10/10.3.8","WspCommand":"attach","capabilities":"reliable","wspSeq":0})]
+            vec![json!({"dest":"proxy","user":"alice@example.org","passwd":"pw","clientType":CLIENT_TYPE,"WspCommand":"attach","capabilities":"reliable","wspSeq":0})]
         );
         assert!(s.heartbeat().is_none(), "no heartbeat before the login is confirmed");
 

@@ -334,7 +334,7 @@ impl Client {
         let http = reqwest::Client::builder()
             .danger_accept_invalid_certs(login.tls_insecure)
             .timeout(Duration::from_secs(20))
-            .user_agent(format!("miphone/{}", env!("CARGO_PKG_VERSION")))
+            .user_agent(crate::identity::HTTP_USER_AGENT)
             .build()?;
         Ok(Client { http, host, login: login.clone(), token: Mutex::new(None) })
     }

@@ -7,6 +7,7 @@ pub mod config;
 pub mod cx;
 pub mod dns;
 pub mod headset;
+pub mod identity;
 pub mod lang;
 pub mod media;
 pub mod micollab;

@@ -1,5 +1,5 @@
 use crate::media::AudioCodec;
-use crate::{tr, trf};
+use crate::{identity, tr, trf};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
@@ -214,17 +214,14 @@ impl SipConfig {
     /// ("Incompatible device type" otherwise), so by default we present ourselves like the
     /// MiCollab softphone does: as a Mitel UC endpoint.
     pub fn user_agent(&self) -> String {
-        self.user_agent.clone().unwrap_or_else(|| {
-            let device = if self.acd { "Mitel-Single-Line-UC-Endpoint" } else { "Mitel-UC-Endpoint" };
-            format!("{device} (UCA_Win10/10.3.8/undefined/Microsoft Windows NT 10.0)")
-        })
+        self.user_agent.clone().unwrap_or_else(|| identity::sip_user_agent(self.acd))
     }
 
     /// Value of the `X-Aastra-Id` header (device type, model, version and a device id), if any.
     pub fn aastra_id(&self) -> Option<String> {
         match &self.aastra_id {
             Some(explicit) => Some(explicit.clone()).filter(|v| !v.trim().is_empty()),
-            None => Some(format!("type=\"32\" model=\"02\" version=\"10.3.8.0\" mac=\"{}\"", self.device_id())),
+            None => Some(identity::aastra_id(&self.device_id())),
         }
     }
 
@@ -283,14 +280,14 @@ teleworker = false
     #[test]
     fn identifies_as_uc_endpoint_by_default() {
         let mut c = Config::parse("[sip]\nserver = \"s\"\nuser = \"u\"\n").unwrap().sip;
-        assert_eq!(c.user_agent(), "Mitel-UC-Endpoint (UCA_Win10/10.3.8/undefined/Microsoft Windows NT 10.0)");
+        assert_eq!(c.user_agent(), identity::sip_user_agent(false));
         let id = c.aastra_id().unwrap();
-        assert!(id.starts_with("type=\"32\" model=\"02\" version=\"10.3.8.0\" mac=\""), "{id}");
         let mac = id.rsplit('"').nth(1).unwrap();
+        assert_eq!(id, identity::aastra_id(mac));
         assert!(mac.len() == 12 && mac.chars().all(|ch| ch.is_ascii_hexdigit()), "{mac}");
         assert_eq!(c.aastra_id(), Some(id.clone()), "stable from call to call");
         c.acd = true;
-        assert!(c.user_agent().starts_with("Mitel-Single-Line-UC-Endpoint ("));
+        assert_eq!(c.user_agent(), identity::sip_user_agent(true));
         // Another account on the same machine gets another device id.
         c.user = "other".into();
         assert_ne!(c.aastra_id(), Some(id));

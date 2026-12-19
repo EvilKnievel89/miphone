@@ -18,9 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use crate::config::MicollabConfig;
-
-/// Version reported to the config server; profiles can depend on the client version.
-const CLIENT_VERSION: &str = "10.3.8";
+use crate::identity::{CLIENT_VERSION, HTTP_USER_AGENT};
 
 /// One SIP account of the profile: the one at the PBX itself or the one at the border
 /// gateway (teleworker).
@@ -191,7 +189,7 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(cfg.tls_insecure)
         .timeout(std::time::Duration::from_secs(20))
-        .user_agent(cfg.user_agent.clone().unwrap_or_else(|| format!("miphone/{}", env!("CARGO_PKG_VERSION"))))
+        .user_agent(cfg.user_agent.clone().unwrap_or_else(|| HTTP_USER_AGENT.to_string()))
         .build()?;
     let http = Http { client, verbose, cfg };
     let login = login_name(&cfg.server, &cfg.user);

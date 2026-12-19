@@ -138,7 +138,7 @@ fn choose(published: Vec<Published>, repository: &str, current: &str) -> Option<
 
 fn client(timeout: Duration) -> Result<reqwest::Client> {
     Ok(reqwest::Client::builder()
-        .user_agent(concat!("miphone/", env!("CARGO_PKG_VERSION")))
+        .user_agent(crate::identity::HTTP_USER_AGENT)
         .connect_timeout(Duration::from_secs(15))
         .timeout(timeout)
         .build()?)
