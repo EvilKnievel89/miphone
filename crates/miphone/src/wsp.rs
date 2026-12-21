@@ -47,16 +47,17 @@ pub enum ServerEvent {
 }
 
 /// What the server tells about a call that comes from a queue of the contact center or is
-/// transferred while it rings. In SIP such a call names only who passes it on, e.g. a port of
-/// the announcement system, until it is answered.
+/// transferred while it rings. In SIP such a call names only what it came through, the queue or
+/// a port of the announcement system, until it is answered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallNotice {
     /// Number of the phone that rings.
     pub device: String,
-    /// Number of who passes the call on.
-    pub from: String,
-    /// Who really calls, once the server knows: the number, and the name if it has one.
-    pub caller: Option<(String, Option<String>)>,
+    /// Numbers of what the call came through; SIP may name any of them as the caller.
+    pub via: Vec<String>,
+    /// Who calls as far as the server knows: the number, and the name if it has one. For a
+    /// call the announcement system still has to hand over, that is its port at first.
+    pub caller: (String, Option<String>),
     /// Name of the queue the call comes from.
     pub queue: Option<String>,
 }
@@ -166,9 +167,9 @@ struct Session<'a> {
     /// Highest sequence number received; sent with every frame and in acknowledgements.
     highest_seq: u64,
     ack_pending: bool,
-    /// The last call from a queue: its session and the name of the queue. Only the first event
-    /// of a call names the queue, and only a later one the caller.
-    queue: Option<(String, String)>,
+    /// The last call from a queue: its session, and number and name of the queue. Only the
+    /// first event of a call names the queue.
+    queue: Option<(String, Option<String>, Option<String>)>,
 }
 
 impl Session<'_> {
@@ -184,21 +185,23 @@ impl Session<'_> {
             return None;
         }
         let (device, session) = (text("THIS_DEVICE_NUM")?, text("SESSION_ID"));
-        match text("EVENT_CAUSE_TEXT")?.as_str() {
+        let passed_on_by = match text("EVENT_CAUSE_TEXT")?.as_str() {
             "ACDCallReceived" => {
-                let queue = text("DI2_ORIG_DEST_DEVICE_NAME").or_else(|| text("DI_ACD_AGENT_GROUP_NAME"));
-                self.queue = session.zip(queue.clone());
-                Some(CallNotice { device, from: text("DI2_CALLING_DEVICE_DN")?, caller: None, queue })
+                let name = text("DI2_ORIG_DEST_DEVICE_NAME").or_else(|| text("DI_ACD_AGENT_GROUP_NAME"));
+                self.queue = session.clone().map(|session| (session, text("DI2_ORIG_DEST_DEVICE_DN"), name));
+                None
             }
-            "TransferredCall" => {
-                let number = text("DI2_CALLING_DEVICE_DN")?;
-                // Without a name the server repeats the number in its place.
-                let name = text("DI2_CALLING_DEVICE_NAME").filter(|name| *name != number);
-                let queue = self.queue.as_ref().filter(|(of, _)| Some(of) == session.as_ref()).map(|(_, name)| name.clone());
-                Some(CallNotice { device, from: text("TRANS_FROM").or_else(|| text("DI2_TRANS_DEVICE_DN"))?, caller: Some((number, name)), queue })
-            }
-            _ => None,
-        }
+            "TransferredCall" => text("TRANS_FROM").or_else(|| text("DI2_TRANS_DEVICE_DN")),
+            _ => return None,
+        };
+        let (queue_number, queue) = match &self.queue {
+            Some((of, number, name)) if Some(of) == session.as_ref() => (number.clone(), name.clone()),
+            _ => (None, None),
+        };
+        let number = text("DI2_CALLING_DEVICE_DN")?;
+        // Without a name the server repeats the number in its place.
+        let name = text("DI2_CALLING_DEVICE_NAME").filter(|name| *name != number);
+        Some(CallNotice { device, via: passed_on_by.into_iter().chain(queue_number).collect(), caller: (number, name), queue })
     }
 
     /// Handles one frame from the server. Returns the frames to send and the events to report.
@@ -469,18 +472,26 @@ mod tests {
             "DI_ACD_AGENT_GROUP_NAME":"Support-Team","SESSION_ID":"AB12_11000"});
         let transferred = json!({"EVENT__NAME":"CallReceivedEvent","EVENT_CAUSE_TEXT":"TransferredCall","THIS_DEVICE_NUM":"1000","DI2_CALLING_DEVICE_DN":"00301112223",
             "DI2_CALLING_DEVICE_NAME":"00301112223","DI2_ORIG_DEST_DEVICE_DN":"7001","DI2_ORIG_DEST_DEVICE_NAME":"IVR Ports","TRANS_FROM":"7001","SESSION_ID":"AB12_11000"});
-        let notice = |caller: Option<(&str, Option<&str>)>, queue: Option<&str>| {
-            let caller = caller.map(|(number, name)| (number.to_string(), name.map(str::to_string)));
-            vec![ServerEvent::Call(CallNotice { device: "1000".into(), from: "7001".into(), caller, queue: queue.map(str::to_string) })]
+        let notice = |via: &[&str], (number, name): (&str, Option<&str>), queue: Option<&str>| {
+            let via = via.iter().map(|number| number.to_string()).collect();
+            vec![ServerEvent::Call(CallNotice { device: "1000".into(), via, caller: (number.into(), name.map(str::to_string)), queue: queue.map(str::to_string) })]
         };
         assert_eq!(events(&queued, true), [], "repeated after a reconnect");
-        assert_eq!(events(&queued, false), notice(None, Some("Support")));
-        assert_eq!(events(&transferred, false), notice(Some(("00301112223", None)), Some("Support")));
+        assert_eq!(events(&queued, false), notice(&["7105"], ("7001", Some("IVR Ports")), Some("Support")));
+        assert_eq!(events(&transferred, false), notice(&["7001", "7105"], ("00301112223", None), Some("Support")));
+
+        // The announcement was over before it rang: the first event names the caller, and no
+        // other follows.
+        let mut direct = queued.clone();
+        for key in ["DI2_CALLING_DEVICE_DN", "DI2_CALLING_DEVICE_NAME"] {
+            direct[key] = json!("00301112223");
+        }
+        assert_eq!(events(&direct, false), notice(&["7105"], ("00301112223", None), Some("Support")));
 
         // Transferred by somebody, without a queue, and with a name.
         let mut by_hand = transferred.clone();
         (by_hand["SESSION_ID"], by_hand["DI2_CALLING_DEVICE_NAME"]) = (json!("CD34_11000"), json!("Carol"));
-        assert_eq!(events(&by_hand, false), notice(Some(("00301112223", Some("Carol"))), None));
+        assert_eq!(events(&by_hand, false), notice(&["7001"], ("00301112223", Some("Carol")), None));
 
         // A caller who hides the number, a direct call and other events tell nothing new.
         let with = |key: &str, value: &str| {

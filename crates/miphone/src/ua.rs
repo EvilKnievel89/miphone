@@ -139,8 +139,8 @@ struct Call {
     peer: String,
     /// Name of the queue the call comes from.
     queue: Option<String>,
-    /// Number of who passed the call on, once the caller took its place in `peer`.
-    passed_on_by: Option<String>,
+    /// Numbers of what the call came through, once the caller took their place in `peer`.
+    passed_on_by: Vec<String>,
     ringing_reported: bool,
     /// Our last SDP, the basis for offers we make inside the dialog.
     local_sdp: Option<AudioSdp>,
@@ -177,7 +177,7 @@ impl Call {
             sdp_version: sdp_id,
             peer,
             queue: None,
-            passed_on_by: None,
+            passed_on_by: Vec::new(),
             ringing_reported: incoming,
             local_sdp: None,
             remote_sdp: None,
@@ -1121,16 +1121,15 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     /// Takes over who really calls, and through which queue, while a call rings here. SIP names
     /// the caller only once the call is answered.
     fn on_notice(&mut self, notice: CallNotice, own_phone: bool) {
-        let Some(call) = self.call.as_mut() else {
+        // Another call may be about to end while the server already tells about the next one.
+        let Some(call) = self.call.as_mut().filter(|call| call.incoming && call.state == CallState::Ringing) else {
             self.notice = Some((Instant::now(), notice));
             return;
         };
-        if !call.incoming || call.state != CallState::Ringing {
-            return;
-        }
         let invited_by = call.invite.header("P-Asserted-Identity").or_else(|| call.invite.header("From")).and_then(|v| user_of_uri(uri_of(v)));
         let shown = number_in(&call.peer).to_string();
-        let same_call = [Some(shown.as_str()), invited_by].contains(&Some(notice.from.as_str()));
+        let (number, name) = notice.caller;
+        let same_call = notice.via.iter().chain([&number]).any(|n| *n == shown || Some(n.as_str()) == invited_by);
         // A queue gives calls only to a phone that is free, so it has to be the one that rings,
         // even if SIP names it by another number.
         if !same_call && !(own_phone && notice.queue.is_some()) {
@@ -1139,10 +1138,13 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         if notice.queue.is_some() {
             call.queue = notice.queue;
         }
-        let Some((number, name)) = notice.caller.filter(|(number, _)| *number != shown) else { return };
+        if number == shown {
+            return;
+        }
         let peer = peer_label(name.as_deref(), &number);
         call.peer = peer.clone();
-        call.passed_on_by.get_or_insert(shown);
+        call.passed_on_by.extend(notice.via.into_iter().chain([shown]));
+        call.passed_on_by.retain(|by| *by != number);
         say!(self, "Der Anruf kommt von {peer}.", "The call is from {peer}.");
     }
 
@@ -1171,7 +1173,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         let Some(number) = user_of_uri(uri_of(identity)).filter(|n| !n.is_empty()) else { return };
         let name = display_name_of(identity);
         let Some(call) = self.call.as_mut() else { return };
-        if call.passed_on_by.as_deref() == Some(number) {
+        if call.passed_on_by.iter().any(|by| by == number) {
             return; // we know better who calls
         }
         let same_number = number_in(&call.peer) == number;
@@ -2199,9 +2201,9 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
     async fn shows_who_calls_through_a_queue() {
         let (mut server, tx, handle, mut events) = start_watched("[\"PCMA\", \"PCMU\"]");
         register(&mut server).await;
-        let notice = |from: &str, caller: Option<(&str, Option<&str>)>, queue: Option<&str>, own_phone: bool| {
-            let caller = caller.map(|(number, name)| (number.to_string(), name.map(str::to_string)));
-            Command::Notice { notice: CallNotice { device: "1000".into(), from: from.into(), caller, queue: queue.map(str::to_string) }, own_phone }
+        let notice = |via: &[&str], (number, name): (&str, Option<&str>), queue: Option<&str>, own_phone: bool| {
+            let via = via.iter().map(|number| number.to_string()).collect();
+            Command::Notice { notice: CallNotice { device: "1000".into(), via, caller: (number.into(), name.map(str::to_string)), queue: queue.map(str::to_string) }, own_phone }
         };
         let request = |method: &str, call: &str, cseq: u32, to_tag: &str, identity: &str| {
             let mut m = Message::request(method, CONTACT_URI);
@@ -2230,12 +2232,12 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
         assert_eq!(server.recv().await.status(), Some(100));
         let ringing = server.recv().await;
         assert_eq!(shown(&mut events).await, call("IVR Ports (7001)", None));
-        tx.send(notice("7001", None, Some("Support"), false)).await.unwrap();
+        tx.send(notice(&["7105"], ("7001", Some("IVR Ports")), Some("Support"), false)).await.unwrap();
         assert_eq!(shown(&mut events).await, call("IVR Ports (7001)", Some("Support")));
         // About another call: nothing is taken over, so the next change is that of the one after.
-        tx.send(notice("7002", Some(("555", None)), None, true)).await.unwrap();
-        tx.send(notice("7002", Some(("555", None)), Some("Sales"), false)).await.unwrap();
-        tx.send(notice("7001", Some(("00301112223", None)), Some("Support"), false)).await.unwrap();
+        tx.send(notice(&["7002"], ("555", None), None, true)).await.unwrap();
+        tx.send(notice(&["7002"], ("555", None), Some("Sales"), false)).await.unwrap();
+        tx.send(notice(&["7001", "7105"], ("00301112223", None), Some("Support"), false)).await.unwrap();
         assert_eq!(shown(&mut events).await, call("00301112223", Some("Support")));
 
         // SIP still names the port, which must not come back; then it names the caller as well.
@@ -2253,20 +2255,49 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
         server.send(&request("INVITE", "q2", 1, "", PORT)).await;
         assert_eq!((server.recv().await.status(), server.recv().await.status()), (Some(100), Some(180)));
         assert_eq!(shown(&mut events).await, call("IVR Ports (7001)", None));
-        tx.send(notice("7002", Some(("1002", Some("Dave"))), Some("Support"), true)).await.unwrap();
+        tx.send(notice(&["7002"], ("1002", Some("Dave")), Some("Support"), true)).await.unwrap();
         assert_eq!(shown(&mut events).await, call("Dave (1002)", Some("Support")));
         server.send(&request("CANCEL", "q2", 1, "", PORT)).await;
         assert_eq!((server.recv().await.status(), server.recv().await.status()), (Some(200), Some(487)));
         assert_eq!(shown(&mut events).await, None);
 
         // The notice can be faster than the call.
-        tx.send(notice("7001", Some(("00301112223", None)), Some("Support"), true)).await.unwrap();
+        tx.send(notice(&["7001"], ("00301112223", None), Some("Support"), true)).await.unwrap();
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(50)).await;
         server.send(&request("INVITE", "q3", 1, "", PORT)).await;
         assert_eq!((server.recv().await.status(), server.recv().await.status()), (Some(100), Some(180)));
         assert_eq!(shown(&mut events).await, call("00301112223", Some("Support")));
         server.send(&request("CANCEL", "q3", 1, "", PORT)).await;
+        assert_eq!((server.recv().await.status(), server.recv().await.status()), (Some(200), Some(487)));
+        assert_eq!(shown(&mut events).await, None);
+
+        // SIP names the queue, and the server the caller right away. The phone need not be known
+        // as the own one for that. The caller stays when SIP names the queue again.
+        const QUEUE: &str = "<sip:7105@10.0.0.1:5061;transport=tls>";
+        server.send(&request("INVITE", "q4", 1, "", QUEUE)).await;
+        assert_eq!(server.recv().await.status(), Some(100));
+        let ringing = server.recv().await;
+        assert_eq!(shown(&mut events).await, call("7105", None));
+        tx.send(notice(&["7105"], ("00301112223", None), Some("Support"), false)).await.unwrap();
+        assert_eq!(shown(&mut events).await, call("00301112223", Some("Support")));
+        let to_tag = format!(";tag={}", tag_of(ringing.header("To").unwrap()).unwrap());
+        server.send(&request("UPDATE", "q4", 2, &to_tag, QUEUE)).await;
+        assert_eq!(server.recv().await.status(), Some(200));
+        tx.send(Command::Answer).await.unwrap();
+        assert_eq!(server.recv().await.status(), Some(200));
+        assert_eq!(shown(&mut events).await, call("00301112223", Some("Support")));
+
+        // The next call is announced before this one is over.
+        tx.send(notice(&["7105"], ("1002", None), Some("Support"), true)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        server.send(&request("BYE", "q4", 3, &to_tag, QUEUE)).await;
+        assert_eq!(server.recv().await.status(), Some(200));
+        assert_eq!(shown(&mut events).await, None);
+        server.send(&request("INVITE", "q5", 1, "", QUEUE)).await;
+        assert_eq!((server.recv().await.status(), server.recv().await.status()), (Some(100), Some(180)));
+        assert_eq!(shown(&mut events).await, call("1002", Some("Support")));
+        server.send(&request("CANCEL", "q5", 1, "", QUEUE)).await;
         assert_eq!((server.recv().await.status(), server.recv().await.status()), (Some(200), Some(487)));
         quit(&mut server, tx, handle).await;
     }
