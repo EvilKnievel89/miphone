@@ -12,13 +12,26 @@ pub struct Target {
     pub weight: u16,
 }
 
+impl Target {
+    /// A server that is known without DNS naming it.
+    pub fn single(host: &str, port: u16) -> Target {
+        Target { host: host.to_string(), port, priority: 0, weight: 0 }
+    }
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
 /// The servers for SIP over TLS at `domain` (`_sips._tcp.<domain>`), the one to try first in
 /// front. Without such records the domain itself is the server, at the default port.
-pub async fn sip_tls_servers(domain: &str) -> Vec<(String, u16)> {
+pub async fn sip_tls_servers(domain: &str) -> Vec<Target> {
     let name = format!("_sips._tcp.{domain}");
     match order(query_srv(&name).await) {
-        targets if targets.is_empty() => vec![(domain.to_string(), DEFAULT_TLS_PORT)],
-        targets => targets.into_iter().map(|t| (t.host, t.port)).collect(),
+        targets if targets.is_empty() => vec![Target::single(domain, DEFAULT_TLS_PORT)],
+        targets => targets,
     }
 }
 
@@ -116,6 +129,6 @@ mod tests {
     #[tokio::test]
     async fn falls_back_to_the_domain_itself() {
         // `.invalid` never resolves (RFC 2606).
-        assert_eq!(sip_tls_servers("nothing.invalid").await, [("nothing.invalid".to_string(), 5061)]);
+        assert_eq!(sip_tls_servers("nothing.invalid").await, [Target::single("nothing.invalid", 5061)]);
     }
 }

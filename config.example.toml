@@ -41,6 +41,7 @@ user = "vorname.nachname@example.org"
 # codecs = ["PCMA", "PCMU"]
 
 # Gewuenschte Gueltigkeit der Registrierung in Sekunden (der Server kann kuerzen).
+# Nennt DNS die Server (SRV, Port 0), sind es hoechstens 300, wie beim Originalclient.
 # expires = 1800
 
 # Nach der Registrierung das Ereignis "mihotdesk" abonnieren, wie es der Originalclient tut.

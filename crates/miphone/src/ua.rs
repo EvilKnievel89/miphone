@@ -7,6 +7,7 @@
 use crate::{tr, trf};
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::pin::Pin;
 
 use anyhow::{anyhow, Context, Result};
 use misip::digest::{Challenge, Session};
@@ -17,8 +18,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, WriteHalf};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, timeout, Duration, Instant};
+use tokio_native_tls::{TlsConnector, TlsStream};
 
 use crate::config::SipConfig;
+use crate::dns::Target;
 use crate::media::{AudioCodec, AudioSettings, Levels, Media, MediaConfig};
 use crate::ringtone::{Ringer, Signal};
 use crate::wsp::CallNotice;
@@ -71,6 +74,12 @@ pub enum CallPhase {
 
 /// How long the busy tone sounds after a call to a busy number.
 const BUSY_TONE: Duration = Duration::from_secs(4);
+
+/// Long enough to stand for "never" on a timer.
+const FAR: Duration = Duration::from_secs(365 * 24 * 3600);
+
+/// How soon to try again what has to wait for the end of a call.
+const AFTER_CALL: Duration = Duration::from_secs(10);
 
 /// How long a notice about a call waits for the call itself. Normally the call is first.
 const NOTICE_LIFE: Duration = Duration::from_secs(2);
@@ -245,6 +254,8 @@ struct Ua<'a, S> {
     reg_call_id: String,
     reg_tag: String,
     registered: bool,
+    /// The server accepted the registration at least once on this connection.
+    accepted: bool,
     unregistering: bool,
     unregistered: bool,
     next_register: Instant,
@@ -266,9 +277,81 @@ struct Ua<'a, S> {
     connected_tone: Option<Ringer>,
     /// There was a call in progress when the tones were last looked at.
     was_connected: bool,
+    /// Lifetime of the registration to ask for.
+    expires: u32,
+    /// Set for a server that is watched: whether it still answers.
+    watch: Option<Watch>,
+    /// There is another server to go to if this one refuses us.
+    elsewhere: bool,
+    /// The server refused us or fell silent; another one has to be tried.
+    useless: bool,
+    /// What the server has to answer, and until when.
+    awaited: Option<(Awaited, Instant)>,
+    /// When to ask for a sign of life; `None` if the server does not answer such requests.
+    next_ping: Option<Instant>,
+    ping_interval: Duration,
 }
 
-/// Runs one connection until the softphone signs off (`Ok`) or the connection fails (`Err`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Awaited {
+    /// OPTIONS, which a server need not know.
+    Ping,
+    /// REGISTER, which it has to answer.
+    Register,
+}
+
+/// How the servers of a cluster are looked after.
+#[derive(Clone, Copy)]
+struct Watch {
+    /// How long a server may take to answer before it counts as failed.
+    answer: Duration,
+    /// How often a silent server is asked for a sign of life, unless it names an interval itself.
+    ping: Duration,
+    /// How often a better server is looked for, while connected to one that only stands in.
+    /// Not quite the time after which the registration is renewed, so that the two do not meet.
+    switchback: Duration,
+}
+
+const WATCH: Watch = Watch { answer: Duration::from_secs(10), ping: Duration::from_secs(60), switchback: Duration::from_millis(149_500) };
+
+/// The longest wait for a better server that accepts connections but turned us away again and again.
+const MAX_SWITCHBACK: Duration = Duration::from_secs(40 * 60);
+
+/// Lifetime of the registration at servers found via DNS, as the Mitel client asks for it.
+const CLUSTER_EXPIRES: u32 = 300;
+
+/// How long opening a connection and its TLS handshake may take, each.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+type Opening<S> = Pin<Box<dyn Future<Output = Result<(S, SocketAddr)>> + Send>>;
+/// Opens a connection to a server; gives it with our own address.
+type Open<S> = Box<dyn Fn(Target) -> Opening<S> + Send + Sync>;
+
+/// The place of a connection among the servers of a cluster.
+struct Place<'a, S> {
+    /// What the server is called in messages.
+    name: String,
+    /// `None` for a server that stands alone and is not found via DNS.
+    watch: Option<Watch>,
+    /// There is another server to try if this one is of no use.
+    elsewhere: bool,
+    /// The servers to prefer to this one.
+    better: &'a [Target],
+    open: Option<&'a Open<S>>,
+}
+
+/// How a connection ended, unless it was lost.
+enum Outcome<S> {
+    End(End),
+    /// A better server is back, here is the connection to it. We signed off at the old one.
+    Better { index: usize, stream: S, local: SocketAddr },
+    /// The server is of no use at the moment: it refuses us or does not answer.
+    Useless(anyhow::Error),
+}
+
+/// Runs until the softphone signs off (`Ok`) or the connection fails (`Err`). If DNS names
+/// several servers, a failed one is replaced by the next, and by the better one again once
+/// that is back.
 pub async fn run(
     cfg: &SipConfig,
     password: &str,
@@ -279,26 +362,14 @@ pub async fn run(
 ) -> Result<End> {
     let (host, port) = cfg.connect_to();
     // Port 0: DNS names the servers; they are tried in its order until one answers.
-    let servers = if port == 0 { crate::dns::sip_tls_servers(host).await } else { vec![(host.to_string(), port)] };
-    let mut connected = None;
-    let mut failures = Vec::new();
-    for (target, port) in &servers {
-        // A PBX address that is only reachable inside the company network would otherwise keep
-        // the attempt (and a pending change to the other account) waiting for the system's timeout.
-        match tokio::time::timeout(std::time::Duration::from_secs(8), TcpStream::connect((target.as_str(), *port))).await {
-            Ok(Ok(tcp)) => {
-                connected = Some((tcp, *port));
-                break;
-            }
-            Ok(Err(e)) => failures.push(format!("{target}:{port}: {e}")),
-            Err(_) => failures.push(trf!("{target}:{port}: Zeitueberschreitung", "{target}:{port}: timeout")),
-        }
-    }
-    let Some((tcp, port)) = connected else {
-        return Err(anyhow!(trf!("Verbindung zu {}", "Connection to {}", failures.join("; "))));
-    };
-    tcp.set_nodelay(true).ok();
-    let local = tcp.local_addr()?;
+    let (servers, watch) = if port == 0 { (crate::dns::sip_tls_servers(host).await, Some(WATCH)) } else { (vec![Target::single(host, port)], None) };
+    let connector = tls_connector(cfg)?;
+    let host = host.to_string();
+    let open: Open<TlsStream<TcpStream>> = Box::new(move |server| Box::pin(open_tls(connector.clone(), host.clone(), server)));
+    run_on(&servers, watch, open, cfg, password, verbose, audio, events, cmds).await
+}
+
+fn tls_connector(cfg: &SipConfig) -> Result<TlsConnector> {
     let mut builder = native_tls::TlsConnector::builder();
     if cfg.tls_insecure {
         builder.danger_accept_invalid_certs(true);
@@ -320,15 +391,26 @@ pub async fn run(
         // is not compared; the certificate still has to be issued by a trusted authority.
         builder.danger_accept_invalid_hostnames(true);
     }
-    let connector = tokio_native_tls::TlsConnector::from(builder.build()?);
-    let tls = connector.connect(host, tcp).await.with_context(|| trf!("TLS-Handshake mit {host}:{port}", "TLS handshake with {host}:{port}"))?;
-    run_stream(tls, local, cfg, password, verbose, audio, events, cmds).await
+    Ok(TlsConnector::from(builder.build()?))
 }
 
-/// Runs the user agent on an established, reliable byte stream. `local` is the address put into Via and Contact.
-pub async fn run_stream<S>(
-    stream: S,
-    local: SocketAddr,
+/// Connects to a server. Its certificate is for `domain`, whatever server DNS named for that.
+async fn open_tls(connector: TlsConnector, domain: String, server: Target) -> Result<(TlsStream<TcpStream>, SocketAddr)> {
+    let too_long = || anyhow!(tr!("Zeitueberschreitung", "timeout"));
+    // A PBX address that is only reachable inside the company network would otherwise keep
+    // the attempt (and a pending change to the other account) waiting for the system's timeout.
+    let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect((server.host.as_str(), server.port))).await.map_err(|_| too_long())??;
+    tcp.set_nodelay(true).ok();
+    let local = tcp.local_addr()?;
+    let tls = timeout(CONNECT_TIMEOUT, connector.connect(&domain, tcp)).await.map_err(|_| too_long()).and_then(|r| Ok(r?)).context(tr!("TLS-Handshake", "TLS handshake"))?;
+    Ok((tls, local))
+}
+
+/// Runs the user agent on the first of the servers that is of use.
+async fn run_on<S>(
+    servers: &[Target],
+    watch: Option<Watch>,
+    open: Open<S>,
     cfg: &SipConfig,
     password: &str,
     verbose: bool,
@@ -336,6 +418,83 @@ pub async fn run_stream<S>(
     events: &mpsc::UnboundedSender<Event>,
     cmds: &mut mpsc::Receiver<Command>,
 ) -> Result<End>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let mut watch = watch;
+    let mut codecs = cfg.codecs.clone();
+    let mut failures = Vec::new();
+    let mut index = 0;
+    // The connection to a better server, opened while another one stood in.
+    let mut ready = None;
+    while let Some(server) = servers.get(index) {
+        let returned = ready.is_some();
+        let opened = match ready.take() {
+            Some(connection) => Ok(connection),
+            None => open(server.clone()).await,
+        };
+        let error = match opened {
+            Err(e) => e,
+            Ok((stream, local)) => {
+                let place = Place {
+                    name: if servers.len() > 1 { server.to_string() } else { cfg.host_port() },
+                    watch,
+                    elsewhere: index + 1 < servers.len(),
+                    // Servers of the same priority are as good as this one.
+                    better: &servers[..servers.partition_point(|s| s.priority < server.priority)],
+                    open: Some(&open),
+                };
+                match converse(stream, local, place, &mut codecs, cfg, password, verbose, audio.clone(), events, cmds).await? {
+                    Outcome::End(end) => return Ok(end),
+                    Outcome::Better { index: better, stream, local } => {
+                        index = better;
+                        ready = Some((stream, local));
+                        failures.clear();
+                        continue;
+                    }
+                    Outcome::Useless(e) => {
+                        // It takes connections, but is not ready yet: do not leave the server
+                        // that stands in for it that often.
+                        if let Some(watch) = watch.as_mut().filter(|_| returned) {
+                            watch.switchback = (watch.switchback * 2).min(MAX_SWITCHBACK);
+                        }
+                        e
+                    }
+                }
+            }
+        };
+        if let Some(next) = servers.get(index + 1) {
+            let _ = events.send(Event::Log(trf!("{server}: {error:#}. Weiter mit {next}.", "{server}: {error:#}. Going on with {next}.")));
+        }
+        failures.push(format!("{server}: {error:#}"));
+        index += 1;
+    }
+    Err(anyhow!(trf!("Verbindung zu {}", "Connection to {}", failures.join("; "))))
+}
+
+/// Looks for a better server; gives the connection to the first one that takes it.
+async fn find_better<S>(better: &[Target], open: &Open<S>) -> Option<(usize, S, SocketAddr)> {
+    for (index, server) in better.iter().enumerate() {
+        if let Ok((stream, local)) = open(server.clone()).await {
+            return Some((index, stream, local));
+        }
+    }
+    None
+}
+
+/// Runs the user agent on an established, reliable byte stream. `local` is the address put into Via and Contact.
+async fn converse<S>(
+    stream: S,
+    local: SocketAddr,
+    place: Place<'_, S>,
+    codecs: &mut Vec<String>,
+    cfg: &SipConfig,
+    password: &str,
+    verbose: bool,
+    audio: Option<AudioSettings>,
+    events: &mpsc::UnboundedSender<Event>,
+    cmds: &mut mpsc::Receiver<Command>,
+) -> Result<Outcome<S>>
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
@@ -372,7 +531,7 @@ where
         cfg,
         password,
         verbose,
-        codecs: cfg.codecs.clone(),
+        codecs: codecs.clone(),
         wr,
         local,
         audio,
@@ -384,6 +543,7 @@ where
         reg_call_id: random_hex(16),
         reg_tag: random_hex(10),
         registered: false,
+        accepted: false,
         unregistering: false,
         unregistered: false,
         next_register: Instant::now(),
@@ -397,8 +557,38 @@ where
         after_call: None,
         connected_tone: None,
         was_connected: false,
+        expires: if place.watch.is_some() { cfg.expires.min(CLUSTER_EXPIRES) } else { cfg.expires },
+        watch: place.watch,
+        elsewhere: place.elsewhere,
+        useless: false,
+        awaited: None,
+        next_ping: None,
+        ping_interval: place.watch.map_or(FAR, |w| w.ping),
     };
-    say!(ua, "Verbunden mit {} (lokal {})", "Connected to {} (local {})", cfg.host_port(), local);
+    say!(ua, "Verbunden mit {} (lokal {})", "Connected to {} (local {})", place.name, local);
+    let result = serve(&mut ua, &mut net_rx, &place, cmds).await;
+    // The codecs may have been changed meanwhile, and the next server is to know.
+    codecs.clone_from(&ua.codecs);
+    match result {
+        // Whatever goes wrong before the server accepted us even once speaks against the server.
+        Err(e) if ua.useless || (place.watch.is_some() && !ua.accepted) => {
+            ua.registered = false;
+            ua.publish();
+            Ok(Outcome::Useless(e))
+        }
+        result => result,
+    }
+}
+
+/// Handles what comes in, from the server, the user and the clock, until the connection ends.
+async fn serve<S>(ua: &mut Ua<'_, S>, net_rx: &mut mpsc::Receiver<Message>, place: &Place<'_, S>, cmds: &mut mpsc::Receiver<Command>) -> Result<Outcome<S>>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    // Only a server that stands in for a better one has to look out for that.
+    let switchback = place.watch.map(|w| w.switchback).filter(|_| !place.better.is_empty()).zip(place.open);
+    let mut next_look = Instant::now() + switchback.map_or(FAR, |(wait, _)| wait);
+    let mut look = None;
 
     loop {
         tokio::select! {
@@ -407,24 +597,46 @@ where
                     ua.on_message(m).await?;
                     if ua.evicted {
                         say!(ua, "Das Softphone wird abgemeldet.", "The softphone is signing off.");
-                        ua.shutdown(&mut net_rx).await;
+                        ua.shutdown(net_rx).await;
                         ua.registered = false;
                         ua.publish();
-                        return Ok(End::Evicted);
+                        return Ok(Outcome::End(End::Evicted));
                     }
                 }
                 None => return Err(anyhow!(tr!("Server hat die Verbindung geschlossen", "The server closed the connection"))),
             },
             c = cmds.recv() => match c {
                 Some(Command::Quit | Command::Disconnect) | None => {
-                    ua.shutdown(&mut net_rx).await;
+                    ua.shutdown(net_rx).await;
                     ua.registered = false;
                     ua.publish();
-                    return Ok(if matches!(c, Some(Command::Disconnect)) { End::Disconnected } else { End::Quit });
+                    return Ok(Outcome::End(if matches!(c, Some(Command::Disconnect)) { End::Disconnected } else { End::Quit }));
                 }
                 Some(c) => ua.on_command(c).await?,
             },
-            _ = sleep_until(ua.next_register) => ua.send_register(ua.cfg.expires).await?,
+            _ = sleep_until(ua.next_register) => ua.send_register(ua.expires).await?,
+            _ = sleep_until(ua.watch_due()) => ua.on_watch_timer().await?,
+            _ = sleep_until(next_look), if look.is_none() => match switchback {
+                // A call is not to be cut off; look again when it may be over.
+                Some(_) if ua.call.is_some() => next_look = Instant::now() + AFTER_CALL,
+                Some((_, open)) => look = Some(Box::pin(find_better(place.better, open))),
+                None => next_look = Instant::now() + FAR,
+            },
+            found = async { look.as_mut().expect("checked by the condition").await }, if look.is_some() => {
+                look = None;
+                next_look = Instant::now() + switchback.map_or(FAR, |(wait, _)| wait);
+                match found {
+                    Some(_) if ua.call.is_some() => next_look = Instant::now() + AFTER_CALL,
+                    Some((index, stream, local)) => {
+                        say!(ua, "{} ist wieder erreichbar, wechsle dorthin.", "{} is back, going there.", place.better[index]);
+                        ua.shutdown(net_rx).await;
+                        ua.registered = false;
+                        ua.publish();
+                        return Ok(Outcome::Better { index, stream, local });
+                    }
+                    None => {}
+                }
+            },
             _ = sleep_until(ua.session_due()) => ua.on_session_timer().await?,
         }
         ua.publish();
@@ -613,7 +825,63 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         m.add("Contact", format!("{};expires={}", self.contact(), expires));
         // Fallback in case no answer arrives; a 200 replaces this with the real refresh time.
         self.next_register = Instant::now() + Duration::from_secs(30);
+        // An earlier one without an answer still counts.
+        if !matches!(self.awaited, Some((Awaited::Register, _))) {
+            self.await_answer(Awaited::Register);
+        }
         self.send_request(m).await
+    }
+
+    // ----- watching the server ------------------------------------------------------------
+
+    fn await_answer(&mut self, what: Awaited) {
+        self.awaited = self.watch.map(|w| (what, Instant::now() + w.answer));
+    }
+
+    /// When the server has to be looked after. During a call it is left alone: the call may
+    /// go on without the server, but not without this connection.
+    fn watch_due(&self) -> Instant {
+        let due = match self.awaited {
+            _ if self.call.is_some() => None,
+            Some((_, due)) => Some(due),
+            None => self.next_ping,
+        };
+        due.unwrap_or_else(|| Instant::now() + FAR)
+    }
+
+    async fn on_watch_timer(&mut self) -> Result<()> {
+        match self.awaited {
+            None => self.send_ping().await,
+            // It may just not know the request. A registration it has to answer.
+            Some((Awaited::Ping, _)) => {
+                self.next_ping = None;
+                self.send_register(self.expires).await
+            }
+            Some((Awaited::Register, _)) => {
+                self.useless = true;
+                Err(anyhow!(tr!("Der Server antwortet nicht", "The server does not answer")))
+            }
+        }
+    }
+
+    /// Asks the server for a sign of life; any answer will do.
+    async fn send_ping(&mut self) -> Result<()> {
+        let uri = self.registrar();
+        let from = format!("{};tag={}", self.aor(), random_hex(10));
+        let mut m = self.base_request("OPTIONS", &uri, &from, &format!("<{uri}>"), &random_hex(16));
+        m.add("Accept", "application/sdp");
+        self.await_answer(Awaited::Ping);
+        self.send_request(m).await
+    }
+
+    /// The server sent something, so it is alive.
+    fn on_sign_of_life(&mut self) {
+        if matches!(self.awaited, Some((Awaited::Ping, _))) {
+            self.awaited = None;
+        }
+        if let (Some(next), Some(_)) = (&mut self.next_ping, self.watch) {
+            *next = Instant::now() + self.ping_interval;
+        }
     }
 
     /// Subscribes to (or with `expires` 0 unsubscribes from) the hotdesk state of the account.
@@ -639,6 +907,12 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         }
         if !(200..300).contains(&code) {
             self.registered = false;
+            // The server has a problem or sends us away. With wrong credentials another one
+            // would not help, and a call is not to be cut off.
+            if self.elsewhere && self.call.is_none() && matches!(code, 300..=399 | 408 | 500..=599) {
+                self.useless = true;
+                return Err(anyhow!(trf!("Registrierung abgelehnt: {code} {}", "Registration refused: {code} {}", reason(rsp))));
+            }
             self.next_register = Instant::now() + Duration::from_secs(60);
             let hint = if code == 401 || code == 403 { tr!(" (Benutzername/Passwort pruefen)", " (check user name and password)") } else { "" };
             say!(self, "Registrierung fehlgeschlagen: {code} {}{hint}. Neuer Versuch in 60 s.", "Registration failed: {code} {}{hint}. Next attempt in 60 s.", reason(rsp));
@@ -651,9 +925,14 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             .and_then(|c| param(c, "expires"))
             .or(rsp.header("Expires"))
             .and_then(|e| e.parse::<u32>().ok())
-            .unwrap_or(self.cfg.expires);
+            .unwrap_or(self.expires);
         // Refresh at half the granted lifetime, like the original client.
         self.next_register = Instant::now() + Duration::from_secs((expires / 2).max(15) as u64);
+        if self.watch.is_some() && !self.accepted {
+            self.ping_interval = ping_interval(rsp).unwrap_or(self.ping_interval);
+            self.next_ping = Some(Instant::now() + self.ping_interval);
+        }
+        self.accepted = true;
         if !self.registered {
             self.registered = true;
             say!(self, "Registriert als {} (Gueltigkeit {expires} s)", "Registered as {} (valid for {expires} s)", self.cfg.user);
@@ -673,6 +952,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         if self.verbose {
             dump("<<<", &m);
         }
+        self.on_sign_of_life();
         if m.is_request() {
             self.on_request(m).await
         } else {
@@ -685,6 +965,9 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         let Some((_, method)) = rsp.cseq() else { return Ok(()) };
         let method = method.to_string();
         let branch = rsp.branch().unwrap_or("").to_string();
+        if method == "REGISTER" && code >= 200 {
+            self.awaited = None;
+        }
 
         if code == 401 || code == 407 {
             let challenge = rsp
@@ -716,6 +999,9 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                                 call.invite = m.clone();
                             }
                         }
+                    }
+                    if method == "REGISTER" {
+                        self.await_answer(Awaited::Register);
                     }
                     return self.send(&m).await;
                 }
@@ -1498,6 +1784,15 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     }
 }
 
+/// How often the server wants to be asked whether it is there. A telephone system with a
+/// standby names it with the address of each server: `<sip:...>;state=active;ping-interval=60`.
+fn ping_interval(rsp: &Message) -> Option<Duration> {
+    let servers = rsp.header("P-Alternate-Server")?;
+    let (_, value) = servers.split_once("ping-interval=")?;
+    let digits = value.split(|c: char| !c.is_ascii_digit()).next()?;
+    Some(Duration::from_secs(digits.parse::<u64>().ok()?.clamp(15, 600)))
+}
+
 fn reason(rsp: &Message) -> &str {
     match &rsp.start {
         misip::message::StartLine::Response { reason, .. } => reason,
@@ -1659,12 +1954,18 @@ mod tests {
 
     impl Server {
         async fn recv(&mut self) -> Message {
+            self.recv_within(5).await.expect("no message from UA")
+        }
+
+        /// The next message, if there is one before the time (in seconds) is over.
+        async fn recv_within(&mut self, secs: u64) -> Option<Message> {
+            let end = Instant::now() + Duration::from_secs(secs);
             loop {
                 if let Some(m) = self.framer.next_message() {
-                    return m.unwrap();
+                    return Some(m.unwrap());
                 }
                 let mut buf = [0u8; 4096];
-                let n = timeout(Duration::from_secs(5), self.stream.read(&mut buf)).await.expect("no message from UA").unwrap();
+                let n = tokio::time::timeout_at(end, self.stream.read(&mut buf)).await.ok()?.unwrap();
                 assert!(n > 0, "UA closed the stream");
                 self.framer.push(&buf[..n]);
             }
@@ -1702,7 +2003,11 @@ aastra_id = 'type=\"32\" model=\"02\" version=\"10.3.8.0\" mac=\"001122334455\"'
         let handle = tokio::spawn(async move {
             let cfg = config(codecs);
             let local: SocketAddr = "10.0.0.5:50000".parse().unwrap();
-            run_stream(client, local, &cfg, PASSWORD, false, None, &events, &mut rx).await
+            let place = Place { name: "test".into(), watch: None, elsewhere: false, better: &[], open: None };
+            match converse(client, local, place, &mut cfg.codecs.clone(), &cfg, PASSWORD, false, None, &events, &mut rx).await? {
+                Outcome::End(end) => Ok(end),
+                _ => panic!("a server that stands alone is not left"),
+            }
         });
         (Server { stream: server, framer: Framer::new() }, tx, handle, log)
     }
@@ -2630,5 +2935,250 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/800
         assert!(unreg.header("Contact").unwrap().ends_with(";expires=0"));
         server.reply(&unreg, 200, None).await;
         timeout(Duration::from_secs(5), handle).await.expect("UA did not stop").unwrap().unwrap();
+    }
+
+    // ----- clusters ---------------------------------------------------------------------
+
+    /// Two servers as DNS names them, `a` to be preferred. The clock of these tests runs
+    /// ahead whenever everybody waits, so minutes pass at once.
+    struct Cluster {
+        /// Which servers can be reached.
+        up: std::sync::Arc<std::sync::Mutex<[bool; 2]>>,
+        connections: mpsc::UnboundedReceiver<(usize, Server)>,
+        tx: mpsc::Sender<Command>,
+        handle: JoinHandle<Result<End>>,
+        _log: mpsc::UnboundedReceiver<Event>,
+    }
+
+    impl Cluster {
+        fn start(up: [bool; 2]) -> Cluster {
+            let up = std::sync::Arc::new(std::sync::Mutex::new(up));
+            let (connected, connections) = mpsc::unbounded_channel();
+            let (tx, mut rx) = mpsc::channel(8);
+            let (events, _log) = mpsc::unbounded_channel();
+            let reachable = up.clone();
+            let open: Open<DuplexStream> = Box::new(move |server| {
+                let index = if server.host == "a" { 0 } else { 1 };
+                let (reachable, connected) = (reachable.clone(), connected.clone());
+                Box::pin(async move {
+                    if !reachable.lock().unwrap()[index] {
+                        return Err(anyhow!("unreachable"));
+                    }
+                    let (client, stream) = tokio::io::duplex(65536);
+                    let _ = connected.send((index, Server { stream, framer: Framer::new() }));
+                    Ok((client, "10.0.0.5:50000".parse().unwrap()))
+                })
+            });
+            let handle = tokio::spawn(async move {
+                let servers = [Target { host: "a".into(), port: 5061, priority: 1, weight: 100 }, Target { host: "b".into(), port: 5061, priority: 2, weight: 100 }];
+                run_on(&servers, Some(WATCH), open, &config("[\"PCMA\"]"), PASSWORD, false, None, &events, &mut rx).await
+            });
+            Cluster { up, connections, tx, handle, _log }
+        }
+
+        fn set(&self, index: usize, up: bool) {
+            self.up.lock().unwrap()[index] = up;
+        }
+
+        /// The next connection the UA opens, which has to be to this server.
+        async fn connection(&mut self, index: usize, within: u64) -> Server {
+            let (to, server) = timeout(Duration::from_secs(within), self.connections.recv()).await.expect("no connection").unwrap();
+            assert_eq!(to, index);
+            server
+        }
+
+        /// Answers the UA at one server until it opens a connection to the first one.
+        async fn leaves(&mut self, server: &mut Server) -> Server {
+            loop {
+                tokio::select! {
+                    // The sign-off may be there already, too; that is left to the test.
+                    biased;
+                    found = self.connections.recv() => {
+                        let (to, better) = found.unwrap();
+                        assert_eq!(to, 0);
+                        return better;
+                    }
+                    m = server.recv_within(5000) => accept(server, &m.expect("no message from UA")).await,
+                }
+            }
+        }
+
+        /// Whether the UA leaves things as they are for so long, while the server answers.
+        async fn stays(&mut self, server: &mut Server, secs: u64) -> Vec<String> {
+            let mut asked = Vec::new();
+            let end = Instant::now() + Duration::from_secs(secs);
+            while Instant::now() < end {
+                let Some(m) = server.recv_within((end - Instant::now()).as_secs().max(1)).await else { break };
+                asked.push(m.method().expect("a request").to_string());
+                accept(server, &m).await;
+            }
+            assert!(self.connections.try_recv().is_err(), "the UA looks for another server");
+            asked
+        }
+    }
+
+    /// Answers a request the way a telephone system with a standby does.
+    async fn accept(server: &mut Server, req: &Message) {
+        let mut ok = Message::response_to(req, 200, "OK", Some("s"));
+        if req.method() == Some("REGISTER") {
+            ok.add("Contact", req.header("Contact").unwrap().to_string());
+            ok.add("P-Alternate-Server", "<sip:a:5061;transport=tls>;state=active;ping-interval=60,<sip:b:5061;transport=tls>;state=inactive;ping-interval=60");
+        }
+        server.send(&ok).await;
+    }
+
+    async fn accept_register(server: &mut Server) {
+        let register = server.recv().await;
+        assert_eq!(register.method(), Some("REGISTER"));
+        assert!(register.header("Contact").unwrap().ends_with(";expires=300"), "asks for the short lifetime");
+        accept(server, &register).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stays_with_the_first_server_while_it_answers() {
+        let mut cluster = Cluster::start([true, true]);
+        let mut a = cluster.connection(0, 1).await;
+        accept_register(&mut a).await;
+        let asked = cluster.stays(&mut a, 1000).await;
+        let count = |method: &str| asked.iter().filter(|m| *m == method).count();
+        assert!(count("OPTIONS") >= 10 && count("REGISTER") == 6, "{asked:?}");
+        cluster.tx.send(Command::Quit).await.unwrap();
+        let sign_off = a.recv().await;
+        assert_eq!(sign_off.method(), Some("REGISTER"));
+        accept(&mut a, &sign_off).await;
+        assert_eq!(cluster.handle.await.unwrap().unwrap(), End::Quit);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn goes_to_the_next_server_if_one_refuses_or_is_silent() {
+        for code in [None, Some(503), Some(500), Some(302), Some(408)] {
+            let mut cluster = Cluster::start([true, true]);
+            let mut a = cluster.connection(0, 1).await;
+            let register = a.recv().await;
+            if let Some(code) = code {
+                a.reply(&register, code, Some("s")).await;
+            }
+            let mut b = cluster.connection(1, 11).await;
+            accept_register(&mut b).await;
+        }
+        // Wrong credentials are wrong everywhere.
+        let mut cluster = Cluster::start([true, true]);
+        let mut a = cluster.connection(0, 1).await;
+        let register = a.recv().await;
+        a.reply(&register, 403, Some("s")).await;
+        assert!(timeout(Duration::from_secs(50), cluster.connections.recv()).await.is_err());
+        // A server that closes the connection right away is of no use either.
+        let mut cluster = Cluster::start([true, true]);
+        drop(cluster.connection(0, 1).await);
+        accept_register(&mut cluster.connection(1, 1).await).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn fails_if_no_server_is_of_use() {
+        let cluster = Cluster::start([false, false]);
+        let error = cluster.handle.await.unwrap().unwrap_err().to_string();
+        assert!(error.contains("a:5061") && error.contains("b:5061"), "{error}");
+        // The last one falling silent ends the attempt; whoever runs the UA starts over.
+        let mut cluster = Cluster::start([false, true]);
+        let mut b = cluster.connection(1, 1).await;
+        accept_register(&mut b).await;
+        assert!(timeout(Duration::from_secs(90), cluster.handle).await.expect("noticed in time").unwrap().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn notices_that_a_server_died_silently() {
+        let mut cluster = Cluster::start([true, true]);
+        let mut a = cluster.connection(0, 1).await;
+        accept_register(&mut a).await;
+        cluster.set(0, false);
+        // Asked after a minute, asked again, and then left.
+        let mut b = cluster.connection(1, 85).await;
+        accept_register(&mut b).await;
+        assert_eq!(a.recv().await.method(), Some("OPTIONS"));
+        assert_eq!(a.recv().await.method(), Some("REGISTER"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn keeps_a_server_that_ignores_pings() {
+        let mut cluster = Cluster::start([true, true]);
+        let mut a = cluster.connection(0, 1).await;
+        accept_register(&mut a).await;
+        assert_eq!(a.recv_within(61).await.unwrap().method(), Some("OPTIONS"));
+        let register = a.recv_within(11).await.unwrap();
+        assert_eq!(register.method(), Some("REGISTER"));
+        accept(&mut a, &register).await;
+        let asked = cluster.stays(&mut a, 1000).await;
+        assert!(asked.len() == 6 && asked.iter().all(|m| m == "REGISTER"), "not asked again: {asked:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn returns_to_the_better_server() {
+        let mut cluster = Cluster::start([false, true]);
+        let mut b = cluster.connection(1, 1).await;
+        accept_register(&mut b).await;
+        cluster.stays(&mut b, 400).await;
+        cluster.set(0, true);
+        // Signs off at one, then registers at the other on the connection it opened for the test.
+        let mut a = cluster.leaves(&mut b).await;
+        let bye = b.recv().await;
+        assert!(bye.method() == Some("REGISTER") && bye.header("Contact").unwrap().ends_with(";expires=0"));
+        accept(&mut b, &bye).await;
+        accept_register(&mut a).await;
+        cluster.stays(&mut a, 1000).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waits_longer_if_the_better_server_is_not_ready() {
+        let mut cluster = Cluster::start([true, true]);
+        let mut waits = Vec::new();
+        let mut a = cluster.connection(0, 1).await;
+        for _ in 0..3 {
+            let register = a.recv().await;
+            a.reply(&register, 503, None).await;
+            let mut b = cluster.connection(1, 1).await;
+            accept_register(&mut b).await;
+            let since = Instant::now();
+            a = cluster.leaves(&mut b).await;
+            waits.push(since.elapsed().as_secs());
+            let sign_off = b.recv().await;
+            assert_eq!(sign_off.method(), Some("REGISTER"));
+            accept(&mut b, &sign_off).await;
+        }
+        assert_eq!(waits, [149, 299, 598]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_is_not_cut_off_by_the_watch() {
+        let mut cluster = Cluster::start([false, true]);
+        let mut b = cluster.connection(1, 1).await;
+        accept_register(&mut b).await;
+        let (invite, _) = incoming_call(&mut b, &cluster.tx, None).await;
+        cluster.set(0, true);
+        // Neither pings nor a change to the better server, only the registration goes on. That
+        // the server does not answer it has no consequences yet.
+        for _ in 0..5 {
+            assert_eq!(b.recv_within(151).await.unwrap().method(), Some("REGISTER"));
+        }
+        assert!(cluster.connections.try_recv().is_err());
+        let mut bye = Message::request("BYE", CONTACT_URI);
+        bye.add("Via", "SIP/2.0/TLS 10.0.0.1;branch=z9hG4bK-b1");
+        for header in ["To", "From", "Call-ID"] {
+            bye.add(header, invite.header(header).unwrap().to_string());
+        }
+        bye.add("CSeq", "2 BYE");
+        b.send(&bye).await;
+        // Now it counts, and the start over finds the better server.
+        assert!(timeout(Duration::from_secs(15), cluster.handle).await.expect("ends after the call").unwrap().is_err());
+    }
+
+    #[test]
+    fn reads_the_ping_interval() {
+        let answer = |value: &str| {
+            let mut m = Message::response_to(&Message::request("REGISTER", "sip:x"), 200, "OK", None);
+            m.add("P-Alternate-Server", value);
+            ping_interval(&m).map(|d| d.as_secs())
+        };
+        assert_eq!(answer("<sip:10.0.0.1:5061;transport=tls>;state=active;ping-interval=60,<sip:10.0.0.2:5061>;state=inactive;ping-interval=90"), Some(60));
+        assert_eq!((answer("<sip:a>;ping-interval=1"), answer("<sip:a>;ping-interval="), answer("<sip:a>")), (Some(15), None, None));
     }
 }

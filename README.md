@@ -29,6 +29,10 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Hot desking**: follows the server's hot desk login and logout. If another client takes
   the phone over, a click on the own name offers to connect again; the same button
   disconnects the phone without closing miphone.
+- **Clusters**: if the profile leaves it to DNS (SRV records) to name the telephone systems,
+  miphone registers with the first one that works. It notices within about a minute and a half
+  when that fails, goes to the next one, and returns once the better one is back, but never
+  during a call.
 - **Presence**: shows and sets the own status, shows the status of contacts. If the server takes
   the status from Microsoft Teams, it can only be changed there, and miphone says so.
 - **Personal message**: a short text below the own name that colleagues see in their contact
