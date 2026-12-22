@@ -82,6 +82,12 @@ fn refresh_devices_text() -> &'static str {
 /// Height of a line of the overview.
 const ROW_HEIGHT: f32 = 48.0;
 
+/// Where the source of this program is, whoever built it.
+const MIPHONE_PAGE: &str = "https://github.com/EvilKnievel89/miphone";
+
+/// The program that drives the presence light.
+const BUSYLIGHT_PAGE: &str = "https://github.com/EvilKnievel89/RustyBusylight";
+
 /// A line of the overview: the name of the section and below it how things are set.
 fn section_row(ui: &mut egui::Ui, section: Section, state: &str) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
@@ -432,6 +438,15 @@ impl App {
             }
             ui.add_space(16.0);
         }
+        ui.label(theme::bold("GitHub"));
+        for (name, page, about) in [
+            ("miphone", MIPHONE_PAGE, tr!("Quelltext und alle Versionen dieses Programms.", "Source code and all versions of this program.")),
+            ("RustyBusylight", BUSYLIGHT_PAGE, tr!("Das Programm, über das miphone Anrufe am Busylight anzeigt.", "The program through which miphone shows calls on the Busylight.")),
+        ] {
+            ui.hyperlink_to(name, page).on_hover_text(page);
+            ui.label(egui::RichText::new(about).weak().small());
+        }
+        ui.add_space(16.0);
         // Tells a slow window apart: `Cpu` means the picture is computed without a graphics card.
         ui.label(egui::RichText::new(trf!("Grafikausgabe: {}", "Graphics output: {}", self.renderer)).weak().small());
     }
@@ -653,6 +668,8 @@ mod tests {
         size: egui::Vec2,
         /// The texts of the last picture and where they are.
         texts: Vec<(String, egui::Rect)>,
+        /// The pages that were opened in the browser.
+        opened: Vec<String>,
     }
 
     impl Shown {
@@ -662,7 +679,7 @@ mod tests {
             ctx.set_zoom_factor(1.0);
             app.enter_demo(variant);
             app.can_switch_account = true;
-            let mut shown = Shown { app, ctx, time: 0.0, size, texts: Vec::new() };
+            let mut shown = Shown { app, ctx, time: 0.0, size, texts: Vec::new(), opened: Vec::new() };
             shown.draw(vec![]);
             shown.draw(vec![]);
             shown
@@ -676,6 +693,7 @@ mod tests {
                 egui::CentralPanel::default().show(ui, |ui| app.settings_page(ui));
             });
             output.textures_delta.clear(); // nothing is drawn for real
+            self.opened.extend(output.platform_output.commands.iter().filter_map(|command| if let egui::OutputCommand::OpenUrl(open) = command { Some(open.url.clone()) } else { None }));
             let text = |clipped: &egui::epaint::ClippedShape| if let egui::Shape::Text(text) = &clipped.shape { Some((text.galley.text().to_string(), text.visual_bounding_rect())) } else { None };
             self.texts = output.shapes.iter().filter_map(text).collect();
         }
@@ -747,6 +765,14 @@ mod tests {
             page.click(section.title());
             assert!(end(&page) < FIRST_SIZE.y - 8.0, "{section:?} ends at {}", end(&page));
         }
+    }
+
+    #[test]
+    fn the_general_page_leads_to_github() {
+        let mut page = Shown::new("general", FIRST_SIZE);
+        page.click("miphone");
+        page.click("RustyBusylight");
+        assert_eq!(page.opened, [MIPHONE_PAGE, BUSYLIGHT_PAGE]);
     }
 
     #[test]
