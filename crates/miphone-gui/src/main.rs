@@ -47,6 +47,7 @@ use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
 use popup::Corner;
+use settings::Section;
 use theme::{Palette, Sign, Tile};
 use widgets::Widget;
 use tokio::sync::mpsc;
@@ -880,6 +881,7 @@ struct App {
     /// When the decimal key of the number pad was pressed, if no other key was since.
     pad_decimal: Option<f64>,
     page: Page,
+    settings: settings::View,
     dial: String,
     /// The contacts offered for the number in `dial`, with the number they were looked up for.
     suggestions: Option<(String, Vec<Suggestion>)>,
@@ -1270,7 +1272,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|recent|cat|call|dialing|incoming|queue|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
+        // `--demo[=dial|recent|cat|call|dialing|incoming|queue|history|settings|ringing|audio|connection|general|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1342,6 +1344,7 @@ impl App {
             typed_keys: Vec::new(),
             pad_decimal: None,
             page: Page::Phone,
+            settings: settings::View::default(),
             dial: String::new(),
             suggestions: None,
             pad_entry: false,
@@ -2107,8 +2110,15 @@ impl App {
                 self.page = Page::Settings;
                 self.can_switch_account = true;
             }
+            "ringing" => self.show_section(Section::Ringing),
+            "audio" => self.show_section(Section::Audio),
+            "connection" => {
+                self.show_section(Section::Connection);
+                self.can_switch_account = true;
+            }
+            "general" => self.show_section(Section::General),
             "books" | "newbook" => {
-                self.page = Page::Settings;
+                self.show_section(Section::Contacts);
                 self.books_window = true;
                 let book = |id: &str, name: &str, url: &str, user: &str| AddressBook { id: id.into(), kind: AddressBook::CARDDAV.into(), name: name.into(), url: url.into(), user: user.into(), password: String::new() };
                 self.address_books = vec![
@@ -2131,7 +2141,7 @@ impl App {
                 self.page = Page::Team;
             }
             "cx" => {
-                self.page = Page::Settings;
+                self.show_section(Section::ContactCenter);
                 self.agent = agent::Agent::sample(false);
                 self.cx_login = CxLogin { server: "cx.example.org".into(), user: "max.mustermann@example.org".into(), password: "geheim".into() };
                 self.cx_form = agent::Form::of(&self.cx_login);
@@ -2151,7 +2161,7 @@ impl App {
                 self.current_status = self.statuses.first().cloned();
             }
             "managestatus" | "editstatus" => {
-                self.page = Page::Settings;
+                self.show_section(Section::Reach);
                 self.status_from_teams = Some(true);
                 (self.status_window, self.status_page) = (true, statuses::Page::sample());
                 if variant == "editstatus" {
@@ -2159,7 +2169,7 @@ impl App {
                 }
             }
             "mynumbers" | "editnumber" => {
-                self.page = Page::Settings;
+                self.show_section(Section::Reach);
                 (self.numbers_window, self.numbers_page) = (true, numbers::Page::sample());
                 if variant == "editnumber" {
                     self.numbers_page.open(Some(5));
@@ -2688,7 +2698,7 @@ impl App {
     /// listens to it in the settings.
     fn update_ringer(&mut self) {
         let incoming = self.state.call.as_ref().is_some_and(|call| call.phase == CallPhase::Incoming) && !self.demo && self.closing.is_none();
-        if self.page != Page::Settings || !self.logged_in {
+        if !self.shows_settings(Section::Ringing) {
             self.ring_preview = false;
         }
         match (incoming || self.ring_preview, self.ringer.is_some()) {
@@ -2765,7 +2775,7 @@ impl App {
         }
         if let Some(since) = self.popup_preview {
             match popup::PREVIEW.checked_sub(since.elapsed()) {
-                Some(rest) if self.page == Page::Settings && self.logged_in => ctx.request_repaint_after(rest),
+                Some(rest) if self.shows_settings(Section::Ringing) => ctx.request_repaint_after(rest),
                 _ => self.popup_preview = None,
             }
         }
@@ -3396,9 +3406,7 @@ impl App {
             Page::Contacts => self.contacts_page(ui),
             Page::History => self.history_page(ui),
             Page::Team => team::page(ui, &self.agent, self.last_name_first),
-            Page::Settings => {
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| self.settings_page(ui));
-            }
+            Page::Settings => self.settings_page(ui),
         });
         let ctx = ui.ctx().clone();
         self.save_offer_window(&ctx);
@@ -3422,6 +3430,8 @@ impl App {
         }
         if button.clicked() {
             self.page = page;
+            // The settings always open with their overview.
+            self.settings = settings::View::default();
         }
     }
 

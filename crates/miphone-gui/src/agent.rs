@@ -202,6 +202,16 @@ impl Agent {
         self.wanted.is_some() || self.demo_menu || self.state.is_some()
     }
 
+    /// How the login went, as the settings say it; `None` if there was none.
+    pub fn sign_in_state(&self) -> Option<String> {
+        match (&self.problem, self.ready, self.active()) {
+            (Some(problem), _, _) => Some(trf!("Fehler: {problem}", "Error: {problem}")),
+            (None, true, _) => Some(tr!("Angemeldet.", "Signed in.").to_string()),
+            (None, false, true) => Some(tr!("Anmeldung läuft ...", "Signing in ...").to_string()),
+            (None, false, false) => None,
+        }
+    }
+
     /// Signs in with `login` and follows the state from now on.
     pub fn start(&mut self, runtime: &tokio::runtime::Runtime, ctx: &egui::Context, login: &CxLogin) {
         self.stop();
@@ -424,7 +434,6 @@ impl Form {
     /// The part of the settings with the login, below it how it went.
     pub fn show(&mut self, ui: &mut egui::Ui, saved: &CxLogin, agent: &Agent) -> Action {
         let mut action = Action::None;
-        ui.label(theme::bold(tr!("Contact Center (CX)", "Contact center (CX)")));
         egui::Grid::new("cx_login").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
             ui.label("Server");
             ui.add(egui::TextEdit::singleline(&mut self.server).hint_text("cx.example.org").desired_width(200.0));
@@ -452,13 +461,7 @@ impl Form {
             "Shows the agent status of CX Ignite as a button beside your name: available, pause with a reason, do not disturb or offline. User name and password are those of CX Ignite; the password is stored encrypted."
         );
         ui.label(egui::RichText::new(about).weak().small());
-        let how = match (&agent.problem, agent.ready, agent.active()) {
-            (Some(problem), _, _) => Some(trf!("Fehler: {problem}", "Error: {problem}")),
-            (None, true, _) => Some(tr!("Angemeldet.", "Signed in.").to_string()),
-            (None, false, true) => Some(tr!("Anmeldung läuft ...", "Signing in ...").to_string()),
-            (None, false, false) => None,
-        };
-        if let Some(how) = how.filter(|_| !saved.server.is_empty()) {
+        if let Some(how) = agent.sign_in_state().filter(|_| !saved.server.is_empty()) {
             ui.label(egui::RichText::new(how).weak().small());
         }
         action

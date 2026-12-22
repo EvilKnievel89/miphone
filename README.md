@@ -143,7 +143,9 @@ PulseAudio), as the usual desktops have them.
 ## Using the window
 
 Start `miphone-gui` and enter the MiCollab server, user name and password. After
-sign-in the window has four pages: phone, contacts, history and settings.
+sign-in the window has four pages: phone, contacts, history and settings. The settings open
+with an overview that shows how things are set; a click on a line leads to its settings, the
+arrow at the top or Esc back.
 
 Instead, "Sign in with a link" takes the link from the welcome mail of the MiCollab server
 (`https://<server>/mdpapi/v1/edduriredirect?token=...`). Copy it from the mail without opening
@@ -158,7 +160,7 @@ the original client off before using this one.
 kept in `%APPDATA%\miphone.<name>` instead of `%APPDATA%\miphone` (on Linux in
 `miphone.<name>` beside `miphone`), so several accounts can be used side by side. The name may contain letters, digits, `-` and `_`.
 
-External address books are added in the settings under "External address books", which
+External address books are added in the settings under "Contacts": "Manage address books"
 opens a window of its own with a table of them. So far these are CardDAV servers, with or
 without a login (HTTPS only; the password is stored encrypted like everything else). Each
 book is downloaded at every start and kept encrypted for the next one. Their contacts are
@@ -166,7 +168,7 @@ not listed; a search in the company contacts finds them, and they give callers t
 
 `miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=dial`, `recent`, `cat`, `call`, `dialing`,
-`incoming`, `history`, `settings`, `status`, `agent`, `team`, `cx`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
+`incoming`, `history`, `settings`, `ringing`, `audio`, `connection`, `general`, `status`, `agent`, `team`, `cx`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
 `login`, `link`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call and `--demo=dialing` the one of a call you make, both once another program has the focus.
 
 ## Using the command line version

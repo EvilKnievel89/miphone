@@ -1,10 +1,13 @@
-//! The page with the settings.
+//! The page with the settings: an overview of the sections with what is set in each, and a
+//! page for each section.
 
 use std::time::Instant;
 
 use eframe::egui;
-use egui_material_icons::icon_text;
-use egui_material_icons::icons::{ICON_ARROW_DOWNWARD, ICON_ARROW_UPWARD};
+use egui_material_icons::icons::{
+    ICON_ARROW_BACK, ICON_ARROW_DOWNWARD, ICON_ARROW_UPWARD, ICON_CHEVRON_RIGHT, ICON_CONTACTS, ICON_HEADSET_MIC, ICON_LAN, ICON_NOTIFICATIONS_ACTIVE, ICON_PHONE_FORWARDED, ICON_REFRESH, ICON_SUPPORT_AGENT, ICON_TUNE,
+};
+use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::media::{self, AudioCodec, Law};
 use miphone::ringtone::{self, Tone};
 use miphone::store::CxLogin;
@@ -12,7 +15,91 @@ use miphone::{headset, update};
 use miphone::{tr, trf};
 
 use crate::popup::{self, Corner};
-use crate::{agent, sort_contacts, theme, App, UpdateState};
+use crate::theme::{self, Palette};
+use crate::{agent, sort_contacts, App, Page, UpdateState};
+
+/// A page of the settings, in the order of the overview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    /// The ringtone and the popup.
+    Ringing,
+    Audio,
+    /// Where calls go: the statuses and the user's numbers.
+    Reach,
+    Contacts,
+    ContactCenter,
+    /// Teleworker and codecs.
+    Connection,
+    General,
+}
+
+impl Section {
+    const ALL: [Section; 7] = [Section::Ringing, Section::Audio, Section::Reach, Section::Contacts, Section::ContactCenter, Section::Connection, Section::General];
+
+    fn title(self) -> &'static str {
+        match self {
+            Section::Ringing => tr!("Klingeln und Popup", "Ringing and popup"),
+            Section::Audio => tr!("Audio und Geräte", "Audio and devices"),
+            Section::Reach => tr!("Status und Nummern", "Status and numbers"),
+            Section::Contacts => tr!("Kontakte", "Contacts"),
+            Section::ContactCenter => tr!("Contact Center (CX)", "Contact center (CX)"),
+            Section::Connection => tr!("Verbindung", "Connection"),
+            Section::General => tr!("Allgemein", "General"),
+        }
+    }
+
+    fn icon(self) -> MaterialIcon {
+        match self {
+            Section::Ringing => ICON_NOTIFICATIONS_ACTIVE,
+            Section::Audio => ICON_HEADSET_MIC,
+            Section::Reach => ICON_PHONE_FORWARDED,
+            Section::Contacts => ICON_CONTACTS,
+            Section::ContactCenter => ICON_SUPPORT_AGENT,
+            Section::Connection => ICON_LAN,
+            Section::General => ICON_TUNE,
+        }
+    }
+}
+
+/// What the page shows.
+#[derive(Debug, Default)]
+pub struct View {
+    /// The section on the screen; without one it is the overview.
+    pub section: Option<Section>,
+    /// In the last picture there was something else for the Esc key to close or leave.
+    esc_taken: bool,
+}
+
+/// How the device is called that the system gives when none is chosen.
+fn default_device() -> &'static str {
+    tr!("Standardgerät", "Default device")
+}
+
+fn refresh_devices_text() -> &'static str {
+    tr!("Geräteliste aktualisieren", "Refresh the device list")
+}
+
+/// Height of a line of the overview.
+const ROW_HEIGHT: f32 = 48.0;
+
+/// A line of the overview: the name of the section and below it how things are set.
+fn section_row(ui: &mut egui::Ui, section: Section, state: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {state}", section.title())));
+    let palette = Palette::of(ui);
+    let marked = response.hovered() || response.has_focus();
+    let (fill, border) = if marked { (palette.surface_hovered, palette.accent.gamma_multiply(0.6)) } else { (palette.surface, palette.border) };
+    ui.painter().rect(rect, theme::RADIUS, fill, egui::Stroke::new(1.0, border), egui::StrokeKind::Inside);
+    theme::icon_at(ui, egui::pos2(rect.left() + 24.0, rect.center().y), section.icon(), 20.0, if marked { palette.accent } else { palette.soft });
+    theme::icon_at(ui, egui::pos2(rect.right() - 16.0, rect.center().y), ICON_CHEVRON_RIGHT, 18.0, palette.muted);
+    let text = egui::Rect::from_min_max(egui::pos2(rect.left() + 48.0, rect.top() + 7.0), egui::pos2(rect.right() - 30.0, rect.bottom() - 6.0));
+    // Not a scope: the next line would start where the text of this one ends.
+    let mut lines = ui.new_child(egui::UiBuilder::new().max_rect(text));
+    lines.spacing_mut().item_spacing.y = 2.0;
+    lines.add(egui::Label::new(theme::bold(section.title())).truncate().selectable(false));
+    lines.add(egui::Label::new(egui::RichText::new(state).small().color(palette.muted)).truncate().selectable(false));
+    response
+}
 
 /// How a codec is shown in the settings: its usual name and what it is.
 fn codec_text(codec: AudioCodec) -> (&'static str, &'static str) {
@@ -25,41 +112,121 @@ fn codec_text(codec: AudioCodec) -> (&'static str, &'static str) {
 }
 
 impl App {
+    /// The page: the overview, or the section chosen there.
     pub fn settings_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading(tr!("Einstellungen", "Settings"));
-        ui.add_space(10.0);
-        if self.can_switch_account {
-            ui.label(theme::bold(tr!("Telefonie", "Telephony")));
-            // As in the Mitel client, the account cannot be changed during a call.
-            let idle = self.state.call.is_none();
-            let mut teleworker = self.teleworker;
-            if ui.add_enabled(idle, egui::Checkbox::new(&mut teleworker, tr!("Teleworker verwenden", "Use teleworker"))).changed() {
-                self.set_teleworker(teleworker);
-            }
-            ui.label(
-                egui::RichText::new(if idle {
-                    tr!("An: Anmeldung über das Gateway, von überall. Aus: direkt an der Telefonanlage, nur im Firmennetz.", "On: signs in through the gateway, from anywhere. Off: directly at the PBX, in the company network only.")
-                } else {
-                    tr!("Während eines Gesprächs nicht änderbar.", "Cannot be changed during a call.")
-                })
-                .weak()
-                .small(),
-            );
-            ui.add_space(16.0);
-        }
-        ui.label(theme::bold(tr!("Darstellung", "Appearance")));
+        let Some(section) = self.settings.section else {
+            ui.heading(tr!("Einstellungen", "Settings"));
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical().id_salt("overview").auto_shrink(false).show(ui, |ui| self.settings_overview(ui));
+            return;
+        };
+        // Esc goes back, unless it closes a list or a window or leaves a field. egui has done
+        // that before the page is drawn, so it is the last picture that tells.
+        let mut back = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.settings.esc_taken;
         ui.horizontal(|ui| {
-            let before = self.theme;
-            ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, tr!("Hell", "Light"));
-            ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, tr!("Dunkel", "Dark"));
-            ui.selectable_value(&mut self.theme, egui::ThemePreference::System, tr!("Automatisch", "Automatic"));
-            if self.theme != before {
-                ui.ctx().set_theme(self.theme);
-                self.persist();
-            }
+            back |= ui.button(icon_text(ICON_ARROW_BACK)).on_hover_text(tr!("Zurück zur Übersicht", "Back to the overview")).clicked();
+            ui.heading(section.title());
         });
-        ui.add_space(16.0);
+        ui.add_space(8.0);
+        // Each section has a scroll position of its own.
+        egui::ScrollArea::vertical().id_salt(section).auto_shrink(false).show(ui, |ui| match section {
+            Section::Ringing => {
+                self.ringtone_settings(ui);
+                ui.add_space(16.0);
+                self.popup_settings(ui);
+            }
+            Section::Audio => self.audio_settings(ui),
+            Section::Reach => self.reach_settings(ui),
+            Section::Contacts => self.contact_settings(ui),
+            Section::ContactCenter => self.cx_settings(ui),
+            Section::Connection => {
+                self.teleworker_settings(ui);
+                self.codec_settings(ui);
+            }
+            Section::General => self.general_settings(ui),
+        });
+        let ctx = ui.ctx();
+        self.settings.esc_taken = ctx.egui_wants_keyboard_input() || egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer().is_some());
+        if back {
+            self.settings = View::default();
+        }
+    }
 
+    /// Opens the settings with this section.
+    pub fn show_section(&mut self, section: Section) {
+        self.page = Page::Settings;
+        self.settings = View { section: Some(section), ..View::default() };
+    }
+
+    /// This section is on the screen.
+    pub fn shows_settings(&self, section: Section) -> bool {
+        self.page == Page::Settings && self.logged_in && self.settings.section == Some(section)
+    }
+
+    fn settings_overview(&mut self, ui: &mut egui::Ui) {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        for section in Section::ALL {
+            if section_row(ui, section, &self.section_state(section)).clicked() {
+                self.show_section(section);
+            }
+        }
+    }
+
+    /// What the overview says about a section: how things are set now.
+    fn section_state(&self, section: Section) -> String {
+        match section {
+            Section::Ringing => {
+                let popup = match self.popup_corner {
+                    Some(_) => trf!("Popup {}", "popup {}", popup::label(self.popup_corner).to_lowercase()),
+                    None => popup::label(None).to_string(),
+                };
+                format!("{} · {} % · {popup}", self.ring_tone.label(), self.ring_volume)
+            }
+            Section::Audio => {
+                let audio = self.audio.lock().unwrap();
+                match (&audio.input, &audio.output) {
+                    (None, None) => tr!("Standardgeräte", "Default devices").into(),
+                    (input, output) => {
+                        let name = |device: &Option<String>| device.clone().unwrap_or_else(|| default_device().into());
+                        format!("{} · {}", name(input), name(output))
+                    }
+                }
+            }
+            Section::Reach => tr!("Wohin Anrufe in den einzelnen Status gehen", "Where calls go in each status").into(),
+            Section::Contacts => {
+                let names = if self.last_name_first { tr!("Nachname, Vorname", "Last, First") } else { tr!("Vorname Nachname", "First Last") };
+                match self.address_books.len() {
+                    0 => names.into(),
+                    1 => trf!("{names} · 1 externes Adressbuch", "{names} · 1 external address book"),
+                    n => trf!("{names} · {n} externe Adressbücher", "{names} · {n} external address books"),
+                }
+            }
+            Section::ContactCenter if self.cx_login.server.is_empty() => tr!("Nicht eingerichtet", "Not set up").into(),
+            Section::ContactCenter => self.agent.sign_in_state().unwrap_or_else(|| self.cx_login.server.clone()),
+            Section::Connection => {
+                let codecs = if self.codecs_chosen { tr!("Sprachcodecs selbst gewählt", "voice codecs chosen by you") } else { tr!("Sprachcodecs automatisch", "voice codecs automatic") };
+                match (self.can_switch_account, self.teleworker) {
+                    (false, _) => codecs.into(),
+                    (true, true) => trf!("Teleworker an · {codecs}", "Teleworker on · {codecs}"),
+                    (true, false) => trf!("Teleworker aus · {codecs}", "Teleworker off · {codecs}"),
+                }
+            }
+            Section::General => {
+                let look = match self.theme {
+                    egui::ThemePreference::Light => tr!("Helle Darstellung", "Light appearance"),
+                    egui::ThemePreference::Dark => tr!("Dunkle Darstellung", "Dark appearance"),
+                    egui::ThemePreference::System => tr!("Automatische Darstellung", "Automatic appearance"),
+                };
+                match &self.update {
+                    UpdateState::Available(release) => trf!("{look} · Version {} ist verfügbar", "{look} · version {} is available", release.version),
+                    _ => trf!("{look} · Version {}", "{look} · version {}", update::CURRENT),
+                }
+            }
+        }
+    }
+
+    /// The popup for calls.
+    fn popup_settings(&mut self, ui: &mut egui::Ui) {
         ui.label(theme::bold(tr!("Popup bei Anrufen", "Popup for calls")));
         let before = self.popup_corner;
         ui.horizontal(|ui| {
@@ -77,68 +244,11 @@ impl App {
             self.persist();
         }
         ui.label(egui::RichText::new(tr!("Ecke des Hauptbildschirms, in der ein eingehender Anruf angezeigt wird, solange es klingelt. Während eines Gesprächs und bei ausgehenden Anrufen erscheint das Popup nur, solange du mit einem anderen Programm arbeitest. Ohne Popup kommt bei einem eingehenden Anruf das Hauptfenster nach vorn.", "The corner of the main screen in which an incoming call is shown while it rings. During a call and for outgoing calls the popup appears only while you work with another program. Without the popup the main window comes to the front for an incoming call.")).weak().small());
-        ui.add_space(16.0);
+    }
 
-        ui.label(theme::bold("Status"));
-        if ui.button(tr!("Status verwalten ...", "Manage status ...")).clicked() && !self.status_window {
-            self.status_window = true;
-            let request = self.status_page.load();
-            self.request_statuses(request);
-        }
-        ui.label(egui::RichText::new(tr!("Legt fest, wohin Anrufe in den einzelnen Status gehen.", "Sets where calls go in each status.")).weak().small());
-        ui.add_space(16.0);
-
-        ui.label(theme::bold(tr!("Nummern", "Numbers")));
-        if ui.button(tr!("Meine Nummern ...", "My numbers ...")).clicked() && !self.numbers_window {
-            self.numbers_window = true;
-            let request = self.numbers_page.load();
-            self.request_numbers(request);
-        }
-        ui.label(egui::RichText::new(tr!("Eigene Nummern anlegen, an die Anrufe gehen können.", "Add numbers of your own that calls can go to.")).weak().small());
-        ui.add_space(16.0);
-
-        match self.cx_form.show(ui, &self.cx_login, &self.agent) {
-            agent::Action::None => {}
-            agent::Action::Save(login) => {
-                self.cx_login = login;
-                self.persist();
-                let ctx = ui.ctx().clone();
-                self.start_agent(&ctx);
-            }
-            agent::Action::Remove => {
-                self.cx_login = CxLogin::default();
-                self.persist();
-                self.agent.stop();
-            }
-        }
-        ui.add_space(16.0);
-
-        ui.label(theme::bold(tr!("Kontakte", "Contacts")));
-        ui.horizontal(|ui| {
-            let before = self.last_name_first;
-            ui.selectable_value(&mut self.last_name_first, false, tr!("Vorname Nachname", "First Last"));
-            ui.selectable_value(&mut self.last_name_first, true, tr!("Nachname, Vorname", "Last, First"));
-            if self.last_name_first != before {
-                sort_contacts(&mut self.contacts, self.last_name_first);
-                sort_contacts(&mut self.own_contacts, self.last_name_first);
-                sort_contacts(&mut self.phone_book, self.last_name_first);
-                self.persist();
-            }
-        });
-        ui.label(egui::RichText::new(tr!("Anzeige und Sortierung der Kontaktliste.", "How the contact list is shown and sorted.")).weak().small());
-        ui.add_space(6.0);
-        if ui.button(tr!("Externe Adressbücher ...", "External address books ...")).clicked() {
-            self.books_window = true;
-        }
-        let books = match self.address_books.len() {
-            0 => tr!("Adressbücher anderer Server, z. B. über CardDAV. Keines eingerichtet.", "Address books of other servers, e.g. through CardDAV. None set up.").to_string(),
-            1 => trf!("1 Adressbuch mit {} Kontakten.", "1 address book with {} contacts.", self.phone_book.len()),
-            n => trf!("{n} Adressbücher mit zusammen {} Kontakten.", "{n} address books with {} contacts in all.", self.phone_book.len()),
-        };
-        ui.label(egui::RichText::new(books).weak().small());
-        ui.add_space(16.0);
-
-        ui.label(theme::bold("Audio"));
+    /// Microphone and speaker, what is done to the sound, and the devices that show calls.
+    fn audio_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::bold(tr!("Mikrofon und Lautsprecher", "Microphone and speaker")));
         let mut devices = self.audio.lock().unwrap().clone();
         let before = devices.clone();
         device_picker(ui, tr!("Mikrofon", "Microphone"), "audio_in", &self.inputs, &mut devices.input);
@@ -147,13 +257,14 @@ impl App {
             *self.audio.lock().unwrap() = devices;
             self.persist();
         }
-        ui.add_space(6.0);
-        if ui.button(tr!("Geräteliste aktualisieren", "Refresh the device list")).clicked() {
-            (self.inputs, self.outputs) = media::list_devices();
-            self.headsets = headset::describe();
-        }
         ui.label(egui::RichText::new(tr!("Die Auswahl gilt ab dem nächsten Gespräch.", "The choice applies from the next call on.")).weak().small());
         ui.add_space(6.0);
+        if ui.button(refresh_devices_text()).clicked() {
+            self.refresh_devices();
+        }
+        ui.add_space(16.0);
+
+        ui.label(theme::bold(tr!("Klang", "Sound")));
         let mut noise_suppression = before.noise_suppression;
         if ui.checkbox(&mut noise_suppression, tr!("Rauschunterdrückung für das Mikrofon", "Noise suppression for the microphone")).changed() {
             self.audio.lock().unwrap().noise_suppression = noise_suppression;
@@ -174,7 +285,9 @@ impl App {
             .weak()
             .small(),
         );
-        ui.add_space(6.0);
+        ui.add_space(16.0);
+
+        ui.label(theme::bold(if headset::SUPPORTED { tr!("Headset und Busylight", "Headset and Busylight") } else { "Busylight" }));
         if headset::SUPPORTED {
             if ui.checkbox(&mut self.headset_enabled, tr!("Headset-Tasten verwenden", "Use headset buttons")).changed() {
                 self.headsets = headset::describe();
@@ -192,10 +305,115 @@ impl App {
             self.persist();
         }
         ui.label(egui::RichText::new(tr!("Meldet Klingeln und Gespräch an das Programm RustyBusylight, wenn es läuft.", "Tells the program RustyBusylight about ringing and calls, if it runs.")).weak().small());
+    }
+
+    /// Looks for devices that were plugged in or taken away.
+    fn refresh_devices(&mut self) {
+        (self.inputs, self.outputs) = media::list_devices();
+        self.headsets = headset::describe();
+    }
+
+    /// Where calls go: the statuses and the user's numbers, each in a window of its own.
+    fn reach_settings(&mut self, ui: &mut egui::Ui) {
+        if ui.button(tr!("Status verwalten ...", "Manage status ...")).clicked() && !self.status_window {
+            self.status_window = true;
+            let request = self.status_page.load();
+            self.request_statuses(request);
+        }
+        ui.label(egui::RichText::new(tr!("Legt fest, wohin Anrufe in den einzelnen Status gehen.", "Sets where calls go in each status.")).weak().small());
         ui.add_space(16.0);
-        self.codec_settings(ui);
+
+        if ui.button(tr!("Meine Nummern ...", "My numbers ...")).clicked() && !self.numbers_window {
+            self.numbers_window = true;
+            let request = self.numbers_page.load();
+            self.request_numbers(request);
+        }
+        ui.label(egui::RichText::new(tr!("Eigene Nummern anlegen, an die Anrufe gehen können.", "Add numbers of your own that calls can go to.")).weak().small());
+    }
+
+    fn contact_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::bold(tr!("Namen", "Names")));
+        ui.horizontal(|ui| {
+            let before = self.last_name_first;
+            ui.selectable_value(&mut self.last_name_first, false, tr!("Vorname Nachname", "First Last"));
+            ui.selectable_value(&mut self.last_name_first, true, tr!("Nachname, Vorname", "Last, First"));
+            if self.last_name_first != before {
+                sort_contacts(&mut self.contacts, self.last_name_first);
+                sort_contacts(&mut self.own_contacts, self.last_name_first);
+                sort_contacts(&mut self.phone_book, self.last_name_first);
+                self.persist();
+            }
+        });
+        ui.label(egui::RichText::new(tr!("Anzeige und Sortierung der Kontaktliste.", "How the contact list is shown and sorted.")).weak().small());
         ui.add_space(16.0);
-        self.ringtone_settings(ui);
+
+        ui.label(theme::bold(tr!("Externe Adressbücher", "External address books")));
+        if ui.button(tr!("Adressbücher verwalten ...", "Manage address books ...")).clicked() {
+            self.books_window = true;
+        }
+        let books = match self.address_books.len() {
+            0 => tr!("Adressbücher anderer Server, z. B. über CardDAV. Keines eingerichtet.", "Address books of other servers, e.g. through CardDAV. None set up.").to_string(),
+            1 => trf!("1 Adressbuch mit {} Kontakten.", "1 address book with {} contacts.", self.phone_book.len()),
+            n => trf!("{n} Adressbücher mit zusammen {} Kontakten.", "{n} address books with {} contacts in all.", self.phone_book.len()),
+        };
+        ui.label(egui::RichText::new(books).weak().small());
+    }
+
+    /// The login at the contact center.
+    fn cx_settings(&mut self, ui: &mut egui::Ui) {
+        match self.cx_form.show(ui, &self.cx_login, &self.agent) {
+            agent::Action::None => {}
+            agent::Action::Save(login) => {
+                self.cx_login = login;
+                self.persist();
+                let ctx = ui.ctx().clone();
+                self.start_agent(&ctx);
+            }
+            agent::Action::Remove => {
+                self.cx_login = CxLogin::default();
+                self.persist();
+                self.agent.stop();
+            }
+        }
+    }
+
+    /// Whether the phone registers through the gateway, if that can be chosen.
+    fn teleworker_settings(&mut self, ui: &mut egui::Ui) {
+        if !self.can_switch_account {
+            return;
+        }
+        ui.label(theme::bold("Teleworker"));
+        // As in the Mitel client, the account cannot be changed during a call.
+        let idle = self.state.call.is_none();
+        let mut teleworker = self.teleworker;
+        if ui.add_enabled(idle, egui::Checkbox::new(&mut teleworker, tr!("Teleworker verwenden", "Use teleworker"))).changed() {
+            self.set_teleworker(teleworker);
+        }
+        ui.label(
+            egui::RichText::new(if idle {
+                tr!("An: Anmeldung über das Gateway, von überall. Aus: direkt an der Telefonanlage, nur im Firmennetz.", "On: signs in through the gateway, from anywhere. Off: directly at the PBX, in the company network only.")
+            } else {
+                tr!("Während eines Gesprächs nicht änderbar.", "Cannot be changed during a call.")
+            })
+            .weak()
+            .small(),
+        );
+        ui.add_space(16.0);
+    }
+
+    /// The look of the window, updates, and what is to be known about this installation.
+    fn general_settings(&mut self, ui: &mut egui::Ui) {
+        ui.label(theme::bold(tr!("Darstellung", "Appearance")));
+        ui.horizontal(|ui| {
+            let before = self.theme;
+            ui.selectable_value(&mut self.theme, egui::ThemePreference::Light, tr!("Hell", "Light"));
+            ui.selectable_value(&mut self.theme, egui::ThemePreference::Dark, tr!("Dunkel", "Dark"));
+            ui.selectable_value(&mut self.theme, egui::ThemePreference::System, tr!("Automatisch", "Automatic"));
+            if self.theme != before {
+                ui.ctx().set_theme(self.theme);
+                self.persist();
+            }
+        });
         ui.add_space(16.0);
         self.update_settings(ui);
         ui.add_space(16.0);
@@ -212,7 +430,7 @@ impl App {
             ui.add_space(16.0);
         }
         // Tells a slow window apart: `Cpu` means the picture is computed without a graphics card.
-        ui.label(egui::RichText::new(trf!("Darstellung: {}", "Rendering: {}", self.renderer)).weak().small());
+        ui.label(egui::RichText::new(trf!("Grafikausgabe: {}", "Graphics output: {}", self.renderer)).weak().small());
     }
 
     /// Which audio codecs are offered, and in which order.
@@ -320,9 +538,14 @@ impl App {
         let (outputs_before, tone_before) = (self.ring_outputs.clone(), self.ring_tone.clone());
 
         ui.add_space(4.0);
-        ui.label(tr!("Ausgabegeräte", "Output devices"));
+        ui.horizontal(|ui| {
+            ui.label(tr!("Ausgabegeräte", "Output devices"));
+            if ui.button(icon_text(ICON_REFRESH)).on_hover_text(refresh_devices_text()).clicked() {
+                self.refresh_devices();
+            }
+        });
         let chosen = match self.ring_outputs.as_slice() {
-            [] => tr!("Standardgerät", "Default device").to_string(),
+            [] => default_device().to_string(),
             [one] => one.clone(),
             several => trf!("{} Geräte", "{} devices", several.len()),
         };
@@ -334,7 +557,7 @@ impl App {
             // Several devices can be ticked, so a click inside does not close the list.
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(self.ring_outputs.is_empty(), tr!("Standardgerät", "Default device")).clicked() {
+                if ui.selectable_label(self.ring_outputs.is_empty(), default_device()).clicked() {
                     self.ring_outputs.clear();
                 }
                 for name in self.outputs.iter().chain(&missing) {
@@ -400,11 +623,172 @@ fn device_picker(ui: &mut egui::Ui, label: &str, id: &str, names: &[String], sel
     ui.label(label);
     egui::ComboBox::from_id_salt(id)
         .width(280.0)
-        .selected_text(selected.clone().unwrap_or_else(|| tr!("Standardgerät", "Default device").into()))
+        .selected_text(selected.clone().unwrap_or_else(|| default_device().into()))
         .show_ui(ui, |ui| {
-            ui.selectable_value(selected, None, tr!("Standardgerät", "Default device"));
+            ui.selectable_value(selected, None, default_device());
             for name in names {
                 ui.selectable_value(selected, Some(name.clone()), name);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NAV_SIZE, TITLE_BAR_HEIGHT};
+    use egui_material_icons::icons::ICON_SETTINGS;
+
+    /// What the window has for a page when the program starts for the first time: without title
+    /// bar, header and status bar.
+    const FIRST_SIZE: egui::Vec2 = egui::vec2(400.0 - NAV_SIZE.x, 660.0 - TITLE_BAR_HEIGHT - 54.0 - 24.0);
+
+    /// The settings without a window, operated by mouse and keyboard.
+    struct Shown {
+        app: App,
+        ctx: egui::Context,
+        time: f64,
+        size: egui::Vec2,
+        /// The texts of the last picture and where they are.
+        texts: Vec<(String, egui::Rect)>,
+    }
+
+    impl Shown {
+        fn new(variant: &str, size: egui::Vec2) -> Shown {
+            let ctx = egui::Context::default();
+            let mut app = App::empty(&eframe::CreationContext::_new_kittest(ctx.clone()));
+            ctx.set_zoom_factor(1.0);
+            app.enter_demo(variant);
+            app.can_switch_account = true;
+            let mut shown = Shown { app, ctx, time: 0.0, size, texts: Vec::new() };
+            shown.draw(vec![]);
+            shown.draw(vec![]);
+            shown
+        }
+
+        fn draw(&mut self, events: Vec<egui::Event>) {
+            self.time += 0.1;
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, self.size)), time: Some(self.time), events, ..Default::default() };
+            let app = &mut self.app;
+            let mut output = self.ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.settings_page(ui));
+            });
+            output.textures_delta.clear(); // nothing is drawn for real
+            let text = |clipped: &egui::epaint::ClippedShape| if let egui::Shape::Text(text) = &clipped.shape { Some((text.galley.text().to_string(), text.visual_bounding_rect())) } else { None };
+            self.texts = output.shapes.iter().filter_map(text).collect();
+        }
+
+        fn shows(&self, text: &str) -> bool {
+            self.texts.iter().any(|(shown, _)| shown == text)
+        }
+
+        fn click(&mut self, text: &str) {
+            let pos = self.texts.iter().find(|(shown, _)| shown == text).unwrap_or_else(|| panic!("{text:?} is not shown")).1.center();
+            let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+            for events in [vec![egui::Event::PointerMoved(pos)], vec![button(true)], vec![button(false)], vec![]] {
+                self.draw(events);
+            }
+        }
+
+        fn escape(&mut self) {
+            self.draw(vec![egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }]);
+            self.draw(vec![]);
+        }
+
+        fn section(&self) -> Option<Section> {
+            self.app.settings.section
+        }
+    }
+
+    #[test]
+    fn every_section_opens_from_the_overview_and_goes_back() {
+        let mut page = Shown::new("settings", FIRST_SIZE);
+        for section in Section::ALL {
+            page.click(section.title());
+            assert_eq!(page.section(), Some(section));
+            assert!(!page.shows(tr!("Einstellungen", "Settings")), "the overview is gone");
+            page.click(ICON_ARROW_BACK.codepoint);
+            assert_eq!(page.section(), None);
+            page.click(section.title());
+            page.escape();
+            assert_eq!(page.section(), None, "Esc goes back from {section:?}");
+        }
+    }
+
+    #[test]
+    fn nothing_has_to_be_scrolled_in_the_first_window() {
+        // High enough to show everything, to see where it ends.
+        let high = egui::vec2(FIRST_SIZE.x, 3000.0);
+        let end = |page: &Shown| page.texts.iter().filter(|(text, _)| !text.is_empty()).map(|(_, rect)| rect.bottom()).fold(0.0, f32::max);
+        let overview = Shown::new("settings", high);
+        assert!(end(&overview) < FIRST_SIZE.y - 8.0, "the overview ends at {}", end(&overview));
+        for section in Section::ALL {
+            let mut page = Shown::new("settings", high);
+            page.click(section.title());
+            assert!(end(&page) < FIRST_SIZE.y - 8.0, "{section:?} ends at {}", end(&page));
+        }
+    }
+
+    #[test]
+    fn escape_first_closes_a_list_or_leaves_a_field() {
+        let mut page = Shown::new("ringing", FIRST_SIZE);
+        page.click(&popup::label(page.app.popup_corner).to_string());
+        assert!(page.shows(popup::label(None)), "the list is open");
+        page.escape();
+        assert!(!page.shows(popup::label(None)));
+        assert_eq!(page.section(), Some(Section::Ringing));
+        page.escape();
+        assert_eq!(page.section(), None);
+
+        let mut page = Shown::new("cx", FIRST_SIZE);
+        page.click("cx.example.org");
+        assert!(page.ctx.egui_wants_keyboard_input());
+        page.escape();
+        assert_eq!(page.section(), Some(Section::ContactCenter));
+        page.escape();
+        assert_eq!(page.section(), None);
+    }
+
+    #[test]
+    fn the_samples_end_with_their_section() {
+        let mut page = Shown::new("ringing", FIRST_SIZE);
+        let ctx = page.ctx.clone();
+        page.app.popup_preview = Some(Instant::now());
+        page.app.update_popup(&ctx);
+        assert!(page.app.popup_preview.is_some());
+        page.app.ring_preview = true;
+        page.escape();
+        page.app.update_popup(&ctx);
+        page.app.update_ringer();
+        assert!(page.app.popup_preview.is_none());
+        assert!(!page.app.ring_preview && page.app.ringer.is_none());
+    }
+
+    #[test]
+    fn the_sidebar_always_opens_the_overview() {
+        let mut page = Shown::new("audio", FIRST_SIZE);
+        let ctx = page.ctx.clone();
+        let at = egui::pos2(20.0, 20.0);
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        for events in [vec![], vec![egui::Event::PointerMoved(at)], vec![button(true)], vec![button(false)]] {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, NAV_SIZE)), events, ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| page.app.nav_entry(ui, Page::Settings, ICON_SETTINGS, "Settings", "Settings"));
+            output.textures_delta.clear();
+        }
+        assert_eq!(page.section(), None);
+    }
+
+    #[test]
+    fn the_overview_tells_how_things_are_set() {
+        let mut page = Shown::new("settings", FIRST_SIZE);
+        assert!(page.shows(tr!("Nicht eingerichtet", "Not set up")));
+        let tops: Vec<f32> = Section::ALL.iter().map(|section| page.texts.iter().find(|(text, _)| text == section.title()).unwrap().1.top()).collect();
+        assert!(tops.windows(2).all(|pair| pair[1] - pair[0] > ROW_HEIGHT), "the lines do not overlap: {tops:?}");
+        page.app.popup_corner = None;
+        page.app.ring_volume = 35;
+        assert!(page.app.section_state(Section::Ringing).ends_with(&format!("35 % · {}", popup::label(None))));
+        page.app.last_name_first = true;
+        assert!(page.app.section_state(Section::Contacts).starts_with(tr!("Nachname, Vorname", "Last, First")));
+        page.app.audio.lock().unwrap().output = Some("Headset".into());
+        assert_eq!(page.app.section_state(Section::Audio), format!("{} · Headset", default_device()));
+    }
 }
