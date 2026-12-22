@@ -38,13 +38,17 @@ impl Widget {
     }
 }
 
-/// Makes the area open the choice of its widget. Returns what the user chose, if anything.
-pub fn choice(ui: &egui::Ui, area: egui::Rect, id: &str, current: Widget) -> Option<Widget> {
-    // Not to be reached with the Tab key: the focus would be on something nobody sees.
-    let response = ui.interact(area, ui.scope_id().with(id), egui::Sense::CLICK);
+/// Makes the area take clicks. It is not to be reached with the Tab key: the focus would be on
+/// something nobody sees.
+pub fn sense(ui: &egui::Ui, area: egui::Rect, id: &str) -> egui::Response {
+    ui.interact(area, ui.scope_id().with(id), egui::Sense::CLICK)
+}
+
+/// Opens the choice of the area's widget. Returns what the user chose, if anything.
+pub fn choice(response: &egui::Response, current: Widget) -> Option<Widget> {
     let open = response.double_clicked_by(egui::PointerButton::Secondary).then_some(egui::SetOpenCommand::Bool(true));
     let mut chosen = None;
-    egui::Popup::menu(&response).open_memory(open).at_pointer_fixed().show(|ui| {
+    egui::Popup::menu(response).open_memory(open).at_pointer_fixed().show(|ui| {
         for widget in Widget::ALL {
             if ui.add(egui::Button::selectable(widget == current, widget.label())).clicked() {
                 chosen = Some(widget);

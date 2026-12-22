@@ -86,6 +86,7 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Call history**, kept locally.
 - **Widget on the phone page**: a double click with the right mouse button on the free area
   below the dial pad chooses what it shows: nothing, or the latest calls.
+  A double click on one of them takes its number into the number field.
 - **The window comes back where it was**, with its size. On Wayland only the size is kept,
   because the desktop places the windows there.
 - **Local data is encrypted** with the Windows account (DPAPI) under `%APPDATA%\miphone`.

@@ -3696,14 +3696,31 @@ impl App {
             return;
         }
         // The choice opens on the summary as well: in a low window there is little else.
-        if let Some(widget) = widgets::choice(ui, whole, "below_pad", self.widget_below_pad) {
+        let clicks = widgets::sense(ui, whole, "below_pad");
+        if let Some(widget) = widgets::choice(&clicks, self.widget_below_pad) {
             self.widget_below_pad = widget;
             self.persist();
         }
         let area = egui::Rect::from_min_max(whole.min + egui::vec2(0.0, WIDGET_GAP), whole.max - egui::vec2(0.0, summary_height));
         match self.widget_below_pad {
-            Widget::History if area.height() >= WIDGET_ROW => self.recent_calls(ui, area),
+            Widget::History if area.height() >= WIDGET_ROW => {
+                self.recent_calls(ui, area);
+                if clicks.double_clicked() {
+                    self.take_recent_number(area, clicks.interact_pointer_pos());
+                }
+            }
             Widget::Empty | Widget::History => {}
+        }
+    }
+
+    /// Takes the number of the call at this place of the widget as the one to dial.
+    fn take_recent_number(&mut self, area: egui::Rect, at: Option<egui::Pos2>) {
+        let Some(at) = at.filter(|at| area.contains(*at)) else { return };
+        let row = ((at.y - area.top()) / WIDGET_ROW) as usize;
+        if let Some(entry) = self.history.iter().rev().nth(row) {
+            self.dial = number_of(&entry.peer);
+            // The number is complete, so there is nothing to offer for it.
+            self.suggestions = Some((self.dial.clone(), Vec::new()));
         }
     }
 
@@ -5183,6 +5200,28 @@ mod tests {
         assert!(!page.shows(Widget::Empty.label()), "the menu has closed");
         let latest = page.app.named("1002");
         assert!(page.shows(&latest), "{:?}", page.texts);
+    }
+
+    #[test]
+    fn a_double_click_on_a_recent_call_takes_its_number() {
+        let mut page = PhonePage::new("phone");
+        page.app.widget_below_pad = Widget::History;
+        page.draw(0.1, vec![]);
+        // The second call from the top.
+        let call = page.app.named("0170 1234567");
+        page.point_at(&call);
+        let click = |page: &mut PhonePage| {
+            page.button(true, 0.05);
+            page.button(false, 0.05);
+        };
+        click(&mut page);
+        assert_eq!(page.app.dial, "", "one click does nothing");
+        click(&mut page);
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        assert_eq!(page.app.dial, "0170 1234567");
+        assert!(page.app.suggestions.as_ref().is_some_and(|(_, found)| found.is_empty()), "no list covers the keys");
+        assert!(page.commands.try_recv().is_err(), "nobody is called");
     }
 
     #[test]
