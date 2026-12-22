@@ -27,6 +27,7 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use crate::micollab::Contact;
+use crate::provision::ConfigAccess;
 
 mod protect;
 use protect::Protection;
@@ -39,6 +40,8 @@ pub struct Settings {
     /// Stored only if the user chose to stay logged in.
     pub password: Option<String>,
     pub stay_logged_in: bool,
+    /// The access to the profile of an account set up by link; stored like the password.
+    pub deployment: Option<ConfigAccess>,
     /// Extension chosen for an account that has several.
     pub number: Option<String>,
     /// The user's own choice between the border gateway (teleworker) and the PBX; `None`
@@ -505,6 +508,7 @@ mod tests {
             user: "alice@example.org".into(),
             password: Some("Tr0ub4dor&3".into()),
             stay_logged_in: true,
+            deployment: serde_json::from_str(r#"{"host":"cfg.example.org","token":"c0nf1gt0ken"}"#).unwrap(),
             number: Some("8*1002".into()),
             teleworker: Some(false),
             theme: "dark".into(),
@@ -527,7 +531,7 @@ mod tests {
         };
         store.save_settings(&settings).unwrap();
         let raw = std::fs::read(dir.path().join("settings.dat")).unwrap();
-        for plain in ["mc.example.org", "alice", "Tr0ub4dor", "Headset", "password", "dav.example.org", "Hunter2", "cx.example.org", "carol", "Sw0rdf1sh"] {
+        for plain in ["mc.example.org", "alice", "Tr0ub4dor", "Headset", "password", "dav.example.org", "Hunter2", "cx.example.org", "carol", "Sw0rdf1sh", "c0nf1gt0ken"] {
             assert!(!contains(&raw, plain.as_bytes()), "{plain} is readable in settings.dat");
         }
         // A second instance reads the same values back.

@@ -128,6 +128,12 @@ PulseAudio), as the usual desktops have them.
 Start `miphone-gui` and enter the MiCollab server, user name and password. After
 sign-in the window has four pages: phone, contacts, history and settings.
 
+Instead, "Sign in with a link" takes the link from the welcome mail of the MiCollab server
+(`https://<server>/mdpapi/v1/edduriredirect?token=...`). Copy it from the mail without opening
+it, because the server may accept it only once. The server then tells the account; the
+password is asked for only if the server does not know it. Links of Mitel's redirect server
+(`easydeploy.net`) are not supported.
+
 Only one softphone can be registered for an extension at a time. Switch the softphone of
 the original client off before using this one.
 
@@ -144,7 +150,7 @@ not listed; a search in the company contacts finds them, and they give callers t
 `miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=dial`, `call`, `dialing`,
 `incoming`, `history`, `settings`, `status`, `agent`, `team`, `cx`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
-`login`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call and `--demo=dialing` the one of a call you make, both once another program has the focus.
+`login`, `link`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call and `--demo=dialing` the one of a call you make, both once another program has the focus.
 
 ## Using the command line version
 

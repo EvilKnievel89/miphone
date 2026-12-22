@@ -9,11 +9,16 @@
 //!
 //! Steps 3 and 4 answer with an encrypted body on current servers; the key is derived from
 //! values of the exchange itself (path, `Date` header, bearer token and a nonce).
+//!
+//! A deployment link, as the server sends it to users by mail, already contains the token of
+//! step 2 (`open_link`). The config token of step 3 stays valid, so an account set up by link
+//! loads its profile with it from then on (`fetch_with`).
 
 use crate::{tr, trf};
 use aes::cipher::{BlockCipherDecrypt, KeyInit};
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -129,10 +134,41 @@ fn label_choices(numbers: &[String], destinations: &Value) -> Vec<Choice> {
         .collect()
 }
 
-struct Http<'a> {
+/// Where a profile is downloaded and the token for it. Whoever has it gets the profile with
+/// its passwords, so it is to be kept like a password.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigAccess {
+    host: String,
+    token: String,
+}
+
+impl std::fmt::Debug for ConfigAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigAccess").field("host", &self.host).finish_non_exhaustive()
+    }
+}
+
+/// A deployment link taken apart: the server and the token it hands the configuration out for.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeployLink {
+    host: String,
+    token: String,
+}
+
+/// What a deployment link tells about the account.
+pub struct LinkedAccount {
+    pub server: String,
+    pub user: String,
+    /// Missing if the server does not know it, e.g. because the account comes from a directory.
+    pub password: Option<String>,
+    /// The extension the link was made for.
+    pub number: Option<String>,
+    pub access: ConfigAccess,
+}
+
+struct Http {
     client: reqwest::Client,
     verbose: bool,
-    cfg: &'a MicollabConfig,
 }
 
 /// A JSON answer together with the `Date` header, which is part of the decryption key.
@@ -153,12 +189,54 @@ impl Answer {
     }
 }
 
-impl Http<'_> {
+impl Http {
+    fn new(user_agent: Option<&str>, tls_insecure: bool, verbose: bool) -> Result<Http> {
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(tls_insecure)
+            .timeout(std::time::Duration::from_secs(20))
+            .user_agent(user_agent.unwrap_or(HTTP_USER_AGENT))
+            .build()?;
+        Ok(Http { client, verbose })
+    }
+
+    /// `GetAccountInfo`, which also tells whether the server accepts the password.
+    async fn account_info(&self, server: &str, login: &str, password: &str) -> Result<Value> {
+        let url = format!("https://{}/ucs/json/JsonServlet", server);
+        if self.verbose {
+            eprintln!("POST {url} (GetAccountInfo)");
+        }
+        let rsp = self
+            .client
+            .post(&url)
+            .basic_auth(login, Some(password))
+            .header("Content-type", "application/json")
+            .body(r#"{"class":"com.mitel.ucs.ws.model.GetAccountInfo","method":"getAccountInfo","req":{}}"#)
+            .send()
+            .await
+            .with_context(|| trf!("Verbindung zum MiCollab-Server {}", "Connection to the MiCollab server {}", server))?;
+        if rsp.status().as_u16() == 401 {
+            bail!(tr!("Anmeldung am MiCollab-Server abgelehnt (401). Benutzername und Kennwort pruefen.", "The MiCollab server refused the login (401). Check user name and password."));
+        }
+        let status = rsp.status();
+        let text = rsp.text().await?;
+        // Some servers answer URL-encoded.
+        let text = if text.starts_with('%') { percent_decode(&text) } else { text };
+        let account: Value = serde_json::from_str(&text).with_context(|| trf!("GetAccountInfo (Status {status}) lieferte kein JSON", "GetAccountInfo (status {status}) did not return JSON"))?;
+        if let Some(err) = find_key(&account, "apperror").or_else(|| find_key(&account, "servererror")) {
+            bail!(trf!("MiCollab-Server meldet einen Fehler: {err}", "The MiCollab server reports an error: {err}"));
+        }
+        if find_key(&account, "status").and_then(Value::as_str) == Some("Login failed") {
+            bail!(tr!("Anmeldung am MiCollab-Server fehlgeschlagen. Benutzername und Kennwort pruefen.", "The login to the MiCollab server failed. Check user name and password."));
+        }
+        Ok(account)
+    }
+
     async fn get(&self, url: &str, auth: Auth<'_>) -> Result<Answer> {
         if self.verbose {
             eprintln!("GET {url}");
         }
         let req = self.client.get(url);
+        let with_password = matches!(auth, Auth::Basic(..));
         let req = match auth {
             Auth::Basic(user, password) => req.basic_auth(user, Some(password)),
             Auth::Bearer(token) => req.bearer_auth(token),
@@ -167,7 +245,7 @@ impl Http<'_> {
         let status = rsp.status().as_u16();
         let date = rsp.headers().get("date").and_then(|d| d.to_str().ok()).unwrap_or("").to_string();
         let text = rsp.text().await?;
-        if status == 401 {
+        if status == 401 && with_password {
             bail!(tr!("Anmeldung am MiCollab-Server abgelehnt (401). Benutzername und Kennwort pruefen.", "The MiCollab server refused the login (401). Check user name and password."));
         }
         if self.verbose {
@@ -186,43 +264,12 @@ enum Auth<'a> {
 }
 
 pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Result<Profile> {
-    let client = reqwest::Client::builder()
-        .danger_accept_invalid_certs(cfg.tls_insecure)
-        .timeout(std::time::Duration::from_secs(20))
-        .user_agent(cfg.user_agent.clone().unwrap_or_else(|| HTTP_USER_AGENT.to_string()))
-        .build()?;
-    let http = Http { client, verbose, cfg };
+    let http = Http::new(cfg.user_agent.as_deref(), cfg.tls_insecure, verbose)?;
     let login = login_name(&cfg.server, &cfg.user);
     let user = login.to_lowercase();
 
     // 1. contact id
-    let url = format!("https://{}/ucs/json/JsonServlet", cfg.server);
-    if verbose {
-        eprintln!("POST {url} (GetAccountInfo)");
-    }
-    let rsp = http
-        .client
-        .post(&url)
-        .basic_auth(&login, Some(password))
-        .header("Content-type", "application/json")
-        .body(r#"{"class":"com.mitel.ucs.ws.model.GetAccountInfo","method":"getAccountInfo","req":{}}"#)
-        .send()
-        .await
-        .with_context(|| trf!("Verbindung zum MiCollab-Server {}", "Connection to the MiCollab server {}", cfg.server))?;
-    if rsp.status().as_u16() == 401 {
-        bail!(tr!("Anmeldung am MiCollab-Server abgelehnt (401). Benutzername und Kennwort pruefen.", "The MiCollab server refused the login (401). Check user name and password."));
-    }
-    let status = rsp.status();
-    let text = rsp.text().await?;
-    // Some servers answer URL-encoded.
-    let text = if text.starts_with('%') { percent_decode(&text) } else { text };
-    let account: Value = serde_json::from_str(&text).with_context(|| trf!("GetAccountInfo (Status {status}) lieferte kein JSON", "GetAccountInfo (status {status}) did not return JSON"))?;
-    if let Some(err) = find_key(&account, "apperror").or_else(|| find_key(&account, "servererror")) {
-        bail!(trf!("MiCollab-Server meldet einen Fehler: {err}", "The MiCollab server reports an error: {err}"));
-    }
-    if find_key(&account, "status").and_then(Value::as_str) == Some("Login failed") {
-        bail!(tr!("Anmeldung am MiCollab-Server fehlgeschlagen. Benutzername und Kennwort pruefen.", "The login to the MiCollab server failed. Check user name and password."));
-    }
+    let account = http.account_info(&cfg.server, &login, password).await?;
     if verbose {
         eprintln!("{}", trf!("Konto-Felder: {}", "Account fields: {}", key_paths(&account).join(", ")));
     }
@@ -269,7 +316,7 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
     }
     let links = links.as_array().filter(|a| !a.is_empty()).ok_or_else(|| anyhow!(tr!("Keine Bereitstellung fuer dieses Konto vorhanden", "There is no deployment for this account")))?;
     let dn_of = |l: &Value| l.get("dn").map(scalar).unwrap_or_default();
-    let link = match &http.cfg.number {
+    let link = match &cfg.number {
         Some(n) => links.iter().find(|l| &dn_of(l) == n).ok_or_else(|| {
             anyhow!(trf!("Keine Bereitstellung fuer Nummer {n}; vorhanden: {}", "No deployment for number {n}; there are: {}", links.iter().map(dn_of).collect::<Vec<_>>().join(", ")))
         })?,
@@ -301,52 +348,108 @@ pub async fn fetch(cfg: &MicollabConfig, password: &str, verbose: bool) -> Resul
     };
     let number = Some(dn_of(link)).filter(|d| !d.is_empty());
     let link_url = link.get("link").and_then(Value::as_str).unwrap_or("");
-    let (deploy_host, token) = parse_deploy_link(link_url).ok_or_else(|| anyhow!(tr!("Unerwartetes Format des Bereitstellungslinks", "Unexpected format of the deployment link")))?;
+    let link = parse_deploy_link(link_url).ok_or_else(|| anyhow!(tr!("Unerwartetes Format des Bereitstellungslinks", "Unexpected format of the deployment link")))?;
 
-    // 3. config token and config server
-    let base = format!("https://{deploy_host}/mdpapi/v1/getTokenAndUrl");
-    let mut answer = http.get(&base, Auth::Bearer(&token)).await?;
-    if answer.error_text.is_some() {
-        // Not an encrypted answer at all; fall through to the old API below.
-        answer.json = Value::Null;
+    let access = exchange(&http, &link).await?;
+    let profile = download(&http, &access).await?;
+    let mut p = extract(&profile, cfg.teleworker)?;
+    p.number = number;
+    if verbose {
+        print_codecs(&p);
     }
-    let mut info = open(&answer, "tokenAndUrl", "v1/getTokenAndUrl", &token);
+    Ok(p)
+}
+
+/// Redeems a deployment link: what it says about the account, and the access to the profile
+/// for `fetch_with`. The link may be good for this one time only.
+pub async fn open_link(link: &DeployLink, tls_insecure: bool, verbose: bool) -> Result<LinkedAccount> {
+    let http = Http::new(None, tls_insecure, verbose)?;
+    let access = exchange(&http, link).await.context(tr!("Der Link konnte nicht eingeloest werden", "The link could not be redeemed"))?;
+    let profile = download(&http, &access).await?;
+    linked_account(&profile, link, access)
+}
+
+fn linked_account(profile: &Value, link: &DeployLink, access: ConfigAccess) -> Result<LinkedAccount> {
+    let mut flat = Vec::new();
+    flatten(profile, String::new(), &mut flat);
+    let user = setting(&flat, "uca", "user_name").ok_or_else(|| anyhow!(tr!("Das Profil nennt keinen Benutzernamen.", "The profile names no user.")))?;
+    let password = setting(&flat, "uca", "password");
+    if let (None, Some(provider)) = (&password, setting(&flat, "uca", "auth_provider").filter(|p| ["cloudlink", "oidc"].contains(&p.to_lowercase().as_str()))) {
+        bail!(trf!("Das Konto verlangt die Anmeldung ueber {provider}; das wird nicht unterstuetzt.", "The account demands signing in with {provider}; that is not supported."));
+    }
+    let server = setting(&flat, "uca", "server_ip").unwrap_or_else(|| link.host.clone());
+    Ok(LinkedAccount { user: login_name(&server, &user), server, password, number: extension(&flat), access })
+}
+
+/// Like `fetch`, but loads the profile with the access a deployment link gave. Should the
+/// server no longer accept that, the profile is fetched the usual way.
+pub async fn fetch_with(access: &ConfigAccess, cfg: &MicollabConfig, password: &str, verbose: bool) -> Result<Profile> {
+    let http = Http::new(cfg.user_agent.as_deref(), cfg.tls_insecure, verbose)?;
+    let profile = match download(&http, access).await {
+        Ok(profile) => profile,
+        Err(e) => return fetch(cfg, password, verbose).await.with_context(|| trf!("Profil nicht abrufbar ({e:#})", "Profile not available ({e:#})")),
+    };
+    // The profile comes without the password, which everything but the telephone needs.
+    http.account_info(&cfg.server, &login_name(&cfg.server, &cfg.user), password).await?;
+    let mut p = extract(&profile, cfg.teleworker)?;
+    let mut flat = Vec::new();
+    flatten(&profile, String::new(), &mut flat);
+    p.number = extension(&flat).or_else(|| cfg.number.clone());
+    if verbose {
+        print_codecs(&p);
+    }
+    Ok(p)
+}
+
+/// Step 3: the config token and the config server for a deployment token.
+async fn exchange(http: &Http, link: &DeployLink) -> Result<ConfigAccess> {
+    let DeployLink { host, token } = link;
+    let base = format!("https://{host}/mdpapi/v1/getTokenAndUrl");
+    let mut answer = http.get(&base, Auth::Bearer(token)).await?;
+    // An answer that is no JSON leads to the old API below as well.
+    let mut info = open(&answer, "tokenAndUrl", "v1/getTokenAndUrl", token);
     if info.as_ref().is_none_or(|i| i.get("configtoken").is_none()) {
         // Servers before 9.2 take the token in the path and answer in plain JSON.
-        answer = http.get(&format!("{base}/{token}"), Auth::Bearer(&token)).await?.require_json("getTokenAndUrl")?;
+        answer = http.get(&format!("{base}/{token}"), Auth::Bearer(token)).await?.require_json("getTokenAndUrl")?;
         info = Some(answer.json.clone());
     }
     let info = info.unwrap_or(Value::Null);
+    if info.get("error").and_then(Value::as_str) == Some("token not found") {
+        bail!(tr!("Der Server kennt den Token nicht (mehr). Er ist abgelaufen oder wurde schon benutzt.", "The server does not know the token (any more). It has expired or was already used."));
+    }
     let config_token = info.get("configtoken").and_then(Value::as_str);
     let config_url = info.get("url").and_then(Value::as_str);
     let (Some(config_token), Some(config_url)) = (config_token, config_url) else {
         bail!(trf!("Kein Konfigurations-Token erhalten (Status {}, Felder: {})", "Received no configuration token (status {}, fields: {})", answer.status, key_paths(&info).join(", ")));
     };
     let config_host = config_url.split("://").last().unwrap_or(config_url).split('/').next().unwrap_or("");
+    Ok(ConfigAccess { host: config_host.to_string(), token: config_token.to_string() })
+}
 
-    // 4. profile
-    let base = format!("https://{config_host}/mdpapi/v1/getconfigforuser");
+/// Step 4: the profile.
+async fn download(http: &Http, access: &ConfigAccess) -> Result<Value> {
+    let ConfigAccess { host, token } = access;
+    let base = format!("https://{host}/mdpapi/v1/getconfigforuser");
     let query = format!("?version={CLIENT_VERSION}");
-    let answer = http.get(&format!("{base}{query}"), Auth::Bearer(config_token)).await?;
-    let mut profile = open(&answer, "config", "v1/getconfigforuser", config_token);
-    if profile.as_ref().is_none_or(|p| p.get("error").is_some()) {
-        let old = http.get(&format!("{base}/{config_token}{query}"), Auth::Bearer(config_token)).await?.require_json("getconfigforuser")?;
+    let answer = http.get(&format!("{base}{query}"), Auth::Bearer(token)).await?;
+    let mut profile = open(&answer, "config", "v1/getconfigforuser", token);
+    if profile.as_ref().is_none_or(|p| !p.is_object() || p.get("error").is_some()) {
+        let old = http.get(&format!("{base}/{token}{query}"), Auth::Bearer(token)).await?.require_json("getconfigforuser")?;
         profile = Some(old.json);
     }
     let profile = profile.unwrap_or(Value::Null);
     if let Some(e) = profile.get("error") {
         bail!(trf!("Der Konfigurationsserver lehnt ab: {e}", "The configuration server refuses: {e}"));
     }
-    if verbose {
+    if http.verbose {
         eprintln!("{}", trf!("Profil-Felder: {}", "Profile fields: {}", key_paths(&profile).join(", ")));
     }
-    let mut p = extract(&profile, cfg.teleworker)?;
-    p.number = number;
-    if verbose {
-        let codecs = p.account.codecs.as_ref().map(|c| c.join(", ")).unwrap_or_else(|| tr!("keine Angabe", "none given").into());
-        eprintln!("{}", trf!("Codecs laut Profil (sip_use_basic_codecs): {codecs}", "Codecs according to the profile (sip_use_basic_codecs): {codecs}"));
-    }
-    Ok(p)
+    Ok(profile)
+}
+
+fn print_codecs(p: &Profile) {
+    let codecs = p.account.codecs.as_ref().map(|c| c.join(", ")).unwrap_or_else(|| tr!("keine Angabe", "none given").into());
+    eprintln!("{}", trf!("Codecs laut Profil (sip_use_basic_codecs): {codecs}", "Codecs according to the profile (sip_use_basic_codecs): {codecs}"));
 }
 
 /// Returns the usable JSON of an answer: decrypted if it carries `field` and a nonce, as is otherwise.
@@ -399,18 +502,40 @@ fn aes256_cbc_decrypt(key: &[u8], iv: &[u8], data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// `micollab://edd?deployu=<host>&token=<token>` -> (host, token)
-fn parse_deploy_link(link: &str) -> Option<(String, String)> {
-    let parts: Vec<&str> = link.split(['?', '&', '=']).collect();
-    if parts.len() >= 5
-        && parts[0].to_ascii_lowercase().starts_with("micollab://edd")
-        && parts[1].eq_ignore_ascii_case("deployu")
-        && parts[3].eq_ignore_ascii_case("token")
-    {
-        Some((parts[2].to_string(), parts[4].to_string()))
+/// Takes a deployment link apart, in either form:
+/// `https://<host>/mdpapi/v1/edduriredirect?token=<token>`, as it stands in the mail, or
+/// `micollab://edd?deployu=<host>&token=<token>`, which a browser is sent on to from there.
+pub fn parse_deploy_link(link: &str) -> Option<DeployLink> {
+    let (address, query) = link.trim().split_once('?')?;
+    let argument = |name: &str| query.split('&').filter_map(|pair| pair.split_once('=')).find(|(key, _)| key.eq_ignore_ascii_case(name)).map(|(_, value)| value);
+    let address = address.to_ascii_lowercase();
+    let host = if address.trim_end_matches('/') == "micollab://edd" {
+        argument("deployu")?
     } else {
-        None
-    }
+        address.strip_prefix("https://")?.strip_suffix("/mdpapi/v1/edduriredirect")?
+    };
+    let token = argument("token")?;
+    let host_ok = !host.is_empty() && host.chars().all(|c| c.is_alphanumeric() || "-_.:[]".contains(c));
+    let token_ok = !token.is_empty() && token.chars().all(|c| c.is_ascii_graphic() && !"/?#%<>\"".contains(c));
+    (host_ok && token_ok).then(|| DeployLink { host: host.to_string(), token: token.to_string() })
+}
+
+/// A setting of the flattened profile, if it has a value. Teleworker keys may carry the name
+/// of their section in front.
+fn setting(flat: &[(String, String)], section: &str, key: &str) -> Option<String> {
+    flat.iter()
+        .find(|(path, _)| {
+            let mut segs = path.rsplit('.');
+            let last = segs.next().unwrap_or("");
+            (last == key || last.strip_prefix(&format!("{section}_")) == Some(key)) && segs.any(|s| s == section)
+        })
+        .map(|(_, v)| v.clone())
+        .filter(|v| !v.is_empty())
+}
+
+/// The extension a profile is for: the PBX knows the softphone by it.
+fn extension(flat: &[(String, String)]) -> Option<String> {
+    setting(flat, "pbx", "sip_user_name")
 }
 
 /// Picks the SIP account out of the profile. Key names arrive with spaces or underscores,
@@ -422,16 +547,7 @@ fn parse_deploy_link(link: &str) -> Option<(String, String)> {
 fn extract(profile: &Value, teleworker: Option<bool>) -> Result<Profile> {
     let mut flat = Vec::new();
     flatten(profile, String::new(), &mut flat);
-    let get = |section: &str, key: &str| -> Option<String> {
-        flat.iter()
-            .find(|(path, _)| {
-                let mut segs = path.rsplit('.');
-                let last = segs.next().unwrap_or("");
-                (last == key || last.strip_prefix(&format!("{section}_")) == Some(key)) && segs.any(|s| s == section)
-            })
-            .map(|(_, v)| v.clone())
-            .filter(|v| !v.is_empty())
-    };
+    let get = |section: &str, key: &str| setting(&flat, section, key);
     let truthy = |v: Option<String>| v.is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
     let softphone = get("general", "use_softphone");
     if softphone.is_some() && !truthy(softphone) {
@@ -669,11 +785,50 @@ mod tests {
 
     #[test]
     fn parses_deploy_link() {
-        assert_eq!(
-            parse_deploy_link("micollab://edd?deployu=pbx.example.org&token=abc123"),
-            Some(("pbx.example.org".to_string(), "abc123".to_string()))
-        );
-        assert_eq!(parse_deploy_link("https://example.org/?deployu=a&token=b"), None);
+        let parsed = |link: &str| parse_deploy_link(link).map(|l| (l.host, l.token));
+        let expected = Some(("pbx.example.org".to_string(), "ab-12".to_string()));
+        for link in [
+            "micollab://edd?deployu=pbx.example.org&token=ab-12",
+            // As the browser hands it over.
+            "micollab://edd/?Deployu=pbx.example.org&Token=ab-12",
+            // As it stands in the mail.
+            "https://pbx.example.org/mdpapi/v1/edduriredirect?token=ab-12",
+            "  HTTPS://PBX.example.org/mdpapi/v1/edduriredirect?token=ab-12\r\n",
+        ] {
+            assert_eq!(parsed(link), expected, "{link}");
+        }
+        for link in [
+            "",
+            "pbx.example.org",
+            "https://example.org/?deployu=a&token=b",
+            "http://pbx.example.org/mdpapi/v1/edduriredirect?token=ab-12",
+            "https://pbx.example.org/mdpapi/v1/edduriredirect?token=",
+            "https://pbx.example.org/other/mdpapi/v1/edduriredirect?token=ab-12",
+            "https://user@pbx.example.org/mdpapi/v1/edduriredirect?token=ab-12",
+            "https://pbx.example.org/mdpapi/v1/edduriredirect?token=a/../b",
+            "micollab://edd?deployu=pbx.example.org/x&token=ab-12",
+        ] {
+            assert_eq!(parsed(link), None, "{link}");
+        }
+    }
+
+    #[test]
+    fn a_link_names_the_account() {
+        let link = parse_deploy_link("https://link.example.org/mdpapi/v1/edduriredirect?token=ab-12").unwrap();
+        let access = ConfigAccess { host: "link.example.org".into(), token: "secret".into() };
+        let read = |uca: &str| {
+            let text = r#"{"accounts": {"name of account": {"uca": UCA, "pbx": {"sip user name": "8*1001"}, "teleworker": {"teleworker sip user name": "a@b-8*1001"}}}}"#;
+            linked_account(&serde_json::from_str(&text.replace("UCA", uca)).unwrap(), &link, access.clone())
+        };
+        let full = read(r#"{"user name": "alice@mc.example.org", "password": "pw", "server ip": "mc.example.org", "auth provider": "UCA"}"#).unwrap();
+        assert_eq!((full.server.as_str(), full.user.as_str(), full.password.as_deref(), full.number.as_deref()), ("mc.example.org", "alice", Some("pw"), Some("8*1001")));
+        assert_eq!(full.access, access);
+        // Without a password the user has to be asked for it; without a server the link's applies.
+        let bare = read(r#"{"user name": "alice@example.org", "password": "", "auth provider": "IDS"}"#).unwrap();
+        assert_eq!((bare.server.as_str(), bare.user.as_str(), bare.password), ("link.example.org", "alice@example.org", None));
+        assert!(read(r#"{"user name": "alice", "password": "", "auth provider": "CloudLink"}"#).is_err());
+        assert!(read(r#"{"password": "pw"}"#).is_err());
+        assert!(!format!("{access:?}").contains("secret"), "the token does not get into logs");
     }
 
     const PROFILE: &str = r#"{

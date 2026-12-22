@@ -183,6 +183,8 @@ fn bitmap_in_ico(ico: &[u8], width: usize) -> Option<egui::ColorImage> {
 /// Messages from the background session to the window.
 enum Backend {
     LoginFailed(String),
+    /// A deployment link was redeemed; this is the account to sign in with.
+    LinkOpened(provision::LinkedAccount),
     /// The account has several extensions; the user has to pick one.
     ChooseNumber(Vec<provision::Choice>),
     /// `can_switch`: the profile has a second SIP account the user may change over to.
@@ -506,6 +508,7 @@ async fn session(
     number: Option<String>,
     teleworker: Option<bool>,
     password: String,
+    deployment: Option<provision::ConfigAccess>,
     audio: AudioSettings,
     codecs: SharedCodecs,
     notify: Notifier,
@@ -516,7 +519,11 @@ async fn session(
     // Like the Mitel client, drop a trailing "@<server>" from the login name.
     let user = provision::login_name(&server, &user);
     let login = MicollabConfig { server, user, user_agent: None, number, teleworker, tls_insecure: false };
-    let mut profile = match provision::fetch(&login, &password, VERBOSE).await {
+    let fetched = match &deployment {
+        Some(access) => provision::fetch_with(access, &login, &password, VERBOSE).await,
+        None => provision::fetch(&login, &password, VERBOSE).await,
+    };
+    let mut profile = match fetched {
         Ok(p) => p,
         Err(e) => {
             return notify.send(match e.downcast_ref::<provision::MultipleDeployments>() {
@@ -637,6 +644,10 @@ struct LoginForm {
     password: String,
     /// Keep the password (encrypted) and log in automatically at the next start.
     stay_logged_in: bool,
+    /// The access to the profile, if the account was set up by link.
+    deployment: Option<provision::ConfigAccess>,
+    /// The window for signing in with a link, while it is open.
+    link: Option<LinkForm>,
     /// Extension to use if the account has several; asked for when needed.
     number: Option<String>,
     /// The user's choice between teleworker and PBX account; `None` follows the profile.
@@ -649,6 +660,14 @@ struct LoginForm {
     /// The user clicked "Zurücksetzen" and is asked to confirm.
     confirm_reset: bool,
     busy: bool,
+}
+
+/// The window for signing in with the deployment link from the mail.
+#[derive(Default)]
+struct LinkForm {
+    text: String,
+    /// What was entered is no such link.
+    invalid: bool,
 }
 
 /// The call currently shown, with what the history needs to know about it later.
@@ -674,6 +693,12 @@ enum ContactTab {
     Company,
     /// The contacts the user created, stored on this computer only.
     Own,
+}
+
+/// The choice to sign in automatically at the next start.
+fn stay_logged_in(ui: &mut egui::Ui, choice: &mut bool) {
+    ui.checkbox(choice, tr!("Angemeldet bleiben", "Stay signed in"))
+        .on_hover_text(tr!("Speichert das Kennwort verschlüsselt für dieses Benutzerkonto und meldet beim nächsten Start automatisch an.", "Stores the password encrypted for this user account and signs in automatically at the next start."));
 }
 
 /// Kinds of number an own contact can have, in the order of the form. Contacts are stored
@@ -1235,7 +1260,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|dialing|incoming|queue|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|reset]` shows the main window with sample data
+        // `--demo[=dial|call|dialing|incoming|queue|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1421,6 +1446,7 @@ impl App {
         self.login.server = settings.server;
         self.login.user = settings.user;
         self.login.stay_logged_in = settings.stay_logged_in;
+        self.login.deployment = settings.deployment;
         self.login.number = settings.number;
         self.login.teleworker = settings.teleworker;
         self.saved_password = settings.password;
@@ -1938,6 +1964,7 @@ impl App {
             user: self.login.user.trim().to_string(),
             password: self.saved_password.clone(),
             stay_logged_in: self.login.stay_logged_in,
+            deployment: self.login.deployment.clone().filter(|_| self.login.stay_logged_in),
             number: self.login.number.clone(),
             teleworker: self.login.teleworker,
             theme: theme_name(self.theme).to_string(),
@@ -2122,6 +2149,10 @@ impl App {
             }
             // The login form as on first start, without reading or writing saved data.
             "login" => self.logged_in = false,
+            "link" => {
+                self.logged_in = false;
+                self.login.link = Some(LinkForm::default());
+            }
             "reset" => {
                 self.logged_in = false;
                 self.login.confirm_reset = true;
@@ -2188,6 +2219,7 @@ impl App {
             self.login.number.clone(),
             self.login.teleworker,
             password,
+            self.login.deployment.clone(),
             self.audio.clone(),
             self.shared_codecs.clone(),
             notify,
@@ -2208,15 +2240,32 @@ impl App {
         self.login.confirm_reset = false;
     }
 
+    /// Redeems a deployment link. The login follows once it told the account.
+    fn open_link(&mut self, ctx: &egui::Context, link: provision::DeployLink) {
+        let (tx, rx) = std_mpsc::channel();
+        let notify = Notifier { tx, ctx: ctx.clone() };
+        self.runtime.spawn(async move {
+            notify.send(match provision::open_link(&link, false, VERBOSE).await {
+                Ok(account) => Backend::LinkOpened(account),
+                Err(e) => Backend::LoginFailed(format!("{e:#}")),
+            });
+        });
+        self.backend = Some(rx);
+        self.login.number_choices.clear();
+        self.login.busy = true;
+        (self.login.error, self.login.notice, self.login.confirm_reset) = (None, None, false);
+    }
+
     fn logout(&mut self) {
         self.switch_account.store(false, Ordering::SeqCst);
         self.send(Command::Quit);
         self.save_pictures();
         (self.pictures, self.caller_photo) = (Default::default(), None);
-        // Logging out also forgets the stored password, the chosen extension and the choice of
-        // SIP account, so the next login starts from the profile; server and user name stay.
+        // Logging out also forgets the stored password, the access to the profile a link gave,
+        // the chosen extension and the choice of SIP account, so the next login starts from the profile; server and user name stay.
         self.saved_password = None;
         self.pending_password = None;
+        self.login.deployment = None;
         self.login.number = None;
         self.login.teleworker = None;
         self.can_switch_account = false;
@@ -2803,6 +2852,23 @@ impl App {
                     self.backend = None;
                     self.commands = None;
                 }
+                Backend::LinkOpened(account) => {
+                    self.backend = None;
+                    self.login.busy = false;
+                    (self.login.server, self.login.user) = (account.server, account.user);
+                    (self.login.number, self.login.teleworker) = (account.number, None);
+                    self.login.deployment = Some(account.access);
+                    match account.password {
+                        Some(password) => {
+                            self.login.password = password;
+                            self.start_login(ctx);
+                        }
+                        None => {
+                            self.login.password.clear();
+                            self.login.notice = Some(tr!("Der Link wurde angenommen. Bitte noch das Kennwort eingeben und anmelden.", "The link was accepted. Please enter the password and sign in.").into());
+                        }
+                    }
+                }
                 Backend::LoginFailed(error) => {
                     console(&trf!("Anmeldung fehlgeschlagen: {error}", "Login failed: {error}"));
                     self.pending_password = None;
@@ -3124,7 +3190,8 @@ impl App {
                 ui.add_space(6.0);
                 let user = ui.add_enabled(enabled, egui::TextEdit::singleline(&mut self.login.user).hint_text(tr!("Benutzername", "User name")).desired_width(width));
                 if server.changed() || user.changed() {
-                    // Another account: a remembered extension or an open question no longer applies.
+                    // Another account: what is remembered of the last one or an open question no longer applies.
+                    self.login.deployment = None;
                     self.login.number = None;
                     self.login.number_choices.clear();
                     self.pending_password = None;
@@ -3135,14 +3202,20 @@ impl App {
                     egui::TextEdit::singleline(&mut self.login.password).hint_text(tr!("Kennwort", "Password")).password(true).desired_width(width),
                 );
                 ui.add_space(8.0);
-                ui.add_enabled(enabled, egui::Checkbox::new(&mut self.login.stay_logged_in, tr!("Angemeldet bleiben", "Stay signed in")))
-                    .on_hover_text(tr!("Speichert das Kennwort verschlüsselt für dieses Benutzerkonto und meldet beim nächsten Start automatisch an.", "Stores the password encrypted for this user account and signs in automatically at the next start."));
+                ui.add_enabled_ui(enabled, |ui| stay_logged_in(ui, &mut self.login.stay_logged_in));
                 ui.add_space(10.0);
                 let complete = !self.login.server.trim().is_empty() && !self.login.user.trim().is_empty() && !self.login.password.is_empty();
                 let enter = password.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let clicked = ui.add_enabled(enabled && complete, egui::Button::new(egui::RichText::new(tr!("Anmelden", "Sign in")).color(egui::Color32::WHITE)).fill(theme::CONFIRM).min_size(egui::vec2(width, 34.0))).clicked();
                 if (clicked || enter) && enabled && complete {
                     self.start_login(&ctx);
+                }
+                ui.add_space(6.0);
+                let by_link = ui
+                    .add_enabled(enabled, egui::Link::new(tr!("Mit Link anmelden", "Sign in with a link")))
+                    .on_hover_text(tr!("Mit dem Link aus der Willkommens-Mail von MiCollab, ohne Server und Kennwort einzugeben.", "With the link from the MiCollab welcome mail, without entering server and password."));
+                if by_link.clicked() {
+                    self.login.link = Some(LinkForm::default());
                 }
                 if !self.login.number_choices.is_empty() {
                     ui.add_space(14.0);
@@ -3204,6 +3277,51 @@ impl App {
                 }
             });
         });
+    }
+
+    /// Asks for the deployment link from the mail.
+    fn link_window(&mut self, ctx: &egui::Context) {
+        let Some(form) = &mut self.login.link else { return };
+        let (mut submit, mut cancel) = (false, false);
+        let modal = egui::Modal::new(egui::Id::unique("link")).show(ctx, |ui| {
+            ui.set_width(280.0);
+            ui.heading(tr!("Mit Link anmelden", "Sign in with a link"));
+            ui.add_space(6.0);
+            ui.label(tr!(
+                "Den Link in der Willkommens-Mail nicht öffnen, sondern kopieren und hier einfügen. Er lässt sich eventuell nur einmal verwenden.",
+                "Do not open the link in the welcome mail, but copy it and paste it here. It may work only once."
+            ));
+            ui.add_space(6.0);
+            let field = ui.add(egui::TextEdit::singleline(&mut form.text).hint_text("https://…/edduriredirect?token=…").desired_width(f32::INFINITY));
+            if field.changed() {
+                form.invalid = false;
+            }
+            let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if enter || ui.memory(|m| m.focused().is_none()) {
+                field.request_focus();
+            }
+            if form.invalid {
+                ui.colored_label(ui.visuals().error_fg_color, tr!("Das ist kein Anmeldelink eines MiCollab-Servers.", "This is no sign-in link of a MiCollab server."));
+            }
+            ui.add_space(6.0);
+            stay_logged_in(ui, &mut self.login.stay_logged_in);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                submit = ui.add_enabled(!form.text.trim().is_empty(), egui::Button::new(tr!("Anmelden", "Sign in"))).clicked() || enter;
+                cancel = ui.button(tr!("Abbrechen", "Cancel")).clicked();
+            });
+        });
+        if cancel || modal.should_close() {
+            self.login.link = None;
+        } else if submit {
+            match provision::parse_deploy_link(&form.text) {
+                Some(link) => {
+                    self.login.link = None;
+                    self.open_link(ctx, link);
+                }
+                None => form.invalid = true,
+            }
+        }
     }
 
     fn main_screen(&mut self, ui: &mut egui::Ui) {
@@ -4666,6 +4784,7 @@ impl eframe::App for App {
             self.main_screen(ui);
         } else {
             self.login_screen(ui);
+            self.link_window(&ui.ctx().clone());
         }
         let ctx = ui.ctx().clone();
         self.update_window(&ctx);
