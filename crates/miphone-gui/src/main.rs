@@ -1239,8 +1239,6 @@ const KEY_GAP: f32 = 8.0;
 /// Width of the dial pad, the number above it and the card of a call.
 const PAD_WIDTH: f32 = 3.0 * KEY_SIZE.x + 2.0 * KEY_GAP;
 const DIAL_HEIGHT: f32 = 56.0;
-/// Room the summary of the day takes at the bottom of the phone page.
-const SUMMARY_HEIGHT: f32 = 34.0;
 /// The widget below the dial pad: its distance from what is above it, and one call in it.
 const WIDGET_GAP: f32 = 14.0;
 const WIDGET_ROW: f32 = 25.0;
@@ -3527,6 +3525,8 @@ impl App {
     }
 
     fn phone_page(&mut self, ui: &mut egui::Ui) {
+        let summary = self.day_summary_lines();
+        let summary_height = summary_height(ui, &summary);
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(KEY_GAP, 0.0);
             let call = self.state.call.clone();
@@ -3542,7 +3542,7 @@ impl App {
             let room = ui.available_height() - DIAL_HEIGHT - 14.0 - 3.0 * KEY_GAP - below - 12.0;
             // A widget below them gets room for two calls and the summary, except during a call.
             let widget = call.is_none() && self.widget_below_pad != Widget::Empty;
-            let reserved = if widget { WIDGET_GAP + 2.0 * WIDGET_ROW + SUMMARY_HEIGHT - 12.0 } else { 0.0 };
+            let reserved = if widget { WIDGET_GAP + 2.0 * WIDGET_ROW + summary_height - 12.0 } else { 0.0 };
             let key = egui::vec2(KEY_SIZE.x, ((room - reserved) / 4.0).clamp(34.0, KEY_SIZE.y).floor());
             if call.is_none() && !widget {
                 ui.add_space(((room - 4.0 * key.y - 34.0) / 2.0).clamp(0.0, 44.0).floor());
@@ -3640,8 +3640,11 @@ impl App {
             }
             self.suggestion_list(ui, dial);
         });
-        self.below_pad(ui);
-        self.day_summary(ui);
+        self.below_pad(ui, summary_height);
+        // Left out when the window is too low to have room for it.
+        if ui.available_height() >= summary_height {
+            day_summary(ui, &summary);
+        }
         if self.tracked.as_ref().is_some_and(|t| t.connected.is_some()) {
             // Keeps the call timer running, and the bars moving while there is something to see.
             let seen = ui.input(|i| i.viewport().visible()) != Some(false);
@@ -3686,7 +3689,7 @@ impl App {
 
     /// The area between the dial pad and the summary of the day, as wide as the pad, with the
     /// widget the user chose for it. It takes no room in the layout.
-    fn below_pad(&mut self, ui: &egui::Ui) {
+    fn below_pad(&mut self, ui: &egui::Ui, summary_height: f32) {
         let rest = ui.available_rect_before_wrap();
         let whole = egui::Rect::from_x_y_ranges(egui::Rangef::point(rest.center().x).expand(PAD_WIDTH / 2.0), rest.y_range());
         if !whole.is_positive() {
@@ -3697,7 +3700,7 @@ impl App {
             self.widget_below_pad = widget;
             self.persist();
         }
-        let area = egui::Rect::from_min_max(whole.min + egui::vec2(0.0, WIDGET_GAP), whole.max - egui::vec2(0.0, SUMMARY_HEIGHT));
+        let area = egui::Rect::from_min_max(whole.min + egui::vec2(0.0, WIDGET_GAP), whole.max - egui::vec2(0.0, summary_height));
         match self.widget_below_pad {
             Widget::History if area.height() >= WIDGET_ROW => self.recent_calls(ui, area),
             Widget::Empty | Widget::History => {}
@@ -3730,12 +3733,8 @@ impl App {
         widgets::fade_out(ui, area.with_min_y(area.top() + WIDGET_ROW), palette.page);
     }
 
-    /// A few words about today's calls at the bottom of the phone page, written like the
-    /// status bar. Left out when the window is too low to have room for them.
-    fn day_summary(&self, ui: &mut egui::Ui) {
-        if ui.available_height() < SUMMARY_HEIGHT {
-            return;
-        }
+    /// A few words about today's calls for the bottom of the phone page.
+    fn day_summary_lines(&self) -> [String; 2] {
         let stats = DayStats::of(&self.history, chrono::Local::now().date_naive());
         let count = |n: usize, de: (&str, &str), en: (&str, &str)| {
             let (one, many) = if lang::german() { de } else { en };
@@ -3745,17 +3744,10 @@ impl App {
         let people = count(stats.people, ("Person", "verschiedenen Personen"), ("person", "different people"));
         let missed = count(stats.missed, ("Anruf", "Anrufe"), ("call", "calls"));
         let unreached = count(stats.unreached, ("Mal", "Mal"), ("time", "times"));
-        let lines = [
+        [
             trf!("Heute hast du {minutes} telefoniert, mit {people}.", "Today you were on the phone for {minutes}, with {people}."),
             trf!("{missed} hast du verpasst, und {unreached} wollte keiner mit dir telefonieren.", "You missed {missed}, and {unreached} nobody wanted to talk to you."),
-        ];
-        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-            ui.add_space(2.0);
-            // From the bottom up, so the last line comes first.
-            for line in lines.iter().rev() {
-                ui.label(egui::RichText::new(line).weak().small());
-            }
-        });
+        ]
     }
 
     fn call_card(&mut self, ui: &mut egui::Ui, call: &CallSnapshot) {
@@ -4763,6 +4755,23 @@ fn device_picker(ui: &mut egui::Ui, label: &str, id: &str, names: &[String], sel
                 ui.selectable_value(selected, Some(name.clone()), name);
             }
         });
+}
+
+/// The summary of the day at the bottom of the phone page, written like the status bar.
+fn day_summary(ui: &mut egui::Ui, lines: &[String]) {
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+        ui.add_space(2.0);
+        // From the bottom up, so the last line comes first.
+        for line in lines.iter().rev() {
+            ui.label(egui::RichText::new(line).weak().small());
+        }
+    });
+}
+
+/// Room the summary takes, with a little space above it. In a narrow window its lines wrap.
+fn summary_height(ui: &egui::Ui, lines: &[String]) -> f32 {
+    let height = |line: &String| egui::WidgetText::from(egui::RichText::new(line).small()).into_galley(ui, Some(egui::TextWrapMode::Wrap), ui.available_width(), egui::TextStyle::Body).size().y;
+    lines.iter().map(|line| height(line) + ui.spacing().item_spacing.y).sum::<f32>() + 5.0
 }
 
 /// What the history tells about the calls of one day.
