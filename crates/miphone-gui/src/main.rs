@@ -8,6 +8,7 @@
 mod place;
 mod agent;
 mod available;
+mod cat;
 mod levels;
 mod message;
 mod numbers;
@@ -898,6 +899,7 @@ struct App {
     tracked: Option<Tracked>,
     /// What the area below the dial pad shows.
     widget_below_pad: Widget,
+    cat: cat::Cat,
     history: Vec<HistoryEntry>,
     /// Calls missed since the history page was last looked at, shown as a badge on its icon.
     missed_calls: usize,
@@ -1277,7 +1279,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|recent|call|dialing|incoming|queue|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
+        // `--demo[=dial|recent|cat|call|dialing|incoming|queue|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1355,6 +1357,7 @@ impl App {
             plus_given: false,
             tracked: None,
             widget_below_pad: Widget::default(),
+            cat: Default::default(),
             history: Vec::new(),
             missed_calls: 0,
             audio: AudioSettings::default(),
@@ -2074,6 +2077,7 @@ impl App {
         let call = |phase| CallSnapshot { peer: "Erika Muster (1001)".into(), queue: None, incoming: true, phase, muted: false, codec: Some("opus".into()), levels: None };
         match variant {
             "dial" => self.dial = "03012".into(),
+            "cat" => self.widget_below_pad = Widget::Cat,
             "recent" => {
                 // Enough calls to fill the widget below the dial pad.
                 let earlier = (1..=12).rev().map(|n| entry(["1003", "030 5550100", "1004"][n % 3], n % 2 == 0, n % 4 != 0, n as i64 * 400, 60));
@@ -3709,6 +3713,7 @@ impl App {
                     self.take_recent_number(area, clicks.interact_pointer_pos());
                 }
             }
+            Widget::Cat => self.cat.show(ui, area, clicks.interact_pointer_pos().filter(|_| clicks.clicked()), self.software),
             Widget::Empty | Widget::History => {}
         }
     }
@@ -5200,6 +5205,24 @@ mod tests {
         assert!(!page.shows(Widget::Empty.label()), "the menu has closed");
         let latest = page.app.named("1002");
         assert!(page.shows(&latest), "{:?}", page.texts);
+    }
+
+    #[test]
+    fn the_cat_moves_and_leaves_the_pad_alone() {
+        let mut page = PhonePage::new("cat");
+        // It begins sitting left of the middle.
+        for (x, purrs) in [(280.0, false), (174.0, true)] {
+            page.pointer = egui::pos2(x, 545.0);
+            page.draw(0.1, vec![egui::Event::PointerMoved(page.pointer)]);
+            page.button(true, 0.1);
+            page.button(false, 0.1);
+            assert_eq!(page.app.cat.purrs(), purrs, "clicked at {x}");
+        }
+        for _ in 0..200 {
+            page.draw(0.125, vec![]);
+        }
+        page.click("5");
+        assert_eq!(page.app.dial, "5");
     }
 
     #[test]

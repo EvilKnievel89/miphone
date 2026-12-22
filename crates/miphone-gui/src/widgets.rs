@@ -12,15 +12,18 @@ pub enum Widget {
     Empty,
     /// The latest calls.
     History,
+    /// A cat, see `cat`.
+    Cat,
 }
 
 impl Widget {
-    pub const ALL: [Widget; 2] = [Widget::Empty, Widget::History];
+    pub const ALL: [Widget; 3] = [Widget::Empty, Widget::History, Widget::Cat];
 
     pub fn label(self) -> &'static str {
         match self {
             Widget::Empty => tr!("Leer", "Empty"),
             Widget::History => tr!("Verlauf", "History"),
+            Widget::Cat => tr!("Katze", "Cat"),
         }
     }
 
@@ -29,6 +32,7 @@ impl Widget {
         match self {
             Widget::Empty => "empty",
             Widget::History => "history",
+            Widget::Cat => "cat",
         }
     }
 

@@ -85,8 +85,9 @@ English on every other; it follows the display language of Windows, or `LC_ALL`,
 - **Own contacts**: contacts the user creates, stored encrypted on the computer only.
 - **Call history**, kept locally.
 - **Widget on the phone page**: a double click with the right mouse button on the free area
-  below the dial pad chooses what it shows: nothing, or the latest calls.
-  A double click on one of them takes its number into the number field.
+  below the dial pad chooses what it shows: nothing, the latest calls
+  or a cat. A double click on a call takes its number into the number field; the cat likes
+  to be clicked, too.
 - **The window comes back where it was**, with its size. On Wayland only the size is kept,
   because the desktop places the windows there.
 - **Local data is encrypted** with the Windows account (DPAPI) under `%APPDATA%\miphone`.
@@ -155,7 +156,7 @@ book is downloaded at every start and kept encrypted for the next one. Their con
 not listed; a search in the company contacts finds them, and they give callers their names.
 
 `miphone-gui --demo` opens the window with sample data and without any network
-connection, which is useful when working on the layout. Variants: `--demo=dial`, `recent`, `call`, `dialing`,
+connection, which is useful when working on the layout. Variants: `--demo=dial`, `recent`, `cat`, `call`, `dialing`,
 `incoming`, `history`, `settings`, `status`, `agent`, `team`, `cx`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
 `login`, `link`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call and `--demo=dialing` the one of a call you make, both once another program has the focus.
 
