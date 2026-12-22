@@ -3544,11 +3544,9 @@ impl App {
             // In a low window the keys give way; in a high one there is some room above.
             let below = if call.is_none() { 26.0 + theme::CALL_BUTTON } else { 0.0 };
             let room = ui.available_height() - DIAL_HEIGHT - 14.0 - 3.0 * KEY_GAP - below - 12.0;
-            // A widget below them gets room for two calls and the summary, except during a call.
-            let widget = call.is_none() && self.widget_below_pad != Widget::Empty;
-            let reserved = if widget { WIDGET_GAP + 2.0 * WIDGET_ROW + summary_height - 12.0 } else { 0.0 };
-            let key = egui::vec2(KEY_SIZE.x, ((room - reserved) / 4.0).clamp(34.0, KEY_SIZE.y).floor());
-            if call.is_none() && !widget {
+            // The widget below them takes what is left: the pad stays in its place with any.
+            let key = egui::vec2(KEY_SIZE.x, (room / 4.0).clamp(34.0, KEY_SIZE.y).floor());
+            if call.is_none() {
                 ui.add_space(((room - 4.0 * key.y - 34.0) / 2.0).clamp(0.0, 44.0).floor());
             }
 
@@ -5205,6 +5203,19 @@ mod tests {
         assert!(!page.shows(Widget::Empty.label()), "the menu has closed");
         let latest = page.app.named("1002");
         assert!(page.shows(&latest), "{:?}", page.texts);
+    }
+
+    #[test]
+    fn the_pad_stays_in_its_place_with_any_widget() {
+        let mut page = PhonePage::new("phone");
+        let keys = |page: &PhonePage| page.texts.iter().filter(|(text, _)| ["1", "5", "0", ICON_CALL.codepoint].contains(&text.as_str())).cloned().collect::<Vec<_>>();
+        let before = keys(&page);
+        assert_eq!(before.len(), 4);
+        for widget in Widget::ALL {
+            page.app.widget_below_pad = widget;
+            page.draw(0.1, vec![]);
+            assert_eq!(keys(&page), before, "{widget:?}");
+        }
     }
 
     #[test]
