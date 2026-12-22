@@ -62,8 +62,8 @@ The window on a German system, in the dark mode:
 - **My numbers**: shows the user's numbers on the server. Own ones can be added, changed,
   published to colleagues and deleted, and then be chosen as a destination in the statuses.
 - **Phone book**: the corporate directory and the user's contact groups, with search and a
-  filter for the contacts who are available. Contacts are shown with their picture if the
-  server has one.
+  filter for the contacts who are available, which a search leaves aside. Contacts are
+  shown with their picture if the server has one.
   While a number is dialled, the contacts it fits are offered.
 - **Ringtone**: two built-in tones or a sound file of your own, on one or several output
   devices, with its own volume.

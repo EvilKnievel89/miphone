@@ -1030,6 +1030,7 @@ struct App {
     groups: Vec<ContactGroup>,
     contact_search: String,
     /// Only the company contacts who are available are listed; this finds them.
+    /// Has no effect while something is searched for, see `contacts_page`.
     only_available: bool,
     available_scan: available::Scan,
     /// Index into `groups` of the group shown; `None` shows everyone.
@@ -3877,10 +3878,12 @@ impl App {
             ui.add(search.desired_width(width).min_size(egui::vec2(width, button.y)).align(egui::Align2::LEFT_CENTER));
             // The user's own contacts have no status.
             let company = self.contact_tab == ContactTab::Company;
+            // A search goes through everybody, and the filter is back when it is over.
+            let filterable = company && self.contact_search.trim().is_empty();
             let filter = ui
-                .add_enabled(company, egui::Button::selectable(self.only_available && company, icon_text(ICON_FILTER_ALT).size(18.0)).frame_when_inactive(true).min_size(button))
+                .add_enabled(filterable, egui::Button::selectable(self.only_available && filterable, icon_text(ICON_FILTER_ALT).size(18.0)).frame_when_inactive(true).min_size(button))
                 .on_hover_text(if self.only_available { tr!("Alle Kontakte anzeigen", "Show all contacts") } else { tr!("Nur verfügbare Kontakte anzeigen", "Show available contacts only") })
-                .on_disabled_hover_text(tr!("Nur für Kontakte der Firma", "For company contacts only"));
+                .on_disabled_hover_text(if company { tr!("Die Suche zeigt alle Kontakte, auch nicht verfügbare", "The search shows all contacts, also those not available") } else { tr!("Nur für Kontakte der Firma", "For company contacts only") });
             if filter.clicked() {
                 self.only_available = !self.only_available;
                 self.available_scan = Default::default();
@@ -3925,9 +3928,9 @@ impl App {
             .collect();
         // The phone book is not listed: only a search in all company contacts brings up its
         // entries, after those of the directory.
-        // They have no status either.
-        let only_available = self.only_available && !own;
-        let searched = !own && !only_available && members.is_none() && !needle.is_empty();
+        // They have no status either, so the filter for it does not apply to a search.
+        let only_available = self.only_available && !own && needle.is_empty();
+        let searched = !own && members.is_none() && !needle.is_empty();
         let extra: Vec<usize> = self.phone_book.iter().enumerate().filter(|(_, c)| searched && contact_matches(c, &needle)).map(|(index, _)| index).collect();
         // Only the presence of the contacts at the top of the list is asked for, or that of
         // all of them to find those who are available.
@@ -3944,6 +3947,8 @@ impl App {
             matching.retain(|i| list[*i].presence_id.as_deref().is_some_and(available));
             Some(wanted)
         } else {
+            // Others are watched now, so the filter has to start over afterwards.
+            self.available_scan = Default::default();
             (!matching.is_empty()).then(|| matching.iter().take(PRESENCE_WATCHED).filter_map(|i| list[*i].presence_id.clone()).collect())
         };
         // With many contacts it takes a few rounds, see `available::Scan`.
@@ -5333,10 +5338,19 @@ mod tests {
         app.contact_presence.remove("c1@demo");
         let filtered = draw(&mut app, 0.1, "");
         assert!(has(&filtered, "Jonas Weber") && !has(&filtered, "Erika Muster"));
-        // The search narrows it down further.
+        // A search finds everybody, also in the external address books, and a click on the
+        // button changes nothing meanwhile.
+        app.phone_book = vec![Contact { id: "carddav:1".into(), ..contact("Erika", "Extern", "5") }];
         app.contact_search = "erika".into();
-        assert!(has(&draw(&mut app, 0.1, ""), tr!("Status wird abgefragt ...", "Asking for the status ...")));
-        assert!(has(&draw(&mut app, 3.0, ""), tr!("Keine verfügbaren Kontakte.", "Nobody is available.")));
+        for click in ["", ICON_FILTER_ALT.codepoint] {
+            let found = draw(&mut app, 0.1, click);
+            assert!(has(&found, "Erika Muster") && has(&found, "Erika Extern") && !has(&found, "Jonas Weber"));
+        }
+        // Afterwards the filter is back and asks for the status of all of them again.
+        app.contact_search = " ".into();
+        let filtered = draw(&mut app, 60.0, "");
+        assert!(app.only_available && has(&filtered, "Jonas Weber") && !has(&filtered, "Erika Muster") && !has(&filtered, "Erika Extern"));
+        assert_eq!((app.available_scan.progress(), app.watchlist.lock().unwrap().len()), (Some((0, 4)), 4));
         app.contact_search.clear();
         // The user's own contacts are not filtered, and the button does nothing there.
         let own = draw(&mut app, 0.1, tr!("Eigene", "Own"));
