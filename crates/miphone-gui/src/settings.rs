@@ -123,6 +123,9 @@ impl App {
         // Esc goes back, unless it closes a list or a window or leaves a field. egui has done
         // that before the page is drawn, so it is the last picture that tells.
         let mut back = ui.input(|i| i.key_pressed(egui::Key::Escape)) && !self.settings.esc_taken;
+        // The back button of the mouse, wherever the pointer is, as in a browser. Only a window
+        // that has to be answered first keeps the page.
+        back |= ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) && ui.memory(|m| m.top_modal_layer().is_none());
         ui.horizontal(|ui| {
             back |= ui.button(icon_text(ICON_ARROW_BACK)).on_hover_text(tr!("Zurück zur Übersicht", "Back to the overview")).clicked();
             ui.heading(section.title());
@@ -712,6 +715,24 @@ mod tests {
             page.escape();
             assert_eq!(page.section(), None, "Esc goes back from {section:?}");
         }
+    }
+
+    #[test]
+    fn the_back_button_of_the_mouse_goes_back() {
+        let click = |page: &mut Shown, button| {
+            let event = |pressed| egui::Event::PointerButton { pos: egui::pos2(150.0, 400.0), button, pressed, modifiers: Default::default() };
+            page.draw(vec![event(true)]);
+            page.draw(vec![event(false)]);
+        };
+        let mut page = Shown::new("audio", FIRST_SIZE);
+        for other in [egui::PointerButton::Primary, egui::PointerButton::Secondary, egui::PointerButton::Extra2] {
+            click(&mut page, other);
+            assert_eq!(page.section(), Some(Section::Audio), "{other:?} stays");
+        }
+        click(&mut page, egui::PointerButton::Extra1);
+        assert_eq!(page.section(), None);
+        click(&mut page, egui::PointerButton::Extra1);
+        assert!(page.section().is_none() && page.app.page == Page::Settings, "the overview stays");
     }
 
     #[test]

@@ -145,7 +145,7 @@ PulseAudio), as the usual desktops have them.
 Start `miphone-gui` and enter the MiCollab server, user name and password. After
 sign-in the window has four pages: phone, contacts, history and settings. The settings open
 with an overview that shows how things are set; a click on a line leads to its settings, the
-arrow at the top or Esc back.
+arrow at the top, Esc or the back button of the mouse back.
 
 Instead, "Sign in with a link" takes the link from the welcome mail of the MiCollab server
 (`https://<server>/mdpapi/v1/edduriredirect?token=...`). Copy it from the mail without opening
