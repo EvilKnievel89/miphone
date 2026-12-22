@@ -55,15 +55,18 @@ pub fn choice(ui: &egui::Ui, area: egui::Rect, id: &str, current: Widget) -> Opt
     chosen
 }
 
-/// Lets what is drawn in the area fade into the background towards its lower edge. Most of it
-/// happens in the upper part: an even fade is hardly seen there.
+/// This much of an area stays clear before it begins to fade out.
+const CLEAR: f32 = 0.7;
+
+/// Lets what is drawn in the lower part of the area fade into the background, with a soft
+/// beginning and end.
 pub fn fade_out(ui: &egui::Ui, area: egui::Rect, background: egui::Color32) {
     const STEPS: u32 = 12;
     let mut mesh = egui::Mesh::default();
     for step in 0..=STEPS {
         let way = step as f32 / STEPS as f32;
-        let y = egui::lerp(area.y_range(), way);
-        let colour = background.gamma_multiply(1.0 - (1.0 - way).powi(2));
+        let y = egui::lerp(area.y_range(), egui::lerp(CLEAR..=1.0, way));
+        let colour = background.gamma_multiply(way * way * (3.0 - 2.0 * way));
         mesh.colored_vertex(egui::pos2(area.left(), y), colour);
         mesh.colored_vertex(egui::pos2(area.right(), y), colour);
         if step > 0 {

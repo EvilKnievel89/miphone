@@ -3729,8 +3729,7 @@ impl App {
             painter.galley(egui::pos2(left, middle - time.size().y / 2.0), time, palette.soft);
             painter.galley(egui::pos2(area.left() + 26.0, middle - name.size().y / 2.0), name, palette.strong);
         }
-        // The latest call stays clear.
-        widgets::fade_out(ui, area.with_min_y(area.top() + WIDGET_ROW), palette.page);
+        widgets::fade_out(ui, area, palette.page);
     }
 
     /// A few words about today's calls for the bottom of the phone page.
