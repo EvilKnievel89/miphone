@@ -162,9 +162,11 @@ kept in `%APPDATA%\miphone.<name>` instead of `%APPDATA%\miphone` (on Linux in
 
 External address books are added in the settings under "Contacts": "Manage address books"
 opens a window of its own with a table of them. So far these are CardDAV servers, with or
-without a login (HTTPS only; the password is stored encrypted like everything else). Each
-book is downloaded at every start and kept encrypted for the next one. Their contacts are
-not listed; a search in the company contacts finds them, and they give callers their names.
+without a login (HTTPS only; the password is stored encrypted like everything else). The
+domain of the server is enough as the address: `https://` and `/.well-known/carddav` are
+added when it is saved. Each book is downloaded at every start and kept encrypted for the
+next one. Their contacts are not listed; a search in the company contacts finds them, and
+they give callers their names.
 
 `miphone-gui --demo` opens the window with sample data and without any network
 connection, which is useful when working on the layout. Variants: `--demo=dial`, `recent`, `cat`, `call`, `dialing`,

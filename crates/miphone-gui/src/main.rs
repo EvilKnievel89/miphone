@@ -802,15 +802,31 @@ impl BookForm {
         BookForm { id: book.id.clone(), name: book.name.clone(), url: book.url.clone(), user: book.user.clone(), password: book.password.clone() }
     }
 
+    /// The address in full, or nothing if it cannot be one of a CardDAV server. A domain on
+    /// its own becomes the place where its server tells where the address books are; if
+    /// there is a path, only the `https://` is added.
+    fn address(&self) -> Option<String> {
+        let typed = self.url.trim();
+        if let Some(rest) = typed.strip_prefix("https://") {
+            return (!rest.is_empty()).then(|| typed.to_string());
+        }
+        let (host, path) = typed.split_once('/').unwrap_or((typed, ""));
+        // Not another protocol, nor something that is no server, such as an e-mail address.
+        if host.is_empty() || host.starts_with(':') || typed.contains("://") || host.contains(|c: char| c.is_whitespace() || c == '@') {
+            return None;
+        }
+        Some(format!("https://{host}/{}", if path.is_empty() { ".well-known/carddav" } else { path }))
+    }
+
     /// Whether the address can be one of a CardDAV server.
     fn complete(&self) -> bool {
-        self.url.trim().strip_prefix("https://").is_some_and(|rest| !rest.is_empty())
+        self.address().is_some()
     }
 
     /// The book as it is saved. It gets a new id, so that nothing loaded for the address
     /// or login it had before is taken for its contents.
     fn book(&self) -> AddressBook {
-        let url = self.url.trim().to_string();
+        let url = self.address().unwrap_or_else(|| self.url.trim().to_string());
         let host = url.trim_start_matches("https://").split(['/', ':']).next().unwrap_or_default().to_string();
         let name = Some(self.name.trim()).filter(|name| !name.is_empty()).map_or(host, str::to_string);
         // Without a user name there is no login, whatever is left in the password field.
@@ -1835,7 +1851,7 @@ impl App {
         ui.label(egui::RichText::new(tr!("Benutzername und Kennwort nur ausfüllen, wenn der Server eine Anmeldung verlangt. Sie werden verschlüsselt auf diesem Computer gespeichert.", "Fill in user name and password only if the server asks for a login. They are stored encrypted on this computer.")).weak().small());
         ui.add_space(14.0);
         ui.horizontal(|ui| {
-            save = ui.add_enabled(form.complete(), egui::Button::new(tr!("Speichern", "Save"))).on_disabled_hover_text(tr!("Die Adresse muss mit https:// beginnen", "The address must start with https://")).clicked();
+            save = ui.add_enabled(form.complete(), egui::Button::new(tr!("Speichern", "Save"))).on_disabled_hover_text(tr!("Die Domäne des Servers oder eine Adresse mit https:// eingeben", "Enter the domain of the server or an address with https://")).clicked();
             cancel = ui.button(tr!("Abbrechen", "Cancel")).clicked();
         });
         if save {
@@ -5445,6 +5461,24 @@ mod tests {
         assert_eq!((again.name.as_str(), again.login()), ("Kunden", Some(("bob", "left over"))));
         assert_ne!(book.id, again.id);
         assert_eq!(BookForm::edit(&again).book().login(), again.login());
+    }
+
+    #[test]
+    fn address_book_form_completes_a_domain() {
+        let address = |url: &str| BookForm { url: url.into(), ..BookForm::default() }.address();
+        let full = |url: &str| Some(url.to_string());
+        assert_eq!(address(" dav.example.org "), full("https://dav.example.org/.well-known/carddav"));
+        assert_eq!(address("dav.example.org/"), full("https://dav.example.org/.well-known/carddav"));
+        assert_eq!(address("dav.example.org:8443"), full("https://dav.example.org:8443/.well-known/carddav"));
+        // A path stays as it is, and so does an address that is complete.
+        assert_eq!(address("dav.example.org/books/"), full("https://dav.example.org/books/"));
+        assert_eq!(address("https://dav.example.org"), full("https://dav.example.org"));
+        for none in ["", "  ", "https://", "http://dav.example.org", "ftp://dav.example.org", "/books", ":8443", "bob@example.org", "my server"] {
+            assert_eq!(address(none), None, "{none:?}");
+        }
+        // The form shows the full address when the book is edited; the name is the domain.
+        let book = BookForm { url: "dav.example.org".into(), ..BookForm::default() }.book();
+        assert_eq!((book.name.as_str(), BookForm::edit(&book).url.as_str()), ("dav.example.org", "https://dav.example.org/.well-known/carddav"));
     }
 
     #[test]
