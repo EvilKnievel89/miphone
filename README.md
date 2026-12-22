@@ -12,6 +12,14 @@ For Windows and Linux (x86_64). The user interface is in German on a German syst
 English on every other; it follows the display language of Windows, or `LC_ALL`,
 `LC_MESSAGES` and `LANG` on Linux.
 
+## Screenshots
+
+The window on a German system, in the dark mode:
+
+| Phone | Sign-in | Sign-in with a link |
+|:---:|:---:|:---:|
+| <img src="screenshots/phone.png" width="250" alt="The phone page with the dial pad, the own name and status at the top and the pages at the left"> | <img src="screenshots/sign-in.png" width="250" alt="The sign-in with server, user name and password"> | <img src="screenshots/sign-in-link.png" width="250" alt="The dialog that takes the link from the welcome mail"> |
+
 ## What it does
 
 - **Sign-in like the original client**: server, user name and password; the SIP account
