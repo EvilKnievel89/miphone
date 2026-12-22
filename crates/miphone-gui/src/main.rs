@@ -16,6 +16,7 @@ mod popup;
 mod statuses;
 mod team;
 mod theme;
+mod widgets;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,6 +46,7 @@ use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
 use popup::Corner;
 use theme::{Palette, Sign, Tile};
+use widgets::Widget;
 use tokio::sync::mpsc;
 
 /// The debug build has a console window: there it shows the SIP traffic, the provisioning
@@ -894,6 +896,8 @@ struct App {
     /// The 0 that is held down has given its + already.
     plus_given: bool,
     tracked: Option<Tracked>,
+    /// What the area below the dial pad shows.
+    widget_below_pad: Widget,
     history: Vec<HistoryEntry>,
     /// Calls missed since the history page was last looked at, shown as a badge on its icon.
     missed_calls: usize,
@@ -1191,6 +1195,16 @@ impl HistoryEntry {
             duration_secs: self.duration.map(|d| d.as_secs()),
         }
     }
+
+    /// The icon, name and colour for what became of the call.
+    fn kind(&self, ui: &egui::Ui) -> (MaterialIcon, &'static str, egui::Color32) {
+        match (self.incoming, self.answered) {
+            (true, true) => (ICON_CALL_RECEIVED, tr!("Eingehend", "Incoming"), ui.visuals().text_color()),
+            (true, false) => (ICON_CALL_MISSED, tr!("Verpasst", "Missed"), ui.visuals().error_fg_color),
+            (false, true) => (ICON_CALL_MADE, tr!("Ausgehend", "Outgoing"), ui.visuals().text_color()),
+            (false, false) => (ICON_CALL_MADE, tr!("Nicht erreicht", "Not reached"), ui.visuals().weak_text_color()),
+        }
+    }
 }
 
 /// How long the main window has to stay as it is until its place is stored.
@@ -1225,6 +1239,11 @@ const KEY_GAP: f32 = 8.0;
 /// Width of the dial pad, the number above it and the card of a call.
 const PAD_WIDTH: f32 = 3.0 * KEY_SIZE.x + 2.0 * KEY_GAP;
 const DIAL_HEIGHT: f32 = 56.0;
+/// Room the summary of the day takes at the bottom of the phone page.
+const SUMMARY_HEIGHT: f32 = 34.0;
+/// The widget below the dial pad: its distance from what is above it, and one call in it.
+const WIDGET_GAP: f32 = 14.0;
+const WIDGET_ROW: f32 = 25.0;
 
 /// A contact offered for the number being dialled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1260,7 +1279,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|call|dialing|incoming|queue|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
+        // `--demo[=dial|recent|call|dialing|incoming|queue|history|settings|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1337,6 +1356,7 @@ impl App {
             pad_entry: false,
             plus_given: false,
             tracked: None,
+            widget_below_pad: Widget::default(),
             history: Vec::new(),
             missed_calls: 0,
             audio: AudioSettings::default(),
@@ -1451,6 +1471,7 @@ impl App {
         self.login.teleworker = settings.teleworker;
         self.saved_password = settings.password;
         self.last_name_first = settings.last_name_first;
+        self.widget_below_pad = Widget::from_setting(&settings.widget_below_pad);
         self.popup_corner = popup::from_setting(settings.call_popup.as_deref());
         self.headset_enabled = settings.headset.unwrap_or(false);
         self.busylight_enabled = settings.busylight.unwrap_or(false);
@@ -1886,6 +1907,7 @@ impl App {
         self.history.clear();
         self.missed_calls = 0;
         self.last_name_first = false;
+        self.widget_below_pad = Widget::default();
         self.contact_form = None;
         self.save_offer = None;
         self.contact_tab = ContactTab::Company;
@@ -1985,6 +2007,7 @@ impl App {
             // Only a choice of the user is stored; otherwise the profile or the default decides.
             codecs: self.codecs_chosen.then(|| self.enabled_codecs()),
             cx: self.cx_login.clone(),
+            widget_below_pad: self.widget_below_pad.to_setting().to_string(),
         };
         if let Err(e) = store.save_settings(&settings) {
             self.status_line = trf!("Speichern fehlgeschlagen: {e:#}", "Saving failed: {e:#}");
@@ -2053,6 +2076,12 @@ impl App {
         let call = |phase| CallSnapshot { peer: "Erika Muster (1001)".into(), queue: None, incoming: true, phase, muted: false, codec: Some("opus".into()), levels: None };
         match variant {
             "dial" => self.dial = "03012".into(),
+            "recent" => {
+                // Enough calls to fill the widget below the dial pad.
+                let earlier = (1..=12).rev().map(|n| entry(["1003", "030 5550100", "1004"][n % 3], n % 2 == 0, n % 4 != 0, n as i64 * 400, 60));
+                self.history.splice(0..0, earlier);
+                self.widget_below_pad = Widget::History;
+            }
             "call" => {
                 self.state.call = Some(CallSnapshot { levels: Some(levels::sample()), ..call(CallPhase::Active) });
                 self.tracked = Some(Tracked { peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()) });
@@ -3511,8 +3540,11 @@ impl App {
             // In a low window the keys give way; in a high one there is some room above.
             let below = if call.is_none() { 26.0 + theme::CALL_BUTTON } else { 0.0 };
             let room = ui.available_height() - DIAL_HEIGHT - 14.0 - 3.0 * KEY_GAP - below - 12.0;
-            let key = egui::vec2(KEY_SIZE.x, (room / 4.0).clamp(34.0, KEY_SIZE.y).floor());
-            if call.is_none() {
+            // A widget below them gets room for two calls and the summary, except during a call.
+            let widget = call.is_none() && self.widget_below_pad != Widget::Empty;
+            let reserved = if widget { WIDGET_GAP + 2.0 * WIDGET_ROW + SUMMARY_HEIGHT - 12.0 } else { 0.0 };
+            let key = egui::vec2(KEY_SIZE.x, ((room - reserved) / 4.0).clamp(34.0, KEY_SIZE.y).floor());
+            if call.is_none() && !widget {
                 ui.add_space(((room - 4.0 * key.y - 34.0) / 2.0).clamp(0.0, 44.0).floor());
             }
 
@@ -3608,6 +3640,7 @@ impl App {
             }
             self.suggestion_list(ui, dial);
         });
+        self.below_pad(ui);
         self.day_summary(ui);
         if self.tracked.as_ref().is_some_and(|t| t.connected.is_some()) {
             // Keeps the call timer running, and the bars moving while there is something to see.
@@ -3651,10 +3684,56 @@ impl App {
         }
     }
 
+    /// The area between the dial pad and the summary of the day, as wide as the pad, with the
+    /// widget the user chose for it. It takes no room in the layout.
+    fn below_pad(&mut self, ui: &egui::Ui) {
+        let rest = ui.available_rect_before_wrap();
+        let whole = egui::Rect::from_x_y_ranges(egui::Rangef::point(rest.center().x).expand(PAD_WIDTH / 2.0), rest.y_range());
+        if !whole.is_positive() {
+            return;
+        }
+        // The choice opens on the summary as well: in a low window there is little else.
+        if let Some(widget) = widgets::choice(ui, whole, "below_pad", self.widget_below_pad) {
+            self.widget_below_pad = widget;
+            self.persist();
+        }
+        let area = egui::Rect::from_min_max(whole.min + egui::vec2(0.0, WIDGET_GAP), whole.max - egui::vec2(0.0, SUMMARY_HEIGHT));
+        match self.widget_below_pad {
+            Widget::History if area.height() >= WIDGET_ROW => self.recent_calls(ui, area),
+            Widget::Empty | Widget::History => {}
+        }
+    }
+
+    /// The latest calls, one line each, as many as the area holds. They fade out downwards.
+    fn recent_calls(&self, ui: &egui::Ui, area: egui::Rect) {
+        let palette = Palette::of(ui);
+        let painter = ui.painter().with_clip_rect(area.intersect(ui.clip_rect()));
+        if self.history.is_empty() {
+            painter.text(area.center_top(), egui::Align2::CENTER_TOP, tr!("Noch keine Anrufe.", "No calls yet."), egui::FontId::proportional(12.0), palette.muted);
+            return;
+        }
+        let today = chrono::Local::now().date_naive();
+        let rows = (area.height() / WIDGET_ROW).ceil() as usize;
+        for (index, entry) in self.history.iter().rev().take(rows).enumerate() {
+            let middle = area.top() + (index as f32 + 0.5) * WIDGET_ROW;
+            let (icon, _, colour) = entry.kind(ui);
+            painter.text(egui::pos2(area.left() + 10.0, middle), egui::Align2::CENTER_CENTER, icon.codepoint, egui::FontId::new(15.0, icon.font_family()), colour);
+            let format = if entry.started.date_naive() == today { "%H:%M" } else { tr!("%d.%m.", "%d %b") };
+            let time = painter.layout_no_wrap(entry.started.format(format).to_string(), egui::FontId::monospace(11.0), palette.soft);
+            let left = area.right() - 4.0 - time.size().x;
+            let text = egui::RichText::new(self.named(&entry.peer)).size(12.5);
+            let name = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), left - area.left() - 34.0, egui::TextStyle::Body);
+            painter.galley(egui::pos2(left, middle - time.size().y / 2.0), time, palette.soft);
+            painter.galley(egui::pos2(area.left() + 26.0, middle - name.size().y / 2.0), name, palette.strong);
+        }
+        // The latest call stays clear.
+        widgets::fade_out(ui, area.with_min_y(area.top() + WIDGET_ROW), palette.page);
+    }
+
     /// A few words about today's calls at the bottom of the phone page, written like the
     /// status bar. Left out when the window is too low to have room for them.
     fn day_summary(&self, ui: &mut egui::Ui) {
-        if ui.available_height() < 34.0 {
+        if ui.available_height() < SUMMARY_HEIGHT {
             return;
         }
         let stats = DayStats::of(&self.history, chrono::Local::now().date_naive());
@@ -4003,12 +4082,7 @@ impl App {
         egui::ScrollArea::vertical().show(ui, |ui| {
             for entry in self.history.iter().rev() {
                 ui.horizontal(|ui| {
-                    let (icon, kind, colour) = match (entry.incoming, entry.answered) {
-                        (true, true) => (ICON_CALL_RECEIVED, tr!("Eingehend", "Incoming"), ui.visuals().text_color()),
-                        (true, false) => (ICON_CALL_MISSED, tr!("Verpasst", "Missed"), ui.visuals().error_fg_color),
-                        (false, true) => (ICON_CALL_MADE, tr!("Ausgehend", "Outgoing"), ui.visuals().text_color()),
-                        (false, false) => (ICON_CALL_MADE, tr!("Nicht erreicht", "Not reached"), ui.visuals().weak_text_color()),
-                    };
+                    let (icon, kind, colour) = entry.kind(ui);
                     ui.label(icon_text(icon).size(20.0).color(colour)).on_hover_text(kind);
                     ui.vertical(|ui| {
                         ui.label(theme::bold(self.named(&entry.peer)));
@@ -5072,6 +5146,35 @@ mod tests {
         assert_eq!(page.app.dial, "+4900");
         page.click(ICON_BACKSPACE.codepoint);
         assert_eq!(page.app.dial, "+490");
+    }
+
+    #[test]
+    fn a_double_right_click_below_the_pad_chooses_the_widget() {
+        let mut page = PhonePage::new("phone");
+        let shown = |page: &PhonePage| page.texts.iter().map(|(text, _)| text.clone()).collect::<Vec<_>>();
+        let before = shown(&page);
+        let right_click = |page: &mut PhonePage| {
+            for pressed in [true, false] {
+                let event = egui::Event::PointerButton { pos: page.pointer, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() };
+                page.draw(0.05, vec![event]);
+            }
+            page.draw(0.05, vec![]);
+        };
+        // Between the call button and the summary of the day.
+        page.pointer = egui::pos2(170.0, 535.0);
+        page.draw(0.1, vec![egui::Event::PointerMoved(page.pointer)]);
+        page.draw(1.0, vec![]);
+        assert_eq!(shown(&page), before, "nothing shows that there is something");
+        right_click(&mut page);
+        assert!(!page.shows(Widget::History.label()), "one click does nothing");
+        right_click(&mut page);
+        assert!(page.shows(Widget::Empty.label()) && page.shows(Widget::History.label()));
+        page.click(Widget::History.label());
+        page.draw(1.0, vec![]);
+        assert!(page.app.widget_below_pad == Widget::History);
+        assert!(!page.shows(Widget::Empty.label()), "the menu has closed");
+        let latest = page.app.named("1002");
+        assert!(page.shows(&latest), "{:?}", page.texts);
     }
 
     #[test]

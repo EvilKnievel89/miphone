@@ -84,6 +84,8 @@ pub struct Settings {
     pub codecs: Option<Vec<String>>,
     /// The login at a contact center for the agent status; without a server there is none.
     pub cx: CxLogin,
+    /// What the phone page shows below the dial pad, e.g. `history`; empty is nothing.
+    pub widget_below_pad: String,
 }
 
 /// Where the agent status is kept (a Mitel MiContact Center, "CX") and the login there, which
@@ -528,6 +530,7 @@ mod tests {
             address_books: vec![AddressBook { id: "b1".into(), kind: AddressBook::CARDDAV.into(), name: "Kunden".into(), url: "https://dav.example.org/".into(), user: "bob".into(), password: "Hunter2!".into() }],
             codecs: Some(vec!["opus".into(), "PCMA".into()]),
             cx: CxLogin { server: "cx.example.org".into(), user: "carol".into(), password: "Sw0rdf1sh".into() },
+            widget_below_pad: "history".into(),
         };
         store.save_settings(&settings).unwrap();
         let raw = std::fs::read(dir.path().join("settings.dat")).unwrap();
