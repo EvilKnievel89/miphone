@@ -445,8 +445,9 @@ pub trait Pet: Copy {
 
     /// Draws the pet on the lower edge of the area and lets it live. `click` is where the user
     /// clicked. Without a graphics card (`software`) every picture is costly: then it moves in
-    /// fewer pictures, and sleeps without any while nobody looks after it.
-    fn show(&mut self, ui: &egui::Ui, area: egui::Rect, click: Option<egui::Pos2>, ringing: bool, software: bool) {
+    /// fewer pictures, and sleeps without any while nobody looks after it. Returns whether there is
+    /// room for it.
+    fn show(&mut self, ui: &egui::Ui, area: egui::Rect, click: Option<egui::Pos2>, ringing: bool, software: bool) -> bool {
         // Larger where there is room, with some of it above the pet, and always in whole pixels
         // of the screen. All of the pet has to fit, or its ears would be cut off.
         let ppp = ui.ctx().pixels_per_point();
@@ -473,7 +474,7 @@ pub trait Pet: Copy {
         }
         let kept_up = self.hear(ringing, width);
         if size < SMALLEST * ppp {
-            return;
+            return false;
         }
         let alone = software && !kept_up && (!focused || idle > ALONE);
         if alone {
@@ -513,6 +514,7 @@ pub trait Pet: Copy {
             let wait = since + steps * TICK - now;
             ui.ctx().request_repaint_after(Duration::from_secs_f64(wait.max(0.01)));
         }
+        true
     }
 
     /// Sleeps until it is no longer alone; time does not pass for it.
@@ -737,14 +739,15 @@ pub mod tests {
         let at = egui::pos2((pet.life().x as f32 + 0.5) * 3.0, area.bottom() - 10.0);
         let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         let input = egui::RawInput { time: Some(time), focused: true, events: vec![button(true), button(false)], ..Default::default() };
-        ctx.run_ui(input, |ui| pet.show(ui, area, Some(at), false, true)).textures_delta.clear();
+        ctx.run_ui(input, |ui| assert!(pet.show(ui, area, Some(at), false, true))).textures_delta.clear();
     }
 
     /// How many rows of dots are drawn of a pet in an area of this height. They are whole pixels
     /// of the screen, all of the same size, and none lies outside the area.
     pub fn rows_drawn(ctx: &egui::Context, pet: &mut impl Pet, height: f32) -> usize {
         let area = egui::Rect::from_min_size(egui::pos2(0.0, 100.0), egui::vec2(262.0, height));
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| pet.show(ui, area, None, false, false));
+        let mut seen = false;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| seen = pet.show(ui, area, None, false, false));
         output.textures_delta.clear();
         let ppp = output.pixels_per_point;
         let mut rows = HashSet::new();
@@ -760,7 +763,7 @@ pub mod tests {
             }
         }
         let sizes: HashSet<i32> = rows.iter().map(|(_, size)| *size).collect();
-        assert!(sizes.len() < 2, "{sizes:?}");
+        assert!(sizes.len() < 2 && seen != rows.is_empty(), "{sizes:?}, seen: {seen}");
         rows.len()
     }
 

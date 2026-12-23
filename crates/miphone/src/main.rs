@@ -1,5 +1,5 @@
 use anyhow::Result;
-use miphone::ua::{Command, Event};
+use miphone::ua::{CallPhase, Command, Event};
 use miphone::{config, lang, media, provision, tr, trf, ua};
 use tokio::sync::mpsc;
 
@@ -149,9 +149,18 @@ async fn main() -> Result<()> {
     println!("{}\n", help());
     let (events, mut log) = mpsc::unbounded_channel();
     tokio::spawn(async move {
+        let mut ringing = false;
         while let Some(event) = log.recv().await {
-            if let Event::Log(line) = event {
-                println!("{line}");
+            match event {
+                Event::Log(line) => println!("{line}"),
+                Event::State(state) => {
+                    let rings = state.call.is_some_and(|call| call.phase == CallPhase::Incoming);
+                    if rings && !ringing {
+                        // With the bell of the console.
+                        println!("\x07{}", tr!("Mit 'answer' annehmen, mit 'hangup' abweisen.", "Take it with 'answer', reject it with 'hangup'."));
+                    }
+                    ringing = rings;
+                }
             }
         }
     });

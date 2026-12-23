@@ -913,6 +913,8 @@ struct App {
     widget_below_pad: Widget,
     cat: cat::Cat,
     dog: dog::Dog,
+    /// How high the area of the pet was before there was a call; 0 if no pet was to be seen.
+    pet_room: f32,
     history: Vec<HistoryEntry>,
     /// Calls missed since the history page was last looked at, shown as a badge on its icon.
     missed_calls: usize,
@@ -1378,6 +1380,7 @@ impl App {
             widget_below_pad: Widget::default(),
             cat: Default::default(),
             dog: Default::default(),
+            pet_room: 0.0,
             history: Vec::new(),
             missed_calls: 0,
             audio: AudioSettings::default(),
@@ -2728,7 +2731,7 @@ impl App {
     /// Starts and stops the ringtone: it plays while a call rings here and while the user
     /// listens to it in the settings.
     fn update_ringer(&mut self) {
-        let incoming = self.state.call.as_ref().is_some_and(|call| call.phase == CallPhase::Incoming) && !self.demo && self.closing.is_none();
+        let incoming = self.rings() && !self.demo && self.closing.is_none();
         if !self.shows_settings(Section::Ringing) {
             self.ring_preview = false;
         }
@@ -3429,7 +3432,10 @@ impl App {
 
         let footer = egui::Frame::new().fill(palette.page).inner_margin(egui::Margin { left: 8, right: 8, top: 0, bottom: 8 });
         egui::Panel::bottom("statusbar").show_separator_line(false).frame(footer).show(ui, |ui| {
-            ui.vertical_centered(|ui| ui.label(egui::RichText::new(&self.status_line).monospace().size(9.0).color(palette.muted)));
+            let line = egui::Label::new(egui::RichText::new(&self.status_line).monospace().size(9.0).color(palette.muted));
+            // All above it would move up if a long name took a second line just when it rings.
+            let line = if self.rings() { line.truncate() } else { line };
+            ui.vertical_centered(|ui| ui.add(line));
         });
 
         egui::CentralPanel::default().show(ui, |ui| match self.page {
@@ -3563,6 +3569,8 @@ impl App {
     fn phone_page(&mut self, ui: &mut egui::Ui) {
         let summary = self.day_summary_lines();
         let summary_height = summary_height(ui, &summary);
+        // What stays free below the keys for a pet that keeps its room.
+        let kept = self.kept_room().map(|room| ui.spacing().item_spacing.y + WIDGET_GAP + room + summary_height);
         ui.vertical_centered(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(KEY_GAP, 0.0);
             let call = self.state.call.clone();
@@ -3577,7 +3585,7 @@ impl App {
             let below = if call.is_none() { 26.0 + theme::CALL_BUTTON } else { 0.0 };
             let room = ui.available_height() - DIAL_HEIGHT - 14.0 - 3.0 * KEY_GAP - below - 12.0;
             // The widget below them takes what is left: the pad stays in its place with any.
-            let key = egui::vec2(KEY_SIZE.x, (room / 4.0).clamp(34.0, KEY_SIZE.y).floor());
+            let mut key = egui::vec2(KEY_SIZE.x, (room / 4.0).clamp(34.0, KEY_SIZE.y).floor());
             if call.is_none() {
                 ui.add_space(((room - 4.0 * key.y - 34.0) / 2.0).clamp(0.0, 44.0).floor());
             }
@@ -3587,6 +3595,9 @@ impl App {
                 self.place_call();
             }
             ui.add_space(14.0);
+            if let Some(kept) = kept {
+                key.y = key.y.min(((ui.available_height() - 3.0 * KEY_GAP - kept) / 4.0).floor()).max(34.0);
+            }
 
             // Digits typed on the keyboard act like the keys below, wherever the focus is. With the
             // focus in the field the field takes the text itself; the keys still show the press.
@@ -3721,6 +3732,17 @@ impl App {
         }
     }
 
+    /// Whether a call rings.
+    fn rings(&self) -> bool {
+        self.state.call.as_ref().is_some_and(|call| call.phase == CallPhase::Incoming)
+    }
+
+    /// While a call rings a pet keeps the room it had before, and in a low window the keys give way
+    /// for it: the dog must not shrink or vanish just when it is to bark.
+    fn kept_room(&self) -> Option<f32> {
+        (self.rings() && self.pet_room > 0.0).then_some(self.pet_room)
+    }
+
     /// The area between the dial pad and the summary of the day, as wide as the pad, with the
     /// widget the user chose for it. It takes no room in the layout.
     fn below_pad(&mut self, ui: &egui::Ui, summary_height: f32) {
@@ -3737,17 +3759,22 @@ impl App {
         }
         let area = egui::Rect::from_min_max(whole.min + egui::vec2(0.0, WIDGET_GAP), whole.max - egui::vec2(0.0, summary_height));
         let stroked = clicks.interact_pointer_pos().filter(|_| clicks.clicked());
-        let ringing = self.closing.is_none() && self.state.call.as_ref().is_some_and(|call| call.phase == CallPhase::Incoming);
-        match self.widget_below_pad {
+        let ringing = self.closing.is_none() && self.rings();
+        let ground = area.with_min_y(self.kept_room().map_or(area.top(), |room| area.top().max(area.bottom() - room)));
+        let seen = match self.widget_below_pad {
             Widget::History if area.height() >= WIDGET_ROW => {
                 self.recent_calls(ui, area);
                 if clicks.double_clicked() {
                     self.take_recent_number(area, clicks.interact_pointer_pos());
                 }
+                false
             }
-            Widget::Cat => self.cat.show(ui, area, stroked, ringing, self.software),
-            Widget::Dog => self.dog.show(ui, area, stroked, ringing, self.software),
-            Widget::Empty | Widget::History => {}
+            Widget::Cat => self.cat.show(ui, ground, stroked, ringing, self.software),
+            Widget::Dog => self.dog.show(ui, ground, stroked, ringing, self.software),
+            Widget::Empty | Widget::History => false,
+        };
+        if self.state.call.is_none() {
+            self.pet_room = if seen { area.height() } else { 0.0 };
         }
     }
 
@@ -5234,6 +5261,40 @@ mod tests {
             assert!(commands.iter().any(|command| matches!(command, egui::ViewportCommand::RequestUserAttention(_))));
             assert!(page.app.page == super::Page::Phone);
         }
+    }
+
+    #[test]
+    fn the_dog_stays_as_it_is_when_a_call_rings() {
+        let mut shown = 0;
+        for (variant, name) in [("bark", "Erika Muster"), ("queue", "Erika Muster-Beispielhausen, Vertrieb und Kundendienst")] {
+            for height in (600..=720).step_by(8) {
+                let mut page = PhonePage::new(variant);
+                page.app.widget_below_pad = Widget::Dog;
+                let mut call = page.app.state.call.take();
+                call.as_mut().unwrap().peer = format!("{name} (1001)");
+                // How large a dot of the dog is and where its last ones are: nothing else is drawn in
+                // dots.
+                let dog = |page: &mut PhonePage, line: String| {
+                    page.app.status_line = line;
+                    let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, height as f32));
+                    let mut found = None;
+                    for _ in 0..2 {
+                        let input = egui::RawInput { screen_rect: Some(screen), focused: true, ..Default::default() };
+                        let mut output = page.ctx.run_ui(input, |ui| page.app.main_screen(ui));
+                        output.textures_delta.clear();
+                        let mut dots = output.shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh) } else { None });
+                        found = dots.next_back().map(|mesh| (mesh.vertices[2].pos.y - mesh.vertices[0].pos.y, mesh.calc_bounds().bottom()));
+                    }
+                    found
+                };
+                let before = dog(&mut page, tr!("Bereit.", "Ready.").into());
+                page.app.state.call = call;
+                let rung = dog(&mut page, trf!("Eingehender Anruf von {name} (1001).", "Incoming call from {name} (1001)."));
+                assert_eq!(rung, before, "{variant} in {height} points");
+                shown += i32::from(before.is_some());
+            }
+        }
+        assert!((8..30).contains(&shown), "it is to be seen in high windows only: {shown}");
     }
 
     #[test]

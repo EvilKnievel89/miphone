@@ -1400,7 +1400,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             self.on_notice(notice, false);
         }
         let peer = self.call.as_ref().map_or(peer, |call| call.peer.clone());
-        say!(self, "\x07Eingehender Anruf von {peer}. Mit 'answer' annehmen, mit 'hangup' abweisen.", "\x07Incoming call from {peer}. Take it with 'answer', reject it with 'hangup'.");
+        say!(self, "Eingehender Anruf von {peer}.", "Incoming call from {peer}.");
         Ok(())
     }
 
@@ -2391,6 +2391,25 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
         ack.add("CSeq", "1 ACK");
         server.send(&ack).await;
         (invite, ok)
+    }
+
+    #[tokio::test]
+    async fn names_the_caller_in_a_short_line() {
+        let (mut server, tx, handle, mut events) = start_watched("[\"PCMA\", \"PCMU\"]");
+        register(&mut server).await;
+        incoming_call(&mut server, &tx, None).await;
+        let mut lines = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::Log(line) = event {
+                lines.push(line);
+            }
+        }
+        // Without a hint how to take it: every front end has a way of its own.
+        assert!(lines.iter().any(|line| line == tr!("Eingehender Anruf von Bob (2000).", "Incoming call from Bob (2000).")), "{lines:?}");
+        tx.send(Command::Hangup).await.unwrap();
+        let bye = server.recv().await;
+        server.reply(&bye, 200, None).await;
+        quit(&mut server, tx, handle).await;
     }
 
     /// Answers the UA's re-INVITE with 200 and the given stream direction, and takes the ACK.
