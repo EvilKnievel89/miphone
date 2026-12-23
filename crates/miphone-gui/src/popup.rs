@@ -193,6 +193,8 @@ pub fn show(ctx: &egui::Context, frame: &eframe::Frame, slide: &Slide, content: 
     }
     let (clicked, slide) = (clicked.clone(), slide.clone());
     ctx.show_viewport_deferred(id, builder, move |ui, _class| {
+        #[cfg(windows)]
+        crate::finish_windows();
         if let Some((area, scale)) = screen
             && !slide.arrived.load(Ordering::Relaxed)
         {

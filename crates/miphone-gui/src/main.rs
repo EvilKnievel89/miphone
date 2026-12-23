@@ -1295,10 +1295,6 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        #[cfg(windows)]
-        if let Some(window) = cc.winit_window() {
-            show_sharply(window);
-        }
         // `--demo[=dial|recent|cat|dog|bark|call|dialing|incoming|queue|history|settings|ringing|audio|connection|general|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
@@ -1624,13 +1620,15 @@ impl App {
             return;
         }
         let title = tr!("Externe Adressbücher – miphone", "External address books – miphone");
+        let window = egui::ViewportId::from_hash_of("address_books");
         let builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_decorations(false)
+            .with_visible(is_drawn(ctx, window))
             .with_inner_size([760.0, 400.0 + TITLE_BAR_HEIGHT])
             .with_min_inner_size([520.0, 260.0 + TITLE_BAR_HEIGHT])
             .with_icon(window_icon());
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("address_books"), builder, |ui, _class| {
+        ctx.show_viewport_immediate(window, builder, |ui, _class| {
             title_bar(ui, title);
             window_edges(ui.ctx());
             egui::CentralPanel::default().show(ui, |ui| {
@@ -1652,13 +1650,15 @@ impl App {
             return;
         }
         let title = tr!("Status verwalten – miphone", "Manage status – miphone");
+        let window = egui::ViewportId::from_hash_of("statuses");
         let builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_decorations(false)
+            .with_visible(is_drawn(ctx, window))
             .with_inner_size([440.0, 520.0 + TITLE_BAR_HEIGHT])
             .with_min_inner_size([340.0, 320.0 + TITLE_BAR_HEIGHT])
             .with_icon(window_icon());
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("statuses"), builder, |ui, _class| {
+        ctx.show_viewport_immediate(window, builder, |ui, _class| {
             title_bar(ui, title);
             window_edges(ui.ctx());
             let teams = self.teams_manages_status();
@@ -1684,13 +1684,15 @@ impl App {
             return;
         }
         let title = tr!("Meine Nummern – miphone", "My numbers – miphone");
+        let window = egui::ViewportId::from_hash_of("own_numbers");
         let builder = egui::ViewportBuilder::default()
             .with_title(title)
             .with_decorations(false)
+            .with_visible(is_drawn(ctx, window))
             .with_inner_size([440.0, 520.0 + TITLE_BAR_HEIGHT])
             .with_min_inner_size([340.0, 360.0 + TITLE_BAR_HEIGHT])
             .with_icon(window_icon());
-        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("own_numbers"), builder, |ui, _class| {
+        ctx.show_viewport_immediate(window, builder, |ui, _class| {
             title_bar(ui, title);
             window_edges(ui.ctx());
             let request = egui::CentralPanel::default().show(ui, |ui| self.numbers_page.show(ui)).inner;
@@ -4255,8 +4257,10 @@ fn title_bar(ui: &mut egui::Ui, title: &str) {
         let corner = (egui::pos2(rect.left() + 20.0, rect.center().y) - size / 2.0).round_to_pixels(scale);
         let icon = egui::Rect::from_min_size(corner, size);
         ui.painter().image(picture.id(), icon, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
-        // A window in the background has a paler title, as the system's title bars do.
-        let colour = if focused { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
+        // A window in the background has a paler title, as the system's title bars do. A new dialog
+        // is not in front yet: it gets there by being shown after its second picture, see `is_drawn`.
+        let new = ctx.viewport_id() != egui::ViewportId::ROOT && ctx.cumulative_frame_nr() < 2;
+        let colour = if focused || new { ui.visuals().text_color() } else { ui.visuals().weak_text_color() };
         let buttons = 3.0 * TITLE_BUTTON_WIDTH;
         let text = ui.painter().layout_no_wrap(title.to_owned(), egui::FontId::proportional(13.0), colour);
         let clip = egui::Rect::from_min_max(egui::pos2(icon.right() + 8.0, rect.top()), egui::pos2(rect.right() - buttons - 8.0, rect.bottom()));
@@ -4347,6 +4351,17 @@ fn title_icon(ctx: &egui::Context, width: usize) -> egui::TextureHandle {
     texture
 }
 
+/// Whether a window beside the main one has been drawn already. Until then it stays hidden: Windows
+/// would show it white for as long as its first picture takes, and without a graphics card that is
+/// long enough to be seen.
+fn is_drawn(ctx: &egui::Context, window: egui::ViewportId) -> bool {
+    let drawn = !cfg!(windows) || ctx.input(|input| input.raw.viewports.contains_key(&window));
+    if !drawn {
+        ctx.request_repaint(); // the next picture shows it
+    }
+    drawn
+}
+
 /// What the frame of the system would do at the edges of a window: a thin line around it,
 /// and edges and corners that resize it when dragged. A maximised window has neither.
 fn window_edges(ctx: &egui::Context) {
@@ -4358,7 +4373,7 @@ fn window_edges(ctx: &egui::Context) {
     let viewport = ctx.viewport_id();
     // Windows rounds the corners and draws the line itself; elsewhere the line is drawn here.
     #[cfg(windows)]
-    round_window_corners();
+    finish_windows();
     #[cfg(not(windows))]
     {
         let line = ctx.global_style().visuals.window_stroke.color;
@@ -4402,36 +4417,13 @@ fn window_edges(ctx: &egui::Context) {
     }
 }
 
-/// Lets the main window be shown just as it is drawn. To give a window without a frame of the
-/// system its shadow, winit moves the contents down by one row of pixels; the last row is then
-/// outside, and Windows squeezes the whole picture by it: the lower down, the more each row is
-/// mixed with the next one. A frame that reaches one row into the window brings the shadow as
-/// well, and the contents cover it.
+/// Gives the program's windows what Windows gives by itself only to those with a frame of the
+/// system: round corners, a thin line around them and a shadow. Versions before Windows 11 do not
+/// know the first two and leave the corners square. It also puts their contents right, see
+/// `show_sharply`.
 #[cfg(windows)]
-fn show_sharply(window: &egui_winit::winit::window::Window) {
-    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
-    use egui_winit::winit::platform::windows::WindowExtWindows;
+fn finish_windows() {
     use std::ffi::c_void;
-    #[link(name = "dwmapi")]
-    unsafe extern "system" {
-        fn DwmExtendFrameIntoClientArea(window: *mut c_void, margins: *const [i32; 4]) -> i32;
-    }
-    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw()) else { return };
-    window.set_undecorated_shadow(false);
-    // SAFETY: the window exists, and the margins (left, right, top and bottom) live through the call.
-    unsafe { DwmExtendFrameIntoClientArea(handle.hwnd.get() as *mut c_void, &[0, 0, 0, 1]) };
-}
-
-/// Asks Windows to round the corners of the program's windows, as it does for windows with
-/// a frame of its own; it then also draws a thin line around them. Versions before
-/// Windows 11 do not know this and leave the corners square.
-#[cfg(windows)]
-fn round_window_corners() {
-    use std::ffi::c_void;
-    #[link(name = "dwmapi")]
-    unsafe extern "system" {
-        fn DwmSetWindowAttribute(window: *mut c_void, attribute: u32, value: *const c_void, size: u32) -> i32;
-    }
     #[link(name = "user32")]
     unsafe extern "system" {
         fn EnumThreadWindows(thread: u32, callback: unsafe extern "system" fn(*mut c_void, isize) -> i32, parameter: isize) -> i32;
@@ -4440,17 +4432,91 @@ fn round_window_corners() {
     unsafe extern "system" {
         fn GetCurrentThreadId() -> u32;
     }
-    unsafe extern "system" fn round(window: *mut c_void, _parameter: isize) -> i32 {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(window: *mut c_void, attribute: u32, value: *const c_void, size: u32) -> i32;
+    }
+    unsafe extern "system" fn finish(window: *mut c_void, _parameter: isize) -> i32 {
         const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
         let round: u32 = 2; // DWMWCP_ROUND
         // SAFETY: the value is a u32 that lives through the call, and its size is given.
         unsafe { DwmSetWindowAttribute(window, DWMWA_WINDOW_CORNER_PREFERENCE, (&raw const round).cast(), size_of::<u32>() as u32) };
+        show_sharply(window);
         1 // go on with the next window
     }
     // All windows are made by the thread that draws them, which is this one. Asking again
-    // for a window that is rounded already changes nothing, so no list of them is kept.
+    // for a window that is finished already changes nothing, so no list of them is kept.
     // SAFETY: the callback matches what the function expects and uses nothing but its arguments.
-    unsafe { EnumThreadWindows(GetCurrentThreadId(), round, 0) };
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), finish, 0) };
+}
+
+/// Lets a window be shown just as it is drawn. To give a window without a frame of the system its
+/// shadow, winit moves the contents down by one row of pixels. The last row is then outside of the
+/// window, and Windows squeezes the whole picture by one row, which blurs it, most of all halfway
+/// down. So the contents are put back whenever Windows asks where they go. For the shadow, Windows
+/// is told instead that its frame reaches one row into the window, where the contents cover it.
+/// winit has a switch against the move, but eframe hands out only the main window, and one way for
+/// all windows is enough.
+#[cfg(windows)]
+fn show_sharply(window: *mut std::ffi::c_void) {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+    /// Left, top, right and bottom, as in RECT.
+    type Rect = [i32; 4];
+    type Procedure = unsafe extern "system" fn(*mut c_void, u32, usize, isize, usize, usize) -> isize;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetWindowRect(window: *mut c_void, rect: *mut Rect) -> i32;
+        fn ClientToScreen(window: *mut c_void, point: *mut [i32; 2]) -> i32;
+        fn SetWindowPos(window: *mut c_void, after: *mut c_void, x: i32, y: i32, width: i32, height: i32, flags: u32) -> i32;
+    }
+    #[link(name = "comctl32")]
+    unsafe extern "system" {
+        fn SetWindowSubclass(window: *mut c_void, procedure: Procedure, id: usize, data: usize) -> i32;
+        fn RemoveWindowSubclass(window: *mut c_void, procedure: Procedure, id: usize) -> i32;
+        fn DefSubclassProc(window: *mut c_void, message: u32, wparam: usize, lparam: isize) -> isize;
+    }
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmExtendFrameIntoClientArea(window: *mut c_void, margins: *const [i32; 4]) -> i32;
+    }
+
+    /// Gets the messages of the window before winit does.
+    unsafe extern "system" fn put_back(window: *mut c_void, message: u32, wparam: usize, lparam: isize, id: usize, _data: usize) -> isize {
+        const WM_NCDESTROY: u32 = 0x0082;
+        const WM_NCCALCSIZE: u32 = 0x0083;
+        // SAFETY: Windows calls this with a message for the window. With WM_NCCALCSIZE and a wparam
+        // that is not zero comes a structure that begins with a RECT: the place of the window,
+        // which the answer turns into that of its contents.
+        unsafe {
+            if message == WM_NCDESTROY {
+                RemoveWindowSubclass(window, put_back, id);
+            }
+            if message != WM_NCCALCSIZE || wparam == 0 {
+                return DefSubclassProc(window, message, wparam, lparam);
+            }
+            let place = lparam as *mut Rect;
+            let [left, top, right, bottom] = *place;
+            let answer = DefSubclassProc(window, message, wparam, lparam);
+            if *place == [left, top + 1, right, bottom + 1] {
+                *place = [left, top, right, bottom];
+            }
+            answer
+        }
+    }
+
+    const KEEP_SIZE_PLACE_ORDER_FOCUS: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    let (mut whole, mut contents) = (Rect::default(), [0, 0]);
+    // SAFETY: the window belongs to this thread, and what the pointers point to lives through the
+    // calls. The margins are left, right, top and bottom.
+    unsafe {
+        let known = GetWindowRect(window, &mut whole) != 0 && ClientToScreen(window, &mut contents) != 0;
+        if known && contents == [whole[0], whole[1] + 1] && SetWindowSubclass(window, put_back, 0, 0) != 0 {
+            DwmExtendFrameIntoClientArea(window, &[0, 0, 0, 1]);
+            SetWindowPos(window, null_mut(), 0, 0, 0, 0, KEEP_SIZE_PLACE_ORDER_FOCUS | SWP_FRAMECHANGED);
+        }
+    }
 }
 
 /// Size of an entry of the sidebar, which is as wide as the sidebar.
@@ -4620,6 +4686,89 @@ impl eframe::App for App {
 mod tests {
     use super::*;
     use miphone::media::Law;
+
+    /// winit makes only one event loop in a program, so all that needs real windows is in this test.
+    #[cfg(windows)]
+    #[test]
+    fn the_contents_of_a_window_stay_in_their_place() {
+        use egui_winit::winit::dpi::PhysicalSize;
+        use egui_winit::winit::event_loop::EventLoop;
+        use egui_winit::winit::platform::windows::EventLoopBuilderExtWindows;
+        use egui_winit::winit::window::Window;
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let events = EventLoop::builder().with_any_thread(true).build().unwrap();
+        // Made as eframe makes them, but never shown.
+        let window = |decorations| {
+            let look = egui::ViewportBuilder::default().with_decorations(decorations).with_visible(false);
+            #[expect(deprecated, reason = "the other way needs a program that runs")]
+            events.create_window(egui_winit::create_winit_window_attributes(&ctx, look)).unwrap()
+        };
+        // How far the contents begin below and right of the window itself.
+        let offset = |window: &Window| {
+            let (contents, whole) = (window.inner_position().unwrap(), window.outer_position().unwrap());
+            (contents.x - whole.x, contents.y - whole.y)
+        };
+        let (own, framed) = (window(false), window(true));
+        let frame = offset(&framed);
+        assert_eq!(offset(&own), (0, 1), "no longer moved: does `show_sharply` still have to bring the shadow?");
+        let (place, size) = (own.outer_position().unwrap(), own.outer_size());
+        for _ in 0..2 {
+            finish_windows();
+            assert_eq!((offset(&own), own.outer_position().unwrap(), own.outer_size(), own.inner_size()), ((0, 0), place, size, size));
+        }
+        // Windows asks for the place again with every new size.
+        let size = PhysicalSize::new(500, 300);
+        let _ = own.request_inner_size(size);
+        assert_eq!((offset(&own), own.inner_size(), own.outer_size()), ((0, 0), size, size));
+        // Only winit's own move is taken back, no other answer.
+        assert!(frame.1 > 1 && offset(&framed) == frame, "one with a frame is left alone");
+        own.set_decorations(true);
+        assert_eq!(offset(&own), frame);
+        // Every window of the program gets this by being drawn.
+        let (frame, slide, clicked) = (eframe::Frame::_new_kittest(), popup::Slide::new(popup::Corner::TopLeft), popup::Clicked::default());
+        for popup in [false, true] {
+            let own = window(false);
+            let draw = |ui: &mut egui::Ui| match popup {
+                true => popup::show(ui.ctx(), &frame, &slide, popup::Content { peer: "1001".into(), queue: None, photo: None, talk: None }, &clicked),
+                false => window_edges(ui.ctx()),
+            };
+            ctx.run_ui(egui::RawInput::default(), draw).textures_delta.clear();
+            assert_eq!(offset(&own), (0, 0), "popup: {popup}");
+        }
+    }
+
+    /// Only its second picture brings a dialog onto the screen, so that one must not fail to come.
+    #[cfg(windows)]
+    #[test]
+    fn a_dialog_is_shown_by_its_second_picture() {
+        // In place of eframe: draws the window and notes which one it was and whether it is shown.
+        let drawn = std::rc::Rc::new(std::cell::Cell::new(None));
+        let note = drawn.clone();
+        egui::Context::set_immediate_viewport_renderer(move |ctx, mut window| {
+            let id = window.ids.this;
+            note.set(Some((id, window.builder.visible)));
+            let input = egui::RawInput { viewport_id: id, viewports: std::iter::once((id, Default::default())).collect(), ..Default::default() };
+            ctx.run_ui(input, |ui| (window.viewport_ui_cb)(ui)).textures_delta.clear();
+        });
+        for dialog in ["books", "managestatus", "mynumbers"] {
+            let PhonePage { mut app, ctx, .. } = PhonePage::new(dialog);
+            ctx.set_embed_viewports(false);
+            let mut input = egui::RawInput::default();
+            for shown in [false, true, true] {
+                let mut output = ctx.run_ui(input.clone(), |ui| {
+                    app.books_window(ui.ctx());
+                    app.statuses_window(ui.ctx());
+                    app.own_numbers_window(ui.ctx());
+                });
+                output.textures_delta.clear();
+                let (id, visible) = drawn.take().expect("a window");
+                assert_eq!(visible, Some(shown), "{dialog}");
+                assert!(shown || output.viewport_output[&egui::ViewportId::ROOT].repaint_delay.is_zero(), "{dialog}: the next picture is asked for");
+                input.viewports.insert(id, Default::default());
+            }
+        }
+    }
 
     #[test]
     fn title_bar_icon_has_its_frame_on_all_sides() {
