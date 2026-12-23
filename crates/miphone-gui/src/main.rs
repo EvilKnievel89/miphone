@@ -9,9 +9,11 @@ mod place;
 mod agent;
 mod available;
 mod cat;
+mod dog;
 mod levels;
 mod message;
 mod numbers;
+mod pet;
 mod pictures;
 mod popup;
 mod settings;
@@ -46,6 +48,7 @@ use miphone::ua::{self, CallPhase, CallSnapshot, Command, End, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
+use pet::Pet;
 use popup::Corner;
 use settings::Section;
 use theme::{Palette, Sign, Tile};
@@ -909,6 +912,7 @@ struct App {
     /// What the area below the dial pad shows.
     widget_below_pad: Widget,
     cat: cat::Cat,
+    dog: dog::Dog,
     history: Vec<HistoryEntry>,
     /// Calls missed since the history page was last looked at, shown as a badge on its icon.
     missed_calls: usize,
@@ -1289,7 +1293,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|recent|cat|call|dialing|incoming|queue|history|settings|ringing|audio|connection|general|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
+        // `--demo[=dial|recent|cat|dog|bark|call|dialing|incoming|queue|history|settings|ringing|audio|connection|general|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1369,6 +1373,7 @@ impl App {
             tracked: None,
             widget_below_pad: Widget::default(),
             cat: Default::default(),
+            dog: Default::default(),
             history: Vec::new(),
             missed_calls: 0,
             audio: AudioSettings::default(),
@@ -2089,6 +2094,11 @@ impl App {
         match variant {
             "dial" => self.dial = "03012".into(),
             "cat" => self.widget_below_pad = Widget::Cat,
+            "dog" => self.widget_below_pad = Widget::Dog,
+            "bark" => {
+                self.widget_below_pad = Widget::Dog;
+                self.state.call = Some(CallSnapshot { codec: None, ..call(CallPhase::Incoming) });
+            }
             "recent" => {
                 // Enough calls to fill the widget below the dial pad.
                 let earlier = (1..=12).rev().map(|n| entry(["1003", "030 5550100", "1004"][n % 3], n % 2 == 0, n % 4 != 0, n as i64 * 400, 60));
@@ -3722,6 +3732,8 @@ impl App {
             self.persist();
         }
         let area = egui::Rect::from_min_max(whole.min + egui::vec2(0.0, WIDGET_GAP), whole.max - egui::vec2(0.0, summary_height));
+        let stroked = clicks.interact_pointer_pos().filter(|_| clicks.clicked());
+        let ringing = self.closing.is_none() && self.state.call.as_ref().is_some_and(|call| call.phase == CallPhase::Incoming);
         match self.widget_below_pad {
             Widget::History if area.height() >= WIDGET_ROW => {
                 self.recent_calls(ui, area);
@@ -3729,7 +3741,8 @@ impl App {
                     self.take_recent_number(area, clicks.interact_pointer_pos());
                 }
             }
-            Widget::Cat => self.cat.show(ui, area, clicks.interact_pointer_pos().filter(|_| clicks.clicked()), self.software),
+            Widget::Cat => self.cat.show(ui, area, stroked, ringing, self.software),
+            Widget::Dog => self.dog.show(ui, area, stroked, ringing, self.software),
             Widget::Empty | Widget::History => {}
         }
     }
@@ -4874,6 +4887,29 @@ mod tests {
         }
         page.click("5");
         assert_eq!(page.app.dial, "5");
+    }
+
+    #[test]
+    fn the_dog_barks_until_the_call_is_taken() {
+        let mut page = PhonePage::new("bark");
+        assert!(page.app.dog.barks());
+        page.draw(5.0, vec![]);
+        assert!(page.app.dog.barks());
+        let call = page.app.state.call.clone().unwrap();
+        page.app.state.call = Some(CallSnapshot { phase: CallPhase::Active, ..call });
+        page.draw(0.1, vec![]);
+        assert!(!page.app.dog.barks(), "in the call it is quiet");
+        // One made from here is no reason to bark.
+        let call = page.app.state.call.clone().unwrap();
+        page.app.state.call = Some(CallSnapshot { phase: CallPhase::Dialing, incoming: false, ..call });
+        page.draw(0.1, vec![]);
+        assert!(!page.app.dog.barks());
+        page.app.state.call = None;
+        page.pointer = egui::pos2(174.0, 545.0);
+        page.draw(0.1, vec![egui::Event::PointerMoved(page.pointer)]);
+        page.button(true, 0.1);
+        page.button(false, 0.1);
+        assert!(page.app.dog.gives_paw());
     }
 
     #[test]

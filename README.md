@@ -93,10 +93,11 @@ The window on a German system, in the dark mode:
 - **Own contacts**: contacts the user creates, stored encrypted on the computer only.
 - **Call history**, kept locally.
 - **Widget on the phone page**: a double click with the right mouse button on the free area
-  below the dial pad chooses what it shows: nothing, the latest calls
-  or a cat. A double click on a call takes its number into the number field; the cat likes
-  to be clicked, too. The dial pad stays in its place, so a low window has little or no room
-  for the widget; the cat needs one a little higher than at the first start.
+  below the dial pad chooses what it shows: nothing, the latest calls,
+  a cat or a dog. A double click on a call takes its number into the number field; the cat and
+  the dog like to be clicked, too. The dog barks while a call rings, to be seen only. The dial
+  pad stays in its place, so a low window has little or no room for the widget; the cat and the
+  dog need one a little higher than at the first start.
 - **The window comes back where it was**, with its size. On Wayland only the size is kept,
   because the desktop places the windows there.
 - **Local data is encrypted** with the Windows account (DPAPI) under `%APPDATA%\miphone`.
@@ -169,7 +170,7 @@ next one. Their contacts are not listed; a search in the company contacts finds 
 they give callers their names.
 
 `miphone-gui --demo` opens the window with sample data and without any network
-connection, which is useful when working on the layout. Variants: `--demo=dial`, `recent`, `cat`, `call`, `dialing`,
+connection, which is useful when working on the layout. Variants: `--demo=dial`, `recent`, `cat`, `dog`, `bark`, `call`, `dialing`,
 `incoming`, `history`, `settings`, `ringing`, `audio`, `connection`, `general`, `status`, `agent`, `team`, `cx`, `message`, `teams`, `offline`, `managestatus`, `editstatus`, `mynumbers`, `editnumber`, `update`, `contacts`, `available`, `numbers`, `own`, `newcontact`, `savenumber`, `books`, `newbook`, `missed`, `closing`,
 `login`, `link`, `reset`. With `--theme=light` or `--theme=dark` it shows that mode, whatever the system uses; `--demo=incoming --popup=top-left` (`top-right`, `bottom-left`, `bottom-right`, `off`) shows the popup of a call in that corner, `--demo=call` the one during a call and `--demo=dialing` the one of a call you make, both once another program has the focus.
 
