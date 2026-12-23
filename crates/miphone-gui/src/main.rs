@@ -1293,6 +1293,10 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
+        #[cfg(windows)]
+        if let Some(window) = cc.winit_window() {
+            show_sharply(window);
+        }
         // `--demo[=dial|recent|cat|dog|bark|call|dialing|incoming|queue|history|settings|ringing|audio|connection|general|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
@@ -4369,6 +4373,26 @@ fn window_edges(ctx: &egui::Context) {
             ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(direction));
         }
     }
+}
+
+/// Lets the main window be shown just as it is drawn. To give a window without a frame of the
+/// system its shadow, winit moves the contents down by one row of pixels; the last row is then
+/// outside, and Windows squeezes the whole picture by it: the lower down, the more each row is
+/// mixed with the next one. A frame that reaches one row into the window brings the shadow as
+/// well, and the contents cover it.
+#[cfg(windows)]
+fn show_sharply(window: &egui_winit::winit::window::Window) {
+    use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+    use egui_winit::winit::platform::windows::WindowExtWindows;
+    use std::ffi::c_void;
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmExtendFrameIntoClientArea(window: *mut c_void, margins: *const [i32; 4]) -> i32;
+    }
+    let Ok(RawWindowHandle::Win32(handle)) = window.window_handle().map(|handle| handle.as_raw()) else { return };
+    window.set_undecorated_shadow(false);
+    // SAFETY: the window exists, and the margins (left, right, top and bottom) live through the call.
+    unsafe { DwmExtendFrameIntoClientArea(handle.hwnd.get() as *mut c_void, &[0, 0, 0, 1]) };
 }
 
 /// Asks Windows to round the corners of the program's windows, as it does for windows with
