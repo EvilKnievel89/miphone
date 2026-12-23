@@ -96,8 +96,8 @@ The window on a German system, in the dark mode:
   below the dial pad chooses what it shows: nothing, the latest calls,
   a cat or a dog. A double click on a call takes its number into the number field; the cat and
   the dog like to be clicked, too. The dog barks while a call rings, to be seen only. The dial
-  pad stays in its place, so a low window has little or no room for the widget; the cat and the
-  dog need one a little higher than at the first start.
+  pad stays in its place, so a low window has little or no room for the widget; for the cat and
+  the dog it may have to be a little higher than at the first start.
 - **The window comes back where it was**, with its size. On Wayland only the size is kept,
   because the desktop places the windows there.
 - **Local data is encrypted** with the Windows account (DPAPI) under `%APPDATA%\miphone`.
