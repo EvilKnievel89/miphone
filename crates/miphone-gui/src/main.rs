@@ -4457,6 +4457,14 @@ fn finish_windows() {
 /// is told instead that its frame reaches one row into the window, where the contents cover it.
 /// winit has a switch against the move, but eframe hands out only the main window, and one way for
 /// all windows is enough.
+///
+/// Contents that are just as large as the window have a drawback while the user drags one of its
+/// edges: Windows shows every new size before it is drawn, and until then stretches the last
+/// picture (DirectX) or shows it further behind the edge (Vulkan), as if all hung on a rubber
+/// band. If the two differ in size, it keeps them closer together. So the last row is left out for
+/// as long as an edge is dragged; in Windows 11 the line around the window covers it. It is not
+/// left out for good, as winit takes both sizes for the same: the window would lose a row with
+/// each start and on each way to a screen of another scale.
 #[cfg(windows)]
 fn show_sharply(window: *mut std::ffi::c_void) {
     use std::ffi::c_void;
@@ -4481,16 +4489,41 @@ fn show_sharply(window: *mut std::ffi::c_void) {
         fn DwmExtendFrameIntoClientArea(window: *mut c_void, margins: *const [i32; 4]) -> i32;
     }
 
-    /// Gets the messages of the window before winit does.
-    unsafe extern "system" fn put_back(window: *mut c_void, message: u32, wparam: usize, lparam: isize, id: usize, _data: usize) -> isize {
+    /// Lets Windows ask again where the contents of the window go.
+    unsafe fn ask_again(window: *mut c_void) {
+        const KEEP_SIZE_PLACE_ORDER_FOCUS: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010;
+        const SWP_FRAMECHANGED: u32 = 0x0020;
+        // SAFETY: the caller has a window of this thread.
+        unsafe { SetWindowPos(window, null_mut(), 0, 0, 0, 0, KEEP_SIZE_PLACE_ORDER_FOCUS | SWP_FRAMECHANGED) };
+    }
+
+    /// Gets the messages of the window before winit does. `left_out` is how many rows the contents
+    /// lack at the bottom: 1 while an edge is dragged, else 0.
+    unsafe extern "system" fn put_back(window: *mut c_void, message: u32, wparam: usize, lparam: isize, id: usize, left_out: usize) -> isize {
         const WM_NCDESTROY: u32 = 0x0082;
         const WM_NCCALCSIZE: u32 = 0x0083;
+        const WM_SIZING: u32 = 0x0214;
+        const WM_EXITSIZEMOVE: u32 = 0x0232;
         // SAFETY: Windows calls this with a message for the window. With WM_NCCALCSIZE and a wparam
         // that is not zero comes a structure that begins with a RECT: the place of the window,
         // which the answer turns into that of its contents.
         unsafe {
-            if message == WM_NCDESTROY {
-                RemoveWindowSubclass(window, put_back, id);
+            match message {
+                WM_NCDESTROY => {
+                    RemoveWindowSubclass(window, put_back, id);
+                }
+                // Comes before each new size, but not when the window is only moved. Setting the
+                // procedure again changes nothing but `left_out`.
+                WM_SIZING if left_out == 0 => {
+                    SetWindowSubclass(window, put_back, id, 1);
+                }
+                WM_EXITSIZEMOVE if left_out != 0 => {
+                    let answer = DefSubclassProc(window, message, wparam, lparam);
+                    SetWindowSubclass(window, put_back, id, 0);
+                    ask_again(window);
+                    return answer;
+                }
+                _ => {}
             }
             if message != WM_NCCALCSIZE || wparam == 0 {
                 return DefSubclassProc(window, message, wparam, lparam);
@@ -4499,14 +4532,12 @@ fn show_sharply(window: *mut std::ffi::c_void) {
             let [left, top, right, bottom] = *place;
             let answer = DefSubclassProc(window, message, wparam, lparam);
             if *place == [left, top + 1, right, bottom + 1] {
-                *place = [left, top, right, bottom];
+                *place = [left, top, right, bottom - left_out as i32];
             }
             answer
         }
     }
 
-    const KEEP_SIZE_PLACE_ORDER_FOCUS: u32 = 0x0001 | 0x0002 | 0x0004 | 0x0010;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
     let (mut whole, mut contents) = (Rect::default(), [0, 0]);
     // SAFETY: the window belongs to this thread, and what the pointers point to lives through the
     // calls. The margins are left, right, top and bottom.
@@ -4514,7 +4545,7 @@ fn show_sharply(window: *mut std::ffi::c_void) {
         let known = GetWindowRect(window, &mut whole) != 0 && ClientToScreen(window, &mut contents) != 0;
         if known && contents == [whole[0], whole[1] + 1] && SetWindowSubclass(window, put_back, 0, 0) != 0 {
             DwmExtendFrameIntoClientArea(window, &[0, 0, 0, 1]);
-            SetWindowPos(window, null_mut(), 0, 0, 0, 0, KEEP_SIZE_PLACE_ORDER_FOCUS | SWP_FRAMECHANGED);
+            ask_again(window);
         }
     }
 }
@@ -4709,6 +4740,18 @@ mod tests {
             let (contents, whole) = (window.inner_position().unwrap(), window.outer_position().unwrap());
             (contents.x - whole.x, contents.y - whole.y)
         };
+        // What Windows sends while the user drags an edge.
+        let send = |window: &Window, message: u32| {
+            use eframe::wgpu::rwh::{HasWindowHandle, RawWindowHandle};
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn SendMessageW(window: *mut std::ffi::c_void, message: u32, wparam: usize, lparam: isize) -> isize;
+            }
+            let RawWindowHandle::Win32(handle) = window.window_handle().unwrap().as_raw() else { unreachable!() };
+            let mut place = [0_i32; 4];
+            // SAFETY: the window exists, and the RECT that comes with WM_SIZING lives through the call.
+            unsafe { SendMessageW(handle.hwnd.get() as *mut std::ffi::c_void, message, 0, (&raw mut place) as isize) };
+        };
         let (own, framed) = (window(false), window(true));
         let frame = offset(&framed);
         assert_eq!(offset(&own), (0, 1), "no longer moved: does `show_sharply` still have to bring the shadow?");
@@ -4721,6 +4764,22 @@ mod tests {
         let size = PhysicalSize::new(500, 300);
         let _ = own.request_inner_size(size);
         assert_eq!((offset(&own), own.inner_size(), own.outer_size()), ((0, 0), size, size));
+        // While an edge is dragged the last row is left out, and only then: the size that is kept
+        // for the next start is that of the contents.
+        const WM_SIZING: u32 = 0x0214;
+        const WM_EXITSIZEMOVE: u32 = 0x0232;
+        for size in [PhysicalSize::new(500, 340), PhysicalSize::new(460, 340)] {
+            send(&own, WM_EXITSIZEMOVE); // the end of a move
+            assert_eq!(own.inner_size(), own.outer_size());
+            send(&own, WM_SIZING);
+            let _ = own.request_inner_size(size);
+            let less = PhysicalSize::new(size.width, size.height - 1);
+            assert_eq!((offset(&own), own.inner_size(), own.outer_size()), ((0, 0), less, size));
+            finish_windows(); // as with every picture
+            assert_eq!(own.inner_size(), less);
+            send(&own, WM_EXITSIZEMOVE);
+            assert_eq!((offset(&own), own.inner_size(), own.outer_size()), ((0, 0), size, size));
+        }
         // Only winit's own move is taken back, no other answer.
         assert!(frame.1 > 1 && offset(&framed) == frame, "one with a frame is left alone");
         own.set_decorations(true);
