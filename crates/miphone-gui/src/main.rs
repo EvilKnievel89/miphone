@@ -22,6 +22,7 @@ mod team;
 mod theme;
 mod widgets;
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
@@ -29,6 +30,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use eframe::egui_wgpu::WgpuSetup;
+use eframe::wgpu::Backends;
 use egui_material_icons::icons::{
     ICON_ADD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_END, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_DELETE, ICON_EDIT, ICON_HISTORY,
     ICON_FILTER_ALT, ICON_GROUPS, ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
@@ -92,7 +95,24 @@ fn console(text: &str) {
 fn main() -> eframe::Result {
     lang::init();
     update::clean_up();
-    let options = eframe::NativeOptions {
+    // Set as soon as there is something to draw with. An error after that is no reason to
+    // open a second window.
+    let started = Cell::new(false);
+    if let Some(graphics) = graphics_in(std::env::args().skip(1)) {
+        match run(Some(graphics), &started) {
+            Err(eframe::Error::Wgpu(e)) if !started.get() => {
+                console(&format!("Nothing to draw with through {graphics:?}, so the choice is left to the program: {e}"));
+            }
+            result => return result,
+        }
+    }
+    run(None, &started)
+}
+
+/// Shows the main window until it is closed. Only the given graphics interfaces are touched;
+/// without any, the best one is chosen.
+fn run(graphics: Option<Backends>, started: &Cell<bool>) -> eframe::Result {
+    let mut options = eframe::NativeOptions {
         // No frame from the system: the window draws its title bar itself, see `title_bar`.
         viewport: egui::ViewportBuilder::default()
             .with_title(window_title())
@@ -102,7 +122,21 @@ fn main() -> eframe::Result {
             .with_icon(window_icon()),
         ..Default::default()
     };
-    eframe::run_native("miphone", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    if let (Some(graphics), WgpuSetup::CreateNew(setup)) = (graphics, &mut options.wgpu_options.wgpu_setup) {
+        setup.instance_descriptor.backends = graphics;
+    }
+    let create = |cc: &eframe::CreationContext<'_>| {
+        started.set(true);
+        Ok(Box::new(App::new(cc)) as Box<dyn eframe::App>)
+    };
+    eframe::run_native("miphone", options, Box::new(create))
+}
+
+/// The graphics interface named on the command line with `--graphics:<name>`: `dx12`,
+/// `vulkan` or `gl`. A name that means nothing on this system counts as none.
+fn graphics_in(args: impl Iterator<Item = String>) -> Option<Backends> {
+    let named = Backends::from_comma_list(&argument_in(args, "--graphics")?);
+    Some(named & eframe::wgpu::Instance::enabled_backend_features()).filter(|usable| !usable.is_empty())
 }
 
 /// The title of the main window. The profile is part of it, to tell the windows of several
@@ -4937,6 +4971,20 @@ mod tests {
         // An empty name is passed on and refused when the store is opened.
         assert_eq!(profile_in(args(&["--profile:"])).as_deref(), Some(""));
         assert_eq!(profile_in(args(&["--profiles:x", "--other:y"])), None);
+    }
+
+    #[test]
+    fn reads_graphics_interface_from_command_line() {
+        let graphics = |list: &[&str]| graphics_in(list.iter().map(|a| a.to_string()).collect::<Vec<_>>().into_iter());
+        assert_eq!(graphics(&["--profile:buero", "--graphics:vulkan"]), Some(Backends::VULKAN));
+        assert_eq!(graphics(&["--graphics=GL"]), Some(Backends::GL));
+        // DirectX is there on Windows only. Elsewhere, and with a name unknown to all, the
+        // program starts as if nothing had been said.
+        assert_eq!(graphics(&["--graphics:dx12"]), cfg!(windows).then_some(Backends::DX12));
+        assert_eq!(graphics(&["--graphics:dx12,vulkan"]), Some(if cfg!(windows) { Backends::DX12 | Backends::VULKAN } else { Backends::VULKAN }));
+        for nothing in ["--graphics:", "--graphics", "--graphics:noop", "--graphics:directdraw", "--demo"] {
+            assert_eq!(graphics(&[nothing]), None, "{nothing}");
+        }
     }
 
     #[test]

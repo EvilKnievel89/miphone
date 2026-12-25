@@ -161,6 +161,12 @@ the original client off before using this one.
 kept in `%APPDATA%\miphone.<name>` instead of `%APPDATA%\miphone` (on Linux in
 `miphone.<name>` beside `miphone`), so several accounts can be used side by side. The name may contain letters, digits, `-` and `_`.
 
+`miphone-gui --graphics:<name>` draws the windows through the graphics interface of that
+name: `dx12` (DirectX 12, Windows only), `vulkan` or `gl` (OpenGL). Without it the program
+chooses for itself, which is Vulkan on most computers with a graphics card. It also does so
+when the name is unknown or the computer has nothing for it. The settings show under
+"General", at the very bottom, which one is in use.
+
 External address books are added in the settings under "Contacts": "Manage address books"
 opens a window of its own with a table of them. So far these are CardDAV servers, with or
 without a login (HTTPS only; the password is stored encrypted like everything else). The
