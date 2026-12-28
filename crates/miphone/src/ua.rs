@@ -1,5 +1,5 @@
 //! SIP user agent: one TLS connection to the server, registration, hotdesk subscription
-//! and a single call at a time. Modelled on the message flows of the Mitel MiCollab client.
+//! and up to two calls, one of them on hold. Modelled on the message flows of the Mitel MiCollab client.
 //!
 //! The transport is reliable, so there are no retransmission timers; requests are matched
 //! to responses by their Via branch.
@@ -8,6 +8,7 @@ use crate::{tr, trf};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{anyhow, Context, Result};
 use misip::digest::{Challenge, Session};
@@ -44,11 +45,24 @@ pub enum Event {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Snapshot {
     pub registered: bool,
+    /// The call the user deals with. If there are two, the one that is not on hold.
     pub call: Option<CallSnapshot>,
+    /// A second call beside that one.
+    pub other: Option<CallSnapshot>,
 }
+
+impl Snapshot {
+    pub fn calls(&self) -> impl Iterator<Item = &CallSnapshot> {
+        self.call.iter().chain(&self.other)
+    }
+}
+
+/// Tells calls apart, also those of earlier connections.
+pub type CallId = u64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CallSnapshot {
+    pub id: CallId,
     pub peer: String,
     /// Name of the queue of the contact center the call comes from.
     pub queue: Option<String>,
@@ -83,6 +97,9 @@ const AFTER_CALL: Duration = Duration::from_secs(10);
 
 /// How long a notice about a call waits for the call itself. Normally the call is first.
 const NOTICE_LIFE: Duration = Duration::from_secs(2);
+
+/// How many calls there can be at a time.
+const MAX_CALLS: usize = 2;
 
 const ALLOW: &str = "INVITE, ACK, CANCEL, OPTIONS, BYE, NOTIFY, INFO, UPDATE, PRACK";
 
@@ -129,6 +146,7 @@ enum CallState {
 }
 
 struct Call {
+    id: CallId,
     call_id: String,
     incoming: bool,
     state: CallState,
@@ -170,8 +188,10 @@ struct Call {
 
 impl Call {
     fn new(call_id: String, incoming: bool, local: String, remote: String, local_tag: String, target: String, invite: Message, peer: String) -> Call {
+        static LAST_ID: AtomicU64 = AtomicU64::new(0);
         let sdp_id = rand::random::<u64>() >> 1;
         Call {
+            id: LAST_ID.fetch_add(1, Ordering::Relaxed) + 1,
             call_id,
             incoming,
             state: CallState::Ringing,
@@ -199,6 +219,15 @@ impl Call {
             transfer_to: None,
             session: None,
         }
+    }
+
+    fn established(&self) -> bool {
+        self.state == CallState::Established
+    }
+
+    /// An incoming call that waits to be answered.
+    fn rings_here(&self) -> bool {
+        self.incoming && self.state == CallState::Ringing
     }
 }
 
@@ -265,7 +294,8 @@ struct Ua<'a, S> {
     hotdesk_refused: bool,
     /// Set when the server withdrew the hotdesk login; the softphone then signs off.
     evicted: bool,
-    call: Option<Call>,
+    /// At most `MAX_CALLS`, in the order in which they began.
+    calls: Vec<Call>,
     /// A notice about a call that is not here yet.
     notice: Option<(Instant, CallNotice)>,
     /// The tone while our call rings at the other end.
@@ -275,8 +305,8 @@ struct Ua<'a, S> {
     after_call: Option<Ringer>,
     /// The short tone at the moment a call is connected.
     connected_tone: Option<Ringer>,
-    /// There was a call in progress when the tones were last looked at.
-    was_connected: bool,
+    /// The calls that were in progress when the tones were last looked at.
+    connected: Vec<CallId>,
     /// Lifetime of the registration to ask for.
     expires: u32,
     /// Set for a server that is watched: whether it still answers.
@@ -551,12 +581,12 @@ where
         hotdesk_confirmed: false,
         hotdesk_refused: false,
         evicted: false,
-        call: None,
+        calls: Vec::new(),
         notice: None,
         ringback: None,
         after_call: None,
         connected_tone: None,
-        was_connected: false,
+        connected: Vec::new(),
         expires: if place.watch.is_some() { cfg.expires.min(CLUSTER_EXPIRES) } else { cfg.expires },
         watch: place.watch,
         elsewhere: place.elsewhere,
@@ -618,7 +648,7 @@ where
             _ = sleep_until(ua.watch_due()) => ua.on_watch_timer().await?,
             _ = sleep_until(next_look), if look.is_none() => match switchback {
                 // A call is not to be cut off; look again when it may be over.
-                Some(_) if ua.call.is_some() => next_look = Instant::now() + AFTER_CALL,
+                Some(_) if !ua.calls.is_empty() => next_look = Instant::now() + AFTER_CALL,
                 Some((_, open)) => look = Some(Box::pin(find_better(place.better, open))),
                 None => next_look = Instant::now() + FAR,
             },
@@ -626,7 +656,7 @@ where
                 look = None;
                 next_look = Instant::now() + switchback.map_or(FAR, |(wait, _)| wait);
                 match found {
-                    Some(_) if ua.call.is_some() => next_look = Instant::now() + AFTER_CALL,
+                    Some(_) if !ua.calls.is_empty() => next_look = Instant::now() + AFTER_CALL,
                     Some((index, stream, local)) => {
                         say!(ua, "{} ist wieder erreichbar, wechsle dorthin.", "{} is back, going there.", place.better[index]);
                         ua.shutdown(net_rx).await;
@@ -649,7 +679,8 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     }
 
     fn snapshot(&self) -> Snapshot {
-        let call = self.call.as_ref().map(|c| CallSnapshot {
+        let show = |c: &Call| CallSnapshot {
+            id: c.id,
             peer: c.peer.clone(),
             queue: c.queue.clone(),
             incoming: c.incoming,
@@ -662,8 +693,41 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             muted: c.muted,
             codec: c.codec.as_ref().filter(|_| c.state == CallState::Established).map(|k| k.name.clone()),
             levels: c.media.as_ref().map(Media::levels),
-        });
-        Snapshot { registered: self.registered, call }
+        };
+        let current = self.current();
+        let other = self.calls.iter().find(|c| current.is_some_and(|current| current.id != c.id));
+        Snapshot { registered: self.registered, call: current.map(show), other: other.map(show) }
+    }
+
+    // ----- the calls --------------------------------------------------------------------
+
+    /// The call the user deals with, which commands are about: the latest that is not on hold,
+    /// or the latest if all are.
+    fn current(&self) -> Option<&Call> {
+        self.calls.iter().rfind(|c| !c.held).or(self.calls.last())
+    }
+
+    /// The call a message belongs to.
+    fn call_of(&mut self, m: &Message) -> Option<&mut Call> {
+        self.calls.iter_mut().find(|c| c.call_id == m.call_id())
+    }
+
+    /// Takes a call out of the list, to change or to end it; if none fits, nothing changes.
+    fn take_call(&mut self, fits: impl Fn(&Call) -> bool) -> Option<Call> {
+        let index = self.calls.iter().position(fits)?;
+        Some(self.calls.remove(index))
+    }
+
+    /// Takes the current call out of the list if it is in progress.
+    fn take_established(&mut self) -> Option<Call> {
+        let id = self.current().filter(|c| c.established())?.id;
+        self.take_call(|c| c.id == id)
+    }
+
+    /// Puts a call into the list, at the place it had if it was there before.
+    fn keep_call(&mut self, call: Call) {
+        let index = self.calls.partition_point(|c| c.id < call.id);
+        self.calls.insert(index, call);
     }
 
     /// The output device for calls, if sound is in use at all (not in tests).
@@ -675,24 +739,25 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     /// telephone system only says that it rings (180); the tone is ours to make, unless the
     /// other end sends sound of its own before the call is answered (early media).
     fn update_tones(&mut self) {
-        let rings = self.call.as_ref().is_some_and(|c| !c.incoming && c.state == CallState::Ringing && c.ringing_reported && c.remote_sdp.is_none());
+        let rings = self.calls.iter().any(|c| !c.incoming && c.state == CallState::Ringing && c.ringing_reported && c.remote_sdp.is_none());
         match (rings, self.ringback.is_some()) {
             (true, false) => self.ringback = self.tone_output().map(|output| Ringer::signal(Signal::Ringback, output, None)),
             (false, true) => self.ringback = None,
             _ => {}
         }
-        // A call that was in progress is over, whoever ended it: a short tone says so.
-        let connected = self.call.as_ref().is_some_and(|c| c.state == CallState::Established);
-        if self.call.is_some() {
+        let connected: Vec<CallId> = self.calls.iter().filter(|c| c.established()).map(|c| c.id).collect();
+        // A call that was in progress is over, whoever ended it: a short tone says so, also if
+        // another one is on hold.
+        if self.calls.iter().any(|c| !c.held) {
             self.after_call = None;
-        } else if self.was_connected {
+        } else if self.connected.iter().any(|id| !connected.contains(id)) {
             self.after_call = self.tone_output().map(|output| Ringer::signal(Signal::Ended, output, None));
         }
         // A call was answered, here or at the other end: a short tone says so.
-        if connected && !self.was_connected {
+        if connected.iter().any(|id| !self.connected.contains(id)) {
             self.connected_tone = self.tone_output().map(|output| Ringer::signal(Signal::Connected, output, None));
         }
-        self.was_connected = connected;
+        self.connected = connected;
     }
 
     /// Tells the front end about a changed state.
@@ -842,7 +907,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     /// go on without the server, but not without this connection.
     fn watch_due(&self) -> Instant {
         let due = match self.awaited {
-            _ if self.call.is_some() => None,
+            _ if !self.calls.is_empty() => None,
             Some((_, due)) => Some(due),
             None => self.next_ping,
         };
@@ -909,7 +974,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             self.registered = false;
             // The server has a problem or sends us away. With wrong credentials another one
             // would not help, and a call is not to be cut off.
-            if self.elsewhere && self.call.is_none() && matches!(code, 300..=399 | 408 | 500..=599) {
+            if self.elsewhere && self.calls.is_empty() && matches!(code, 300..=399 | 408 | 500..=599) {
                 self.useless = true;
                 return Err(anyhow!(trf!("Registrierung abgelehnt: {code} {}", "Registration refused: {code} {}", reason(rsp))));
             }
@@ -992,7 +1057,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                         self.pending.insert(b.to_string(), Pending { msg: m.clone(), retried: true });
                     }
                     if method == "INVITE" {
-                        if let Some(call) = self.call.as_mut().filter(|c| c.call_id == m.call_id()) {
+                        if let Some(call) = self.call_of(&m) {
                             if call.reinvite.is_some() {
                                 call.reinvite = Some(m.clone());
                             } else {
@@ -1034,13 +1099,13 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     }
 
     async fn on_invite_response(&mut self, rsp: &Message, code: u16) -> Result<()> {
-        let Some(mut call) = self.call.take() else { return Ok(()) };
+        let Some(mut call) = self.take_call(|c| c.call_id == rsp.call_id()) else { return Ok(()) };
         let cseq = rsp.cseq().map(|c| c.0);
-        if call.call_id == rsp.call_id() && cseq.is_some() && call.reinvite.as_ref().and_then(|m| m.cseq()).map(|c| c.0) == cseq {
+        if cseq.is_some() && call.reinvite.as_ref().and_then(|m| m.cseq()).map(|c| c.0) == cseq {
             return self.on_reinvite_response(call, rsp, code).await;
         }
-        if call.incoming || call.call_id != rsp.call_id() || code <= 100 || call.state == CallState::Established {
-            self.call = Some(call);
+        if call.incoming || code <= 100 || call.established() {
+            self.keep_call(call);
             return Ok(());
         }
         if code >= 300 {
@@ -1086,7 +1151,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 call.ringing_reported = true;
                 say!(self, "Es klingelt bei {}.", "Ringing at {}.", call.peer);
             }
-            self.call = Some(call);
+            self.keep_call(call);
             return Ok(());
         }
 
@@ -1108,7 +1173,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         if let Some(sdp) = sdp_of(rsp) {
             apply_remote_answer(&mut call, sdp, self.verbose);
         }
-        self.call = Some(call);
+        self.keep_call(call);
         Ok(())
     }
 
@@ -1131,11 +1196,11 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     /// Final response to an offer we made inside the dialog (hold, resume, refresh).
     async fn on_reinvite_response(&mut self, mut call: Call, rsp: &Message, code: u16) -> Result<()> {
         if code < 200 {
-            self.call = Some(call);
+            self.keep_call(call);
             return Ok(());
         }
         let Some(req) = call.reinvite.take() else {
-            self.call = Some(call);
+            self.keep_call(call);
             return Ok(());
         };
         if code >= 300 {
@@ -1150,7 +1215,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             }
             call.transfer_to = None;
             refresh_media(&call);
-            self.call = Some(call);
+            self.keep_call(call);
             return Ok(());
         }
         self.send_ack(&call, req.cseq().map(|c| c.0).unwrap_or(0)).await?;
@@ -1169,7 +1234,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 self.send_refer(&call, &number).await?;
             }
         }
-        self.call = Some(call);
+        self.keep_call(call);
         Ok(())
     }
 
@@ -1207,19 +1272,18 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     }
 
     fn session_due(&self) -> Instant {
-        self.call
-            .as_ref()
-            .and_then(|c| c.session.as_ref())
+        self.calls
+            .iter()
+            .filter_map(|c| c.session.as_ref())
             .map(|s| s.due)
+            .min()
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400))
     }
 
     async fn on_session_timer(&mut self) -> Result<()> {
-        let Some(mut call) = self.call.take() else { return Ok(()) };
-        let Some((interval, we_refresh)) = call.session.as_ref().map(|s| (s.interval, s.we_refresh)) else {
-            self.call = Some(call);
-            return Ok(());
-        };
+        let next = self.calls.iter().filter_map(|c| Some((c.session.as_ref()?.due, c.id))).min();
+        let Some(mut call) = next.and_then(|(_, id)| self.take_call(|c| c.id == id)) else { return Ok(()) };
+        let Some((interval, we_refresh)) = call.session.as_ref().map(|s| (s.interval, s.we_refresh)) else { return Ok(()) };
         if !we_refresh {
             say!(self, "Die Gegenstelle hat das Gespraech nicht aufgefrischt; es wird beendet.", "The other side did not refresh the call; it is being ended.");
             let bye = self.dialog_request(&call, "BYE");
@@ -1233,39 +1297,37 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             call.session = Some(SessionTimer::new(interval, true));
             self.send_reinvite(&mut call).await?;
         }
-        self.call = Some(call);
+        self.keep_call(call);
         Ok(())
     }
 
     async fn on_request(&mut self, req: Message) -> Result<()> {
         let method = req.method().unwrap_or("").to_string();
-        let in_call = self.call.as_ref().is_some_and(|c| c.call_id == req.call_id());
+        let in_call = self.call_of(&req).is_some();
         match method.as_str() {
             "INVITE" => self.on_invite(req, in_call).await,
             "UPDATE" if in_call && !req.body.is_empty() => self.on_reinvite(req).await,
             "ACK" => {
                 // Answer to an offer we made in a 200 (INVITE without SDP).
-                if let (true, Some(call), Some(sdp)) = (in_call, self.call.as_mut(), sdp_of(&req)) {
-                    apply_remote_answer(call, sdp, self.verbose);
+                let verbose = self.verbose;
+                if let (Some(call), Some(sdp)) = (self.call_of(&req), sdp_of(&req)) {
+                    apply_remote_answer(call, sdp, verbose);
                 }
                 Ok(())
             }
             "BYE" => {
                 let rsp = self.reply(&req, 200, "OK", None);
                 self.send(&rsp).await?;
-                if in_call {
-                    if let Some(call) = self.call.take() {
-                        say!(self, "{} hat aufgelegt.", "{} hung up.", call.peer);
-                    }
+                if let Some(call) = self.take_call(|c| c.call_id == req.call_id()) {
+                    say!(self, "{} hat aufgelegt.", "{} hung up.", call.peer);
                 }
                 Ok(())
             }
             "CANCEL" => {
-                let tag = self.call.as_ref().filter(|_| in_call).map(|c| c.local_tag.clone());
+                let tag = self.call_of(&req).map(|c| c.local_tag.clone());
                 let rsp = self.reply(&req, 200, "OK", tag.as_deref());
                 self.send(&rsp).await?;
-                if in_call && self.call.as_ref().is_some_and(|c| c.incoming && c.state == CallState::Ringing) {
-                    let call = self.call.take().unwrap();
+                if let Some(call) = self.take_call(|c| c.call_id == req.call_id() && c.rings_here()) {
                     let rsp = self.reply(&call.invite, 487, "Request Terminated", Some(&call.local_tag));
                     self.send(&rsp).await?;
                     say!(self, "Anruf von {} verpasst.", "Missed call from {}.", call.peer);
@@ -1294,7 +1356,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 let mut rsp = self.reply(&req, 200, "OK", None);
                 rsp.add("Contact", self.contact());
                 let timer = accept_session_timer(&req, &mut rsp);
-                if let (Some(call), Some(t)) = (self.call.as_mut(), timer) {
+                if let (Some(call), Some(t)) = (self.call_of(&req), timer) {
                     call.session = Some(t);
                 }
                 self.send(&rsp).await
@@ -1360,7 +1422,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             let rsp = self.reply(&req, 481, "Call/Transaction Does Not Exist", None);
             return self.send(&rsp).await;
         }
-        if self.call.is_some() {
+        if !self.calls.is_empty() {
             let rsp = self.reply(&req, 486, "Busy Here", Some(&random_hex(10)));
             return self.send(&rsp).await;
         }
@@ -1394,12 +1456,12 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         if let Ok(offer) = AudioSdp::parse(req.body_str()) {
             trace_sdp(self.verbose, SdpStep::OfferReceived, &offer);
         }
-        self.call = Some(call);
+        self.calls.push(call);
         // Only a notice that names this very number: the call it was about may be gone.
         if let Some((_, notice)) = self.notice.take().filter(|(since, _)| since.elapsed() < NOTICE_LIFE) {
             self.on_notice(notice, false);
         }
-        let peer = self.call.as_ref().map_or(peer, |call| call.peer.clone());
+        let peer = self.call_of(&req).map_or(peer, |call| call.peer.clone());
         say!(self, "Eingehender Anruf von {peer}.", "Incoming call from {peer}.");
         Ok(())
     }
@@ -1408,7 +1470,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     /// the caller only once the call is answered.
     fn on_notice(&mut self, notice: CallNotice, own_phone: bool) {
         // Another call may be about to end while the server already tells about the next one.
-        let Some(call) = self.call.as_mut().filter(|call| call.incoming && call.state == CallState::Ringing) else {
+        let Some(call) = self.calls.iter_mut().find(|call| call.rings_here()) else {
             self.notice = Some((Instant::now(), notice));
             return;
         };
@@ -1439,7 +1501,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         let line = req.body_str().lines().next().unwrap_or("").trim().to_string();
         let code: u16 = line.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
         if (200..300).contains(&code) {
-            if let Some(call) = self.call.take() {
+            if let Some(call) = self.take_call(|c| c.call_id == req.call_id()) {
                 let bye = self.dialog_request(&call, "BYE");
                 self.send_request(bye).await?;
                 say!(self, "Vermittelt.", "Transferred.");
@@ -1458,7 +1520,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         let Some(identity) = req.header("P-Asserted-Identity") else { return };
         let Some(number) = user_of_uri(uri_of(identity)).filter(|n| !n.is_empty()) else { return };
         let name = display_name_of(identity);
-        let Some(call) = self.call.as_mut() else { return };
+        let Some(call) = self.call_of(req) else { return };
         if call.passed_on_by.iter().any(|by| by == number) {
             return; // we know better who calls
         }
@@ -1480,7 +1542,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     /// New offer inside the dialog (re-INVITE or UPDATE): codec change, hold, resume, refresh.
     async fn on_reinvite(&mut self, req: Message) -> Result<()> {
         self.take_over_identity(&req);
-        let Some(mut call) = self.call.take() else { return Ok(()) };
+        let Some(mut call) = self.take_call(|c| c.call_id == req.call_id()) else { return Ok(()) };
         let ip = self.local.ip().to_string();
         let port = call.media.as_ref().map(|m| m.port());
         let rsp = match (port, AudioSdp::parse(req.body_str())) {
@@ -1536,7 +1598,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             // Not answered yet or no usable SDP: we cannot renegotiate now.
             _ => self.reply(&req, 491, "Request Pending", None),
         };
-        self.call = Some(call);
+        self.keep_call(call);
         self.send(&rsp).await
     }
 
@@ -1558,7 +1620,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 self.set_hold(true, Some(number)).await
             }
             Command::Dtmf(digits) => {
-                match self.call.as_ref().filter(|c| c.state == CallState::Established).and_then(|c| c.media.as_ref()) {
+                match self.current().filter(|c| c.established()).and_then(|c| c.media.as_ref()) {
                     Some(media) if media.send_dtmf(&digits) => {}
                     Some(_) => say!(self, "Die Gegenstelle akzeptiert keine Tonwahl per RTP.", "The other side does not accept DTMF over RTP."),
                     None => say!(self, "Kein aktives Gespraech.", "No active call."),
@@ -1566,7 +1628,9 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 Ok(())
             }
             Command::Mute(on) => {
-                match self.call.as_mut().and_then(|c| c.media.as_ref().map(|m| (m, &mut c.muted))) {
+                let current = self.current().map(|c| c.id);
+                let call = self.calls.iter_mut().find(|c| Some(c.id) == current);
+                match call.and_then(|c| c.media.as_ref().map(|m| (m, &mut c.muted))) {
                     Some((media, muted)) => {
                         media.set_muted(on);
                         *muted = on;
@@ -1597,7 +1661,7 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
     /// Holds or resumes the call. With `transfer_to` the call is transferred as soon as it is
     /// on hold, the way the Mitel client does a blind transfer.
     async fn set_hold(&mut self, hold: bool, transfer_to: Option<String>) -> Result<()> {
-        let Some(mut call) = self.call.take().filter(|c| c.state == CallState::Established) else {
+        let Some(mut call) = self.take_established() else {
             say!(self, "Kein aktives Gespraech.", "No active call.");
             return Ok(());
         };
@@ -1617,12 +1681,13 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
             refresh_media(&call); // stop or restart audio right away
             self.send_reinvite(&mut call).await?;
         }
-        self.call = Some(call);
+        self.keep_call(call);
         Ok(())
     }
 
     async fn start_call(&mut self, number: &str) -> Result<()> {
-        if self.call.is_some() {
+        // Beside a call on hold there can be a second one.
+        if self.calls.len() >= MAX_CALLS || !self.calls.iter().all(|c| c.held && c.held_confirmed) {
             say!(self, "Es besteht bereits ein Anruf.", "There is a call already.");
             return Ok(());
         }
@@ -1662,12 +1727,12 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         call.invite = invite;
         call.media = Some(media);
         call.local_sdp = Some(offer);
-        self.call = Some(call);
+        self.keep_call(call);
         Ok(())
     }
 
     async fn answer(&mut self) -> Result<()> {
-        let Some(mut call) = self.call.take().filter(|c| c.incoming && c.state == CallState::Ringing) else {
+        let Some(mut call) = self.take_call(Call::rings_here) else {
             say!(self, "Kein eingehender Anruf.", "No incoming call.");
             return Ok(());
         };
@@ -1709,15 +1774,21 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
         rsp.set_body("application/sdp", body);
         call.state = CallState::Established;
         say!(self, "Verbunden mit {}.", "Connected to {}.", call.peer);
-        self.call = Some(call);
+        self.keep_call(call);
         self.send(&rsp).await
     }
 
     async fn hangup(&mut self) -> Result<()> {
-        let Some(mut call) = self.call.take() else {
+        let current = self.current().map(|c| c.id);
+        let Some(call) = self.take_call(|c| Some(c.id) == current) else {
             say!(self, "Kein Anruf.", "No call.");
             return Ok(());
         };
+        self.end_call(call).await
+    }
+
+    /// Hangs up, declines or cancels, whatever the state of the call asks for.
+    async fn end_call(&mut self, mut call: Call) -> Result<()> {
         match (call.state, call.incoming) {
             (CallState::Established, _) => {
                 let bye = self.dialog_request(&call, "BYE");
@@ -1743,17 +1814,17 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 self.send(&cancel).await?;
                 call.state = CallState::Cancelling;
                 call.media = None;
-                self.call = Some(call); // kept until the INVITE gets its final response
+                self.keep_call(call); // kept until the INVITE gets its final response
             }
-            (CallState::Cancelling, _) => self.call = Some(call),
+            (CallState::Cancelling, _) => self.keep_call(call),
         }
         Ok(())
     }
 
-    /// Ends a running call and removes the registration, waiting briefly for the server's answer.
+    /// Ends all calls and removes the registration, waiting briefly for the server's answer.
     async fn shutdown(&mut self, net_rx: &mut mpsc::Receiver<Message>) {
-        if self.call.is_some() {
-            let _ = self.hangup().await;
+        for call in std::mem::take(&mut self.calls) {
+            let _ = self.end_call(call).await;
         }
         if !self.registered {
             return;
@@ -2719,6 +2790,177 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
         assert_eq!(bye.method(), Some("BYE"));
         server.reply(&bye, 200, None).await;
         quit(&mut server, tx, handle).await;
+    }
+
+    /// What does not fit the state of the call is refused, and the call goes on.
+    #[tokio::test]
+    async fn a_command_that_does_not_fit_leaves_the_call_alone() {
+        let (mut server, tx, handle) = start();
+        register(&mut server).await;
+        tx.send(Command::Call("2000".into())).await.unwrap();
+        let invite = server.recv().await;
+        for command in [Command::Hold, Command::Resume, Command::Transfer("3000".into()), Command::Answer] {
+            tx.send(command).await.unwrap();
+        }
+        tx.send(Command::Hangup).await.unwrap();
+        let cancel = server.recv().await;
+        assert_eq!((cancel.method(), cancel.branch()), (Some("CANCEL"), invite.branch()));
+        server.reply(&cancel, 200, None).await;
+        server.reply(&invite, 487, Some("x9")).await;
+        assert_eq!(server.recv().await.method(), Some("ACK"));
+
+        incoming_call(&mut server, &tx, None).await;
+        tx.send(Command::Answer).await.unwrap();
+        tx.send(Command::Hangup).await.unwrap();
+        let bye = server.recv().await;
+        assert_eq!((bye.method(), bye.call_id()), (Some("BYE"), "call-x"));
+        server.reply(&bye, 200, None).await;
+        quit(&mut server, tx, handle).await;
+    }
+
+    /// Waits until the front end is told of these calls: number and phase of the current one
+    /// and of the other one.
+    async fn shown(events: &mut mpsc::UnboundedReceiver<Event>, current: Option<(&str, CallPhase)>, other: Option<(&str, CallPhase)>) -> Snapshot {
+        let is = |call: &Option<CallSnapshot>, wanted: Option<(&str, CallPhase)>| call.as_ref().map(|c| (number_in(&c.peer), c.phase)) == wanted;
+        let wait = async {
+            loop {
+                if let Event::State(state) = events.recv().await.expect("the UA stopped") {
+                    if is(&state.call, current) && is(&state.other, other) {
+                        return state;
+                    }
+                }
+            }
+        };
+        timeout(Duration::from_secs(5), wait).await.unwrap_or_else(|_| panic!("never shown: {current:?}, {other:?}"))
+    }
+
+    /// Brings up a call from 2000 that is on hold, and a second one to 3000 that is not answered
+    /// yet. Returns the INVITE of the first, our 200 to it, and our INVITE of the second.
+    async fn second_call(server: &mut Server, tx: &mpsc::Sender<Command>, session_expires: Option<&str>) -> (Message, Message, Message) {
+        let (first, ok) = incoming_call(server, tx, None).await;
+        tx.send(Command::Hold).await.unwrap();
+        let hold = server.recv().await;
+        accept_reinvite(server, &hold, "recvonly", session_expires).await;
+        tx.send(Command::Call("3000".into())).await.unwrap();
+        let second = server.recv().await;
+        assert_eq!((second.method(), second.uri()), (Some("INVITE"), Some("sips:3000@pbx.example.org:5061")));
+        assert_ne!(second.call_id(), "call-x");
+        (first, ok, second)
+    }
+
+    /// The other end answers our call; takes the ACK.
+    async fn answer_second(server: &mut Server, invite: &Message) {
+        let mut ok = Message::response_to(invite, 200, "OK", Some("peer3"));
+        ok.add("Contact", "<sip:3000@10.0.0.1:5061;transport=TLS>");
+        ok.set_body("application/sdp", format!("{PEER_SDP}a=sendrecv\r\n"));
+        server.send(&ok).await;
+        let ack = server.recv().await;
+        assert_eq!((ack.method(), ack.call_id()), (Some("ACK"), invite.call_id()));
+    }
+
+    #[tokio::test]
+    async fn makes_a_second_call_beside_one_on_hold() {
+        use CallPhase::{Active, Dialing, Held};
+        let (mut server, tx, handle, mut events) = start_watched("[\"PCMA\", \"PCMU\"]");
+        register(&mut server).await;
+        let (first, first_ok, second) = second_call(&mut server, &tx, None).await;
+        let state = shown(&mut events, Some(("3000", Dialing)), Some(("2000", Held))).await;
+        let ids: Vec<CallId> = state.calls().map(|c| c.id).collect();
+        assert!(ids[0] > ids[1], "{ids:?}");
+
+        // No room for a third, in or out; and there is nothing to answer or to resume.
+        let mut third = first.clone();
+        third.set("Via", "SIP/2.0/TLS 10.0.0.1;branch=z9hG4bK-third");
+        third.set("Call-ID", "call-third");
+        server.send(&third).await;
+        assert_eq!(server.recv().await.status(), Some(486));
+        for command in [Command::Call("4000".into()), Command::Answer, Command::Resume] {
+            tx.send(command).await.unwrap();
+        }
+        answer_second(&mut server, &second).await;
+        shown(&mut events, Some(("3000", Active)), Some(("2000", Held))).await;
+
+        // The first call is still looked after: it stays on hold when its peer makes an offer.
+        let mut offer = first.clone();
+        offer.set("Via", "SIP/2.0/TLS 10.0.0.1;branch=z9hG4bK-c2");
+        offer.set("To", first_ok.header("To").unwrap());
+        offer.set("CSeq", "2 INVITE");
+        server.send(&offer).await;
+        let answer = server.recv().await;
+        assert_eq!((answer.status(), answer.call_id(), direction_of(&answer)), (Some(200), "call-x", Direction::SendOnly));
+
+        // Commands are about the call that is not on hold. Without it the first is left.
+        tx.send(Command::Hangup).await.unwrap();
+        let bye = server.recv().await;
+        assert_eq!((bye.method(), bye.call_id()), (Some("BYE"), second.call_id()));
+        assert_eq!(bye.uri(), Some("sip:3000@10.0.0.1:5061;transport=TLS"));
+        server.reply(&bye, 200, None).await;
+        let state = shown(&mut events, Some(("2000", Held)), None).await;
+        assert_eq!(state.call.unwrap().id, ids[1]);
+        tx.send(Command::Resume).await.unwrap();
+        let resume = server.recv().await;
+        assert_eq!((resume.call_id(), direction_of(&resume)), ("call-x", Direction::SendRecv));
+        accept_reinvite(&mut server, &resume, "sendrecv", None).await;
+        shown(&mut events, Some(("2000", Active)), None).await;
+
+        // A second call needs the first to be on hold.
+        tx.send(Command::Call("3000".into())).await.unwrap();
+        tx.send(Command::Hangup).await.unwrap();
+        let bye = server.recv().await;
+        assert_eq!((bye.method(), bye.call_id()), (Some("BYE"), "call-x"));
+        server.reply(&bye, 200, None).await;
+        quit(&mut server, tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn either_of_two_calls_can_end_first() {
+        use CallPhase::{Active, Held};
+        let (mut server, tx, handle, mut events) = start_watched("[\"PCMA\", \"PCMU\"]");
+        register(&mut server).await;
+        // The number is busy: the call on hold is not touched.
+        let (_, ok, second) = second_call(&mut server, &tx, None).await;
+        server.reply(&second, 486, Some("x3")).await;
+        assert_eq!(server.recv().await.method(), Some("ACK"));
+        shown(&mut events, Some(("2000", Held)), None).await;
+
+        // The caller on hold gives up: the second call goes on alone.
+        tx.send(Command::Call("3000".into())).await.unwrap();
+        let second = server.recv().await;
+        answer_second(&mut server, &second).await;
+        let mut bye = Message::request("BYE", CONTACT_URI);
+        bye.add("Via", "SIP/2.0/TLS 10.0.0.1;branch=z9hG4bK-b1");
+        bye.add("From", ok.header("From").unwrap());
+        bye.add("To", ok.header("To").unwrap());
+        bye.add("Call-ID", "call-x");
+        bye.add("CSeq", "2 BYE");
+        server.send(&bye).await;
+        assert_eq!(server.recv().await.cseq(), Some((2, "BYE")));
+        shown(&mut events, Some(("3000", Active)), None).await;
+        tx.send(Command::Hangup).await.unwrap();
+        let bye = server.recv().await;
+        assert_eq!((bye.method(), bye.call_id()), (Some("BYE"), second.call_id()));
+        server.reply(&bye, 200, None).await;
+        quit(&mut server, tx, handle).await;
+    }
+
+    #[tokio::test]
+    async fn a_call_on_hold_is_refreshed_and_ended_with_the_program() {
+        let (mut server, tx, handle) = start();
+        register(&mut server).await;
+        let (_, _, second) = second_call(&mut server, &tx, Some("4;refresher=uac")).await;
+        answer_second(&mut server, &second).await;
+        // Only the first call has a timer, and it is the one that is refreshed.
+        let refresh = server.recv().await;
+        assert_eq!((refresh.method(), refresh.call_id(), direction_of(&refresh)), (Some("INVITE"), "call-x", Direction::SendOnly));
+        accept_reinvite(&mut server, &refresh, "recvonly", Some("1800;refresher=uac")).await;
+
+        tx.send(Command::Quit).await.unwrap();
+        for call_id in ["call-x", second.call_id()] {
+            let bye = server.recv().await;
+            assert_eq!((bye.method(), bye.call_id()), (Some("BYE"), call_id));
+        }
+        sign_off(&mut server).await;
+        timeout(Duration::from_secs(5), handle).await.expect("UA did not stop").unwrap().unwrap();
     }
 
     #[tokio::test]

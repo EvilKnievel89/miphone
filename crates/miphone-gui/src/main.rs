@@ -47,7 +47,7 @@ use miphone::micollab::{self, Contact, Status};
 use miphone::provision;
 use miphone::ringtone::{Ringer, Tone};
 use miphone::store::{AddressBook, CallRecord, CxLogin, DirectoryCache, PictureCache, Settings, Store, WindowPlace};
-use miphone::ua::{self, CallPhase, CallSnapshot, Command, End, Event, Snapshot};
+use miphone::ua::{self, CallId, CallPhase, CallSnapshot, Command, End, Event, Snapshot};
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
@@ -702,8 +702,9 @@ struct LinkForm {
     invalid: bool,
 }
 
-/// The call currently shown, with what the history needs to know about it later.
+/// A call that is there now, with what the history needs to know about it later.
 struct Tracked {
+    id: CallId,
     peer: String,
     incoming: bool,
     started: chrono::DateTime<chrono::Local>,
@@ -942,7 +943,7 @@ struct App {
     pad_entry: bool,
     /// The 0 that is held down has given its + already.
     plus_given: bool,
-    tracked: Option<Tracked>,
+    tracked: Vec<Tracked>,
     /// What the area below the dial pad shows.
     widget_below_pad: Widget,
     cat: cat::Cat,
@@ -1406,7 +1407,7 @@ impl App {
             suggestions: None,
             pad_entry: false,
             plus_given: false,
-            tracked: None,
+            tracked: Vec::new(),
             widget_below_pad: Widget::default(),
             cat: Default::default(),
             dog: Default::default(),
@@ -2133,7 +2134,7 @@ impl App {
             ("c3@demo".to_string(), seen("Idle", "Away", "Abwesend")),
         ]);
         self.history = vec![entry("Erika Muster (1001)", true, true, 95, 312), entry("0170 1234567", false, true, 40, 75), entry("1002", true, false, 12, 0)];
-        let call = |phase| CallSnapshot { peer: "Erika Muster (1001)".into(), queue: None, incoming: true, phase, muted: false, codec: Some("opus".into()), levels: None };
+        let call = |phase| CallSnapshot { id: 1, peer: "Erika Muster (1001)".into(), queue: None, incoming: true, phase, muted: false, codec: Some("opus".into()), levels: None };
         match variant {
             "dial" => self.dial = "03012".into(),
             "cat" => self.widget_below_pad = Widget::Cat,
@@ -2150,11 +2151,11 @@ impl App {
             }
             "call" => {
                 self.state.call = Some(CallSnapshot { levels: Some(levels::sample()), ..call(CallPhase::Active) });
-                self.tracked = Some(Tracked { peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()) });
+                self.tracked = vec![Tracked { id: 1, peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()) }];
             }
             "dialing" => {
                 self.state.call = Some(CallSnapshot { incoming: false, codec: None, ..call(CallPhase::Dialing) });
-                self.tracked = Some(Tracked { peer: "Erika Muster (1001)".into(), incoming: false, started: now, connected: None });
+                self.tracked = vec![Tracked { id: 1, peer: "Erika Muster (1001)".into(), incoming: false, started: now, connected: None }];
             }
             "incoming" => self.state.call = Some(CallSnapshot { codec: None, ..call(CallPhase::Incoming) }),
             "queue" => self.state.call = Some(CallSnapshot { queue: Some("Kundendienst".into()), codec: None, ..call(CallPhase::Incoming) }),
@@ -2405,7 +2406,7 @@ impl App {
         self.login.busy = false;
         self.number = None;
         self.state = Snapshot::default();
-        self.tracked = None;
+        self.tracked.clear();
         self.missed_calls = 0;
         self.status_line.clear();
         self.page = Page::Phone;
@@ -2795,7 +2796,7 @@ impl App {
         let talk = match call.phase {
             CallPhase::Incoming => None,
             CallPhase::Dialing => Some(popup::Talk { since: None, held: false, muted: call.muted }),
-            CallPhase::Active | CallPhase::Held => Some(popup::Talk { since: Some(self.tracked.as_ref()?.connected?), held: call.phase == CallPhase::Held, muted: call.muted }),
+            CallPhase::Active | CallPhase::Held => Some(popup::Talk { since: Some(self.shown()?.connected?), held: call.phase == CallPhase::Held, muted: call.muted }),
         };
         Some(popup::Content { peer: self.named(&call.peer), queue: call.queue.clone(), photo: self.caller_photo.clone(), talk })
     }
@@ -2834,7 +2835,7 @@ impl App {
                 // With a call that came in the button is where the one to answer was: a double
                 // click there is no wish to be muted.
                 (Choice::Mute(muted), Some(CallPhase::Dialing | CallPhase::Active | CallPhase::Held)) => {
-                    if self.tracked.as_ref().is_some_and(|t| !t.incoming || t.connected.is_some_and(|since| since.elapsed() >= MUTE_GRACE)) {
+                    if self.shown().is_some_and(|t| !t.incoming || t.connected.is_some_and(|since| since.elapsed() >= MUTE_GRACE)) {
                         self.send(Command::Mute(muted));
                     }
                 }
@@ -3062,61 +3063,73 @@ impl App {
 
     /// Takes over a new state and keeps the call history up to date.
     fn on_state(&mut self, new: Snapshot, ctx: &egui::Context) {
-        match (&mut self.tracked, &new.call) {
-            (None, Some(call)) => {
-                self.popup_closed = false;
-                self.tracked = Some(Tracked {
-                    peer: call.peer.clone(),
-                    incoming: call.incoming,
-                    started: chrono::Local::now(),
-                    connected: matches!(call.phase, CallPhase::Active | CallPhase::Held).then(Instant::now),
-                });
-                if call.phase == CallPhase::Incoming {
-                    // Make sure a ringing call is noticed. With the popup the window stays where
-                    // it is, so the user is not torn out of another program.
-                    self.page = Page::Phone;
-                    if self.popup_corner.is_none() {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-                    }
-                    ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
-                }
-            }
-            (Some(t), Some(call)) => {
+        for call in new.calls() {
+            let connected = matches!(call.phase, CallPhase::Active | CallPhase::Held);
+            if let Some(t) = self.tracked.iter_mut().find(|t| t.id == call.id) {
                 t.peer = call.peer.clone(); // the name may arrive after the number
-                if t.connected.is_none() && matches!(call.phase, CallPhase::Active | CallPhase::Held) {
+                if t.connected.is_none() && connected {
                     t.connected = Some(Instant::now());
                 }
+                continue;
             }
-            (Some(_), None) => {
-                let t = self.tracked.take().expect("checked above");
-                let entry = HistoryEntry {
-                    peer: t.peer,
-                    incoming: t.incoming,
-                    answered: t.connected.is_some(),
-                    started: t.started,
-                    duration: t.connected.map(|c| c.elapsed()),
-                };
-                // A missed call is counted unless the history is on screen and shows it anyway.
-                if entry.incoming && !entry.answered && self.page != Page::History {
-                    self.missed_calls += 1;
+            self.popup_closed = false;
+            self.tracked.push(Tracked {
+                id: call.id,
+                peer: call.peer.clone(),
+                incoming: call.incoming,
+                started: chrono::Local::now(),
+                connected: connected.then(Instant::now),
+            });
+            if call.phase == CallPhase::Incoming {
+                // Make sure a ringing call is noticed. With the popup the window stays where
+                // it is, so the user is not torn out of another program.
+                self.page = Page::Phone;
+                if self.popup_corner.is_none() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
-                // After a call that was taken, offer to save a caller the contacts do not know.
-                if entry.incoming && entry.answered {
-                    let number = number_of(&entry.peer);
-                    if self.unknown_number(&number) {
-                        self.save_offer = Some(number);
-                    }
-                }
-                self.ensure_store();
-                if let Some(Err(e)) = self.store.as_ref().map(|s| s.add_call(&entry.to_record())) {
-                    self.status_line = trf!("Verlauf konnte nicht gespeichert werden: {e:#}", "The history could not be saved: {e:#}");
-                }
-                self.history.push(entry);
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
             }
-            (None, None) => {}
+        }
+        let (there, over) = std::mem::take(&mut self.tracked).into_iter().partition(|t| new.calls().any(|call| call.id == t.id));
+        self.tracked = there;
+        for t in over {
+            self.add_to_history(t);
         }
         self.state = new;
+    }
+
+    /// What is known about the call that is shown.
+    fn shown(&self) -> Option<&Tracked> {
+        let call = self.state.call.as_ref()?;
+        self.tracked.iter().find(|t| t.id == call.id)
+    }
+
+    /// Writes down a call that is over.
+    fn add_to_history(&mut self, t: Tracked) {
+        let entry = HistoryEntry {
+            peer: t.peer,
+            incoming: t.incoming,
+            answered: t.connected.is_some(),
+            started: t.started,
+            duration: t.connected.map(|c| c.elapsed()),
+        };
+        // A missed call is counted unless the history is on screen and shows it anyway.
+        if entry.incoming && !entry.answered && self.page != Page::History {
+            self.missed_calls += 1;
+        }
+        // After a call that was taken, offer to save a caller the contacts do not know.
+        if entry.incoming && entry.answered {
+            let number = number_of(&entry.peer);
+            if self.unknown_number(&number) {
+                self.save_offer = Some(number);
+            }
+        }
+        self.ensure_store();
+        if let Some(Err(e)) = self.store.as_ref().map(|s| s.add_call(&entry.to_record())) {
+            self.status_line = trf!("Verlauf konnte nicht gespeichert werden: {e:#}", "The history could not be saved: {e:#}");
+        }
+        self.history.push(entry);
     }
 
     /// Colour of the status dot, a note about the phone state and whether the dot blinks.
@@ -3726,7 +3739,7 @@ impl App {
         if ui.available_height() >= summary_height {
             day_summary(ui, &summary);
         }
-        if self.tracked.as_ref().is_some_and(|t| t.connected.is_some()) {
+        if self.shown().is_some_and(|t| t.connected.is_some()) {
             // Keeps the call timer running, and the bars moving while there is something to see.
             let seen = ui.input(|i| i.viewport().visible()) != Some(false);
             let moving = seen && self.state.call.as_ref().is_some_and(|c| c.phase == CallPhase::Active);
@@ -3876,7 +3889,7 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.label(theme::bold(self.named(&call.peer)).size(16.0));
                 ui.add_space(3.0);
-                let elapsed = self.tracked.as_ref().and_then(|t| t.connected).map(|c| format_duration(c.elapsed())).unwrap_or_default();
+                let elapsed = self.shown().and_then(|t| t.connected).map(|c| format_duration(c.elapsed())).unwrap_or_default();
                 let (text, colour) = match call.phase {
                     CallPhase::Incoming => (tr!("Eingehender Anruf", "Incoming call").to_string(), palette.accent),
                     CallPhase::Dialing => (tr!("Ruft an ...", "Calling ...").to_string(), palette.accent),
@@ -5500,12 +5513,37 @@ mod tests {
     }
 
     #[test]
+    fn each_of_two_calls_is_timed_and_written_down_by_itself() {
+        let mut page = PhonePage::new("phone");
+        assert!(page.app.store.is_none() && !page.app.store_usable, "a test must not write into the real history");
+        page.app.history.clear();
+        let call = |id, peer: &str, incoming, phase| Some(CallSnapshot { id, peer: peer.into(), queue: None, incoming, phase, muted: false, codec: None, levels: None });
+        let (app, ctx) = (&mut page.app, page.ctx.clone());
+        let mut state = |call, other| app.on_state(Snapshot { registered: true, call, other }, &ctx);
+        state(call(1, "1001", true, CallPhase::Active), None);
+        let first = call(1, "1001", true, CallPhase::Held);
+        state(first.clone(), None);
+        // The second one takes the place of the first on the screen, not in the history.
+        state(call(2, "1002", false, CallPhase::Dialing), first.clone());
+        assert!(page.app.history.is_empty());
+        assert!(page.app.shown().is_some_and(|t| t.peer == "1002" && t.connected.is_none()));
+        // Nobody answers it; the first one is shown again with the time it had.
+        let since = page.app.tracked[0].connected;
+        page.app.on_state(Snapshot { registered: true, call: first, other: None }, &page.ctx);
+        assert!(page.app.shown().is_some_and(|t| t.peer == "1001" && since.is_some() && t.connected == since));
+        page.app.on_state(Snapshot { registered: true, ..Snapshot::default() }, &page.ctx);
+        let written: Vec<_> = page.app.history.iter().map(|e| (e.peer.as_str(), e.incoming, e.answered)).collect();
+        assert_eq!(written, [("1002", false, false), ("1001", true, true)]);
+        assert!(page.app.tracked.is_empty());
+    }
+
+    #[test]
     fn a_call_raises_the_window_only_without_the_popup() {
         for (corner, raised) in [(Some(Corner::TopLeft), false), (None, true)] {
             let mut page = PhonePage::new("phone");
             page.app.popup_corner = corner;
             page.app.page = super::Page::History;
-            let call = CallSnapshot { peer: "1001".into(), queue: None, incoming: true, phase: CallPhase::Incoming, muted: false, codec: None, levels: None };
+            let call = CallSnapshot { id: 1, peer: "1001".into(), queue: None, incoming: true, phase: CallPhase::Incoming, muted: false, codec: None, levels: None };
             let state = Snapshot { registered: true, call: Some(call), ..Snapshot::default() };
             let (app, ctx) = (&mut page.app, page.ctx.clone());
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.on_state(state.clone(), ui.ctx()));
@@ -5572,7 +5610,7 @@ mod tests {
             page.app.update_popup(&page.ctx);
             assert!(page.commands.try_recv().is_err(), "{choice:?}");
         }
-        page.app.tracked.as_mut().unwrap().connected = Instant::now().checked_sub(Duration::from_secs(5));
+        page.app.tracked[0].connected = Instant::now().checked_sub(Duration::from_secs(5));
         *page.app.popup_clicked.lock().unwrap() = Some(popup::Choice::Mute(true));
         page.app.update_popup(&page.ctx);
         assert!(matches!(page.commands.try_recv(), Ok(Command::Mute(true))));
@@ -5585,7 +5623,8 @@ mod tests {
         page.app.elsewhere = true;
         assert!(page.commands.try_recv().is_err() && page.app.popup_call().is_none());
         let next = page.app.state.clone();
-        (page.app.tracked, page.app.state.call) = (None, None);
+        page.app.tracked.clear();
+        page.app.state.call = None;
         page.app.on_state(next, &page.ctx);
         assert!(page.app.popup_call().is_some());
     }
