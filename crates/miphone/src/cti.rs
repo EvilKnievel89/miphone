@@ -282,9 +282,10 @@ impl Lines {
         self.lines.last().filter(|_| self.consultation().is_none())
     }
 
-    fn of_two(&self, feature: u32) -> Option<&Line> {
+    /// Of two calls the one the user is connected with, and the one that waits.
+    pub fn in_use_and_waiting(&self) -> Option<(&Line, &Line)> {
         let (first, second) = self.consultation()?;
-        [second, first].into_iter().find(|l| l.allows(feature))
+        Some(if second.held && !first.held { (first, second) } else { (second, first) })
     }
 
     pub fn can_consult(&self) -> bool {
@@ -304,18 +305,22 @@ impl Lines {
 
     /// Talks to the one who waits, and lets the other one wait.
     pub fn swap(&self) -> Option<Request> {
-        Some(self.of_two(feature::ALTERNATE)?.request("AlternateCall"))
+        let (in_use, waiting) = self.in_use_and_waiting()?;
+        // Asked of the one who waits, though it may only be allowed with the other.
+        (in_use.allows(feature::ALTERNATE) || waiting.allows(feature::ALTERNATE)).then(|| waiting.request("AlternateCall"))
     }
 
     /// Connects the two others. Also possible while it still rings at the second one.
     pub fn transfer(&self) -> Option<Request> {
-        Some(self.of_two(feature::TRANSFER)?.request("TransferCall"))
+        let (first, second) = self.consultation()?;
+        Some([second, first].into_iter().find(|l| l.allows(feature::TRANSFER))?.request("TransferCall"))
     }
 
     /// Ends the call that is not on hold and goes back to the other one.
     pub fn end_current(&self) -> Option<Request> {
+        let (in_use, _) = self.in_use_and_waiting()?;
         // Spelt like this by the server.
-        Some(self.of_two(feature::CANCEL_CONSULTATION)?.request("CancelConsulationCall"))
+        in_use.allows(feature::CANCEL_CONSULTATION).then(|| in_use.request("CancelConsulationCall"))
     }
 
     /// Takes back a call that the telephone system left on hold when the other one ended.
@@ -395,7 +400,7 @@ mod tests {
         let (_, second) = lines.consultation().unwrap();
         assert_eq!((second.number.as_str(), second.name.as_deref(), second.state), ("0015550100", None, State::Active));
         assert_eq!(asked(lines.transfer()), about(SECOND, "TransferCall"));
-        assert_eq!(asked(lines.swap()), about(SECOND, "AlternateCall"));
+        assert_eq!(asked(lines.swap()), about(FIRST, "AlternateCall"), "the one who waits");
         // It is reported once for each of the two calls.
         let done = |call| event("CallTransferredEvent", "TransferInvoked", call, Some(FIRST), 0, CAROL);
         assert_eq!(lines.on_event(&done(FIRST)), Some(Change::Transferred));
@@ -416,6 +421,23 @@ mod tests {
         assert_eq!(lines.on_event(&event("CallRetrievedEvent", "RetrieveInvoked", FIRST, Some(SECOND), 539428864, BOB)), None);
         assert!(lines.consultation().is_none() && lines.can_consult());
         assert!(lines.single().is_some_and(|l| l.number == "1001" && !l.held));
+    }
+
+    #[test]
+    fn swaps_as_recorded() {
+        let mut lines = answered();
+        for (back, other, party) in [(FIRST, SECOND, BOB), (SECOND, FIRST, CAROL), (FIRST, SECOND, BOB)] {
+            assert_eq!(asked(lines.swap()), about(back, "AlternateCall"));
+            assert_eq!(lines.on_event(&event("CallRetrievedEvent", "AlternateCallInvoked", back, Some(other), 537342592, party)), None);
+            let (in_use, waiting) = lines.in_use_and_waiting().unwrap();
+            assert_eq!((in_use.call.as_str(), waiting.call.as_str(), in_use.held, waiting.held), (back, other, false, true));
+        }
+        // Bob is dismissed, and Carol stays.
+        assert_eq!(asked(lines.end_current()), about(FIRST, "CancelConsulationCall"));
+        let left = event("CallRetrievedEvent", "RetrieveInvoked", SECOND, Some(FIRST), 539428864, CAROL);
+        assert_eq!(lines.on_event(&left), Some(Change::FirstLeft));
+        assert_eq!(lines.on_event(&event("CallClearedEvent", "ClearInvoked", SECOND, None, 0, CAROL)), None);
+        assert!(lines.lines.is_empty());
     }
 
     #[test]

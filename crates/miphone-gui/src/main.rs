@@ -3226,8 +3226,7 @@ impl App {
 
     /// The partner the user is connected with, of two.
     fn line_in_use(&self) -> Option<&cti::Line> {
-        let (first, second) = self.lines.consultation()?;
-        Some(if second.held && !first.held { first } else { second })
+        Some(self.lines.in_use_and_waiting()?.0)
     }
 
     /// The other side of the call that is shown.
@@ -4028,8 +4027,7 @@ impl App {
     /// The card for two calls at once: who the user talks to, and who waits.
     fn consultation_card(&mut self, ui: &mut egui::Ui, call: &CallSnapshot) {
         let palette = Palette::of(ui);
-        let (Some((first, second)), Some(current)) = (self.lines.consultation(), self.line_in_use()) else { return };
-        let waiting = if std::ptr::eq(current, first) { second } else { first };
+        let Some((current, waiting)) = self.lines.in_use_and_waiting() else { return };
         let time = |line: &cti::Line| line.connected.map(|c| format_duration(c.elapsed())).unwrap_or_default();
         let elapsed = time(current);
         let (state, colour) = match current.state {
@@ -5829,9 +5827,9 @@ mod tests {
         page.app.popup_corner = Some(Corner::BottomRight);
         assert!(page.app.popup_call().is_some_and(|content| content.peer == "Max Beispiel (1002)" && content.talk.unwrap().since.is_some()));
         page.click("Makeln");
-        assert_eq!(asked_for(&mut requests), Some(("A2".into(), "AlternateCall".into())));
+        assert_eq!(asked_for(&mut requests), Some(("A1".into(), "AlternateCall".into())), "the one who waits");
         page.app.call_asked = None;
-        page.app.on_call_event(&call_event("CallRetrievedEvent", "RetrieveInvoked", "A1", "A2", 471680, "1001"));
+        page.app.on_call_event(&call_event("CallRetrievedEvent", "AlternateCallInvoked", "A1", "A2", 471680, "1001"));
         page.draw(0.1, vec![]);
         assert!(page.texts.iter().any(|(text, _)| text.starts_with("Wartet: Max Beispiel (1002)")), "{:?}", page.texts);
         assert!(page.app.popup_call().is_some_and(|content| content.peer == "Erika Muster (1001)"));
