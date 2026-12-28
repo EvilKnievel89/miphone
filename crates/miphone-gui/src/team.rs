@@ -135,7 +135,7 @@ pub fn page(ui: &mut egui::Ui, agent: &Agent, last_name_first: bool, signs: bool
                 let width = if signs { 2.0 * mark::RADIUS } else { 10.0 };
                 let (place, _) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::hover());
                 if signs {
-                    section.mark().with_sign(ui, place.center(), mark::RADIUS);
+                    section.mark().draw_sign(ui, place.center());
                 } else {
                     section.mark().dot(ui, place.center(), 4.0);
                 }

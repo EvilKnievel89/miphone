@@ -1,10 +1,10 @@
 //! The mark that shows a status: a dot in its colour or, for those who cannot tell the colours
-//! apart, a larger one with a sign that differs for each status.
+//! apart, a sign that differs for each status.
 
 use std::time::Duration;
 
 use eframe::egui::{self, Color32};
-use egui_material_icons::icons::{ICON_CALL, ICON_CHECK, ICON_CLOSE, ICON_EDIT, ICON_NOTIFICATIONS, ICON_PAUSE, ICON_QUESTION_MARK, ICON_REMOVE};
+use egui_material_icons::icons::{ICON_CALL, ICON_CHECK, ICON_CLOSE, ICON_EDIT, ICON_NOTIFICATIONS, ICON_PAUSE, ICON_QUESTION_MARK};
 use egui_material_icons::MaterialIcon;
 use miphone::tr;
 use miphone::wsp::Indicator;
@@ -27,7 +27,7 @@ pub enum Mark {
     Unknown,
 }
 
-/// Radius of a mark with a sign.
+/// Half the room a sign takes.
 pub const RADIUS: f32 = 7.5;
 
 impl Mark {
@@ -69,16 +69,29 @@ impl Mark {
         }
     }
 
-    /// `None` for the hands of a clock, which are drawn: the icon has a circle of its own.
+    /// The colour of the sign. Its lines are thin, so it has to stand out more from the
+    /// background than a dot.
+    fn ink(self, dark: bool) -> Color32 {
+        let (on_dark, on_light) = match self {
+            Mark::Available => (0x56d3c9, 0x0b7364),
+            Mark::Away | Mark::Pause => (0xe6aa1e, 0x8f5c00),
+            Mark::Busy | Mark::Ringing | Mark::WrapUp => (0xf26b65, 0xc02c27),
+            Mark::DoNotDisturb => (0xe8739b, 0x961e3c),
+            Mark::Offline | Mark::Unknown => (0x9aa4b3, 0x5f6872),
+        };
+        theme::rgb(if dark { on_dark } else { on_light })
+    }
+
+    /// `None` for the two that are drawn as a ring: their icons are filled, which leaves little
+    /// to see of what is in them.
     fn sign(self) -> Option<MaterialIcon> {
         Some(match self {
             Mark::Available => ICON_CHECK,
-            Mark::Away => return None,
+            Mark::Away | Mark::DoNotDisturb => return None,
             Mark::Pause => ICON_PAUSE,
             Mark::Busy => ICON_CALL,
             Mark::Ringing => ICON_NOTIFICATIONS,
             Mark::WrapUp => ICON_EDIT,
-            Mark::DoNotDisturb => ICON_REMOVE,
             Mark::Offline => ICON_CLOSE,
             Mark::Unknown => ICON_QUESTION_MARK,
         })
@@ -89,19 +102,27 @@ impl Mark {
         ui.painter().circle_filled(centre, radius, self.blinking(ui, self.colour(Palette::of(ui))));
     }
 
-    /// Draws the mark with its sign.
-    pub fn with_sign(self, ui: &egui::Ui, centre: egui::Pos2, radius: f32) {
-        let colour = self.colour(Palette::of(ui));
-        ui.painter().circle_filled(centre, radius, self.blinking(ui, colour));
-        let ink = ink_on(colour);
-        match self.sign() {
-            Some(icon) => theme::icon_at(ui, centre, icon, radius * 1.6, ink),
-            None => {
-                // Shifted a little, so that the angle of the hands sits in the middle.
-                let middle = centre + egui::vec2(-0.12, 0.12) * radius;
-                let hands = vec![middle - egui::vec2(0.0, 0.62 * radius), middle, middle + egui::vec2(0.52 * radius, 0.0)];
-                ui.painter().add(egui::Shape::line(hands, egui::Stroke::new(radius * 0.22, ink)));
+    /// Draws the mark as its sign.
+    pub fn draw_sign(self, ui: &egui::Ui, centre: egui::Pos2) {
+        let colour = self.blinking(ui, self.ink(ui.visuals().dark_mode));
+        if let Some(icon) = self.sign() {
+            // The tick fills less of its square than the others.
+            let size = if self == Mark::Available { 19.0 } else { 16.0 };
+            // Twice, a little apart: the icons come in one weight only, which is thin at this size.
+            for shift in [-0.25, 0.25] {
+                theme::icon_at(ui, centre + egui::vec2(shift, 0.0), icon, size, colour);
             }
+            return;
+        }
+        let stroke = egui::Stroke::new(1.8, colour);
+        let radius = RADIUS - 1.2;
+        ui.painter().circle_stroke(centre, radius, stroke);
+        if self == Mark::Away {
+            let hands = vec![centre - egui::vec2(0.0, 0.62 * radius), centre, centre + egui::vec2(0.5 * radius, 0.0)];
+            ui.painter().add(egui::Shape::line(hands, stroke));
+        } else {
+            let end = egui::Vec2::splat(radius * std::f32::consts::FRAC_1_SQRT_2);
+            ui.painter().line_segment([centre - end, centre + end], stroke);
         }
     }
 
@@ -115,17 +136,6 @@ impl Mark {
     }
 }
 
-/// Black or white, whichever stands out more from this colour.
-fn ink_on(colour: Color32) -> Color32 {
-    // Contrast with white and with black is the same at this luminance (WCAG).
-    if luminance(colour) > 0.179 { Color32::BLACK } else { Color32::WHITE }
-}
-
-fn luminance(colour: Color32) -> f32 {
-    let [r, g, b, _] = egui::Rgba::from(colour).to_array();
-    0.2126 * r + 0.7152 * g + 0.0722 * b
-}
-
 /// All marks with their names, for the settings.
 pub fn legend(ui: &mut egui::Ui) {
     let palette = Palette::of(ui);
@@ -135,7 +145,7 @@ pub fn legend(ui: &mut egui::Ui) {
             let text = egui::WidgetText::from(egui::RichText::new(mark.label()).small()).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
             let left = 2.0 * RADIUS + 5.0;
             let (rect, _) = ui.allocate_exact_size(egui::vec2(left + text.size().x, 2.0 * RADIUS + 1.0), egui::Sense::hover());
-            mark.with_sign(ui, egui::pos2(rect.left() + RADIUS, rect.center().y), RADIUS);
+            mark.draw_sign(ui, egui::pos2(rect.left() + RADIUS, rect.center().y));
             ui.painter().galley(egui::pos2(rect.left() + left, rect.center().y - text.size().y / 2.0), text, palette.soft);
         }
     });
@@ -147,22 +157,27 @@ mod tests {
 
     #[test]
     fn every_status_has_a_sign_of_its_own() {
-        let signs: std::collections::HashSet<_> = Mark::ALL.iter().map(|mark| mark.sign().map(|icon| icon.codepoint)).collect();
-        assert_eq!(signs.len(), Mark::ALL.len());
+        let signs: std::collections::HashSet<_> = Mark::ALL.iter().filter_map(|mark| mark.sign()).map(|icon| icon.codepoint).collect();
+        let drawn = Mark::ALL.iter().filter(|mark| mark.sign().is_none()).count();
+        assert_eq!((signs.len(), drawn), (Mark::ALL.len() - 2, 2));
         let labels: std::collections::HashSet<_> = Mark::ALL.iter().map(|mark| mark.label()).collect();
         assert_eq!(labels.len(), Mark::ALL.len());
     }
 
     #[test]
-    fn signs_stand_out_from_their_colour() {
+    fn signs_stand_out_from_the_background() {
+        let luminance = |colour: Color32| {
+            let [r, g, b, _] = egui::Rgba::from(colour).to_array();
+            0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05
+        };
         let ctx = egui::Context::default();
         for theme in [egui::Theme::Light, egui::Theme::Dark] {
             ctx.set_theme(theme);
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                for mark in Mark::ALL {
-                    let colour = mark.colour(Palette::of(ui));
-                    let (a, b) = (luminance(colour) + 0.05, luminance(ink_on(colour)) + 0.05);
-                    assert!(a.max(b) / a.min(b) >= 4.5, "{mark:?} in {theme:?}");
+                let palette = Palette::of(ui);
+                for (mark, ground) in Mark::ALL.into_iter().flat_map(|mark| [palette.page, palette.chrome].map(|ground| (mark, ground))) {
+                    let (a, b) = (luminance(mark.ink(theme == egui::Theme::Dark)), luminance(ground));
+                    assert!(a.max(b) / a.min(b) >= 4.5, "{mark:?} in {theme:?}: {}", a.max(b) / a.min(b));
                 }
             });
             output.textures_delta.clear();

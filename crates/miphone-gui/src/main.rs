@@ -1218,7 +1218,7 @@ fn avatar_widget(ui: &mut egui::Ui, size: f32, photo: Option<&pictures::Photo>, 
         let centre = rect.right_bottom() - egui::vec2(size * 0.1, size * 0.1);
         if signs {
             painter.circle_filled(centre, mark::RADIUS + 1.5, ui.visuals().panel_fill);
-            mark.with_sign(ui, centre, mark::RADIUS);
+            mark.draw_sign(ui, centre);
         } else {
             painter.circle_filled(centre, size * 0.2, ui.visuals().panel_fill);
             mark.dot(ui, centre, size * 0.145);
@@ -3328,7 +3328,7 @@ impl App {
         }
         if self.status_signs {
             // A little further left than the dot, so that the name stays above the message.
-            mark.with_sign(ui, egui::pos2(rect.left() + 6.0, rect.center().y), mark::RADIUS);
+            mark.draw_sign(ui, egui::pos2(rect.left() + 6.0, rect.center().y));
         } else {
             mark.dot(ui, egui::pos2(rect.left() + 4.0, rect.center().y), 4.0);
         }

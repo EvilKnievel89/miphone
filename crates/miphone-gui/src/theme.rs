@@ -52,7 +52,7 @@ pub const CALL: Color32 = Color32::from_rgb(16, 185, 129);
 pub const CONFIRM: Color32 = Color32::from_rgb(10, 125, 90);
 pub const REJECT: Color32 = Color32::from_rgb(205, 58, 58);
 
-const fn rgb(hex: u32) -> Color32 {
+pub const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
 

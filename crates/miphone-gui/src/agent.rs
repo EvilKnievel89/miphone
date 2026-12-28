@@ -315,7 +315,7 @@ impl Agent {
         if signs {
             let centre = rect.right_bottom() - egui::Vec2::splat(4.0);
             ui.painter().circle_filled(centre, mark::RADIUS + 1.5, palette.chrome);
-            mark.with_sign(ui, centre, mark::RADIUS);
+            mark.draw_sign(ui, centre);
         }
 
         let mut hover = format!("{} (CX)\n{label}", tr!("Agentenstatus", "Agent status"));
