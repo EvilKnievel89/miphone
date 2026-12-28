@@ -14,6 +14,7 @@ use miphone::store::CxLogin;
 use miphone::{headset, update};
 use miphone::{tr, trf};
 
+use crate::mark;
 use crate::popup::{self, Corner};
 use crate::theme::{self, Palette};
 use crate::{agent, sort_contacts, App, Page, UpdateState};
@@ -423,6 +424,15 @@ impl App {
                 self.persist();
             }
         });
+        ui.add_space(8.0);
+        if ui.checkbox(&mut self.status_signs, tr!("Farbenblind-Modus", "Colour-blind mode")).changed() {
+            self.persist();
+        }
+        ui.label(egui::RichText::new(tr!("Zeigt den Status mit Symbolen statt nur mit Farben.", "Shows the status with signs, not with colours only.")).weak().small());
+        if self.status_signs {
+            ui.add_space(4.0);
+            mark::legend(ui);
+        }
         ui.add_space(16.0);
         self.update_settings(ui);
         ui.add_space(16.0);
@@ -653,6 +663,7 @@ fn device_picker(ui: &mut egui::Ui, label: &str, id: &str, names: &[String], sel
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mark::Mark;
     use crate::{NAV_SIZE, TITLE_BAR_HEIGHT};
     use egui_material_icons::icons::ICON_SETTINGS;
 
@@ -765,6 +776,21 @@ mod tests {
             page.click(section.title());
             assert!(end(&page) < FIRST_SIZE.y - 8.0, "{section:?} ends at {}", end(&page));
         }
+        let mut page = Shown::new("general", high);
+        page.app.status_signs = true;
+        page.draw(vec![]);
+        assert!(end(&page) < FIRST_SIZE.y - 8.0, "with the signs it ends at {}", end(&page));
+    }
+
+    #[test]
+    fn the_signs_for_the_statuses_are_switched_on_and_explained() {
+        let mut page = Shown::new("general", FIRST_SIZE);
+        assert!(!page.app.status_signs && !page.shows(Mark::DoNotDisturb.label()));
+        page.click(tr!("Farbenblind-Modus", "Colour-blind mode"));
+        assert!(page.app.status_signs);
+        assert!(Mark::ALL.iter().all(|mark| page.shows(mark.label())), "{:?}", page.texts);
+        page.click(tr!("Farbenblind-Modus", "Colour-blind mode"));
+        assert!(!page.app.status_signs && !page.shows(Mark::DoNotDisturb.label()));
     }
 
     #[test]

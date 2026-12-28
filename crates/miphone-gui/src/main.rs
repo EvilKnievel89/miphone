@@ -11,6 +11,7 @@ mod available;
 mod cat;
 mod dog;
 mod levels;
+mod mark;
 mod message;
 mod numbers;
 mod pet;
@@ -52,6 +53,7 @@ use miphone::ua::{self, CallId, CallPhase, CallSnapshot, Command, End, Event, Sn
 use miphone::update::{self, Release};
 use miphone::wsp::{self, Indicator, Presence, ServerEvent, Watchlist};
 use miphone::{tr, trf};
+use mark::Mark;
 use pet::Pet;
 use popup::Corner;
 use settings::Section;
@@ -1061,6 +1063,8 @@ struct App {
     headsets: Vec<String>,
     /// Calls are shown on a presence light, through the program driving it.
     busylight_enabled: bool,
+    /// Statuses are shown by signs, not by colours only.
+    status_signs: bool,
     /// The connection to that program while that is on.
     busylight: Option<Busylight>,
     /// The program looks for updates by itself.
@@ -1197,30 +1201,9 @@ fn contact_matches(contact: &Contact, needle: &str) -> bool {
         || (!digits.is_empty() && contact.phones.iter().any(|p| dial_key(&p.number).contains(&digits) || number_key(&p.number).contains(&key)))
 }
 
-/// Colour of a presence dot and whether it blinks.
-fn indicator_dot(palette: &Palette, indicator: Indicator) -> (egui::Color32, bool) {
-    match indicator {
-        Indicator::Available => (palette.available, false),
-        Indicator::Away => (palette.away, false),
-        Indicator::Busy => (palette.busy, false),
-        Indicator::Ringing => (palette.busy, true),
-        Indicator::DoNotDisturb => (palette.do_not_disturb, false),
-        Indicator::Offline | Indicator::Unknown => (palette.offline, false),
-    }
-}
-
-/// The colour a status dot has right now: one that blinks is pale half of the time.
-fn blinking(ui: &egui::Ui, colour: egui::Color32, blink: bool) -> egui::Color32 {
-    if !blink {
-        return colour;
-    }
-    ui.ctx().request_repaint_after(Duration::from_millis(250));
-    if ui.input(|i| i.time).fract() < 0.5 { colour } else { colour.gamma_multiply(0.25) }
-}
-
-/// The picture of a contact or else the initials on a small card and, if given, a status dot
-/// (colour, blinking) in its corner.
-fn avatar_widget(ui: &mut egui::Ui, size: f32, photo: Option<&pictures::Photo>, text: &str, dot: Option<(egui::Color32, bool)>) -> egui::Response {
+/// The picture of a contact or else the initials on a small card and, if given, the mark of
+/// the status in its corner, with a sign if `signs` is set.
+fn avatar_widget(ui: &mut egui::Ui, size: f32, photo: Option<&pictures::Photo>, text: &str, mark: Option<Mark>, signs: bool) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
     let palette = Palette::of(ui);
     let painter = ui.painter();
@@ -1230,11 +1213,16 @@ fn avatar_widget(ui: &mut egui::Ui, size: f32, photo: Option<&pictures::Photo>, 
         painter.rect_filled(rect, theme::RADIUS, palette.accent_tint);
         painter.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(size * 0.38), palette.accent);
     }
-    if let Some((colour, blink)) = dot {
-        // A ring in the background colour separates the dot from the avatar.
+    if let Some(mark) = mark {
+        // A ring in the background colour separates the mark from the avatar.
         let centre = rect.right_bottom() - egui::vec2(size * 0.1, size * 0.1);
-        painter.circle_filled(centre, size * 0.2, ui.visuals().panel_fill);
-        painter.circle_filled(centre, size * 0.145, blinking(ui, colour, blink));
+        if signs {
+            painter.circle_filled(centre, mark::RADIUS + 1.5, ui.visuals().panel_fill);
+            mark.with_sign(ui, centre, mark::RADIUS);
+        } else {
+            painter.circle_filled(centre, size * 0.2, ui.visuals().panel_fill);
+            mark.dot(ui, centre, size * 0.145);
+        }
     }
     response
 }
@@ -1366,13 +1354,15 @@ impl App {
         app.headsets = headset::describe();
         // `--demo[=dial|recent|cat|dog|bark|call|consult|dialing|incoming|queue|history|settings|ringing|audio|connection|general|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
-        // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
+        // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner,
+        // `--signs=on` the statuses with signs.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
             Some(demo) => {
                 app.enter_demo(demo.trim_start_matches('='));
                 app.theme = theme_from_name(&argument_in(std::env::args().skip(1), "--theme").unwrap_or_default());
                 cc.egui_ctx.set_theme(app.theme);
                 app.popup_corner = popup::from_setting(argument_in(std::env::args().skip(1), "--popup").as_deref());
+                app.status_signs = argument_in(std::env::args().skip(1), "--signs").as_deref() == Some("on");
             }
             None => {
                 app.restore(&cc.egui_ctx);
@@ -1492,6 +1482,7 @@ impl App {
             headset: None,
             headsets: Vec::new(),
             busylight_enabled: false,
+            status_signs: false,
             busylight: None,
             update_check: true,
             skipped_update: None,
@@ -1569,6 +1560,7 @@ impl App {
         self.popup_corner = popup::from_setting(settings.call_popup.as_deref());
         self.headset_enabled = settings.headset.unwrap_or(false);
         self.busylight_enabled = settings.busylight.unwrap_or(false);
+        self.status_signs = settings.status_signs;
         self.update_check = settings.update_check.unwrap_or(true);
         self.skipped_update = settings.skipped_update;
         self.address_books = settings.address_books;
@@ -2027,6 +2019,7 @@ impl App {
         self.popup_preview = None;
         self.headset_enabled = false;
         self.busylight_enabled = false;
+        self.status_signs = false;
         self.update_check = true;
         self.skipped_update = None;
         self.ring_outputs.clear();
@@ -2101,6 +2094,7 @@ impl App {
             call_popup: Some(popup::to_setting(self.popup_corner).to_string()),
             headset: Some(self.headset_enabled),
             busylight: Some(self.busylight_enabled),
+            status_signs: self.status_signs,
             update_check: Some(self.update_check),
             skipped_update: self.skipped_update.clone(),
             address_books: self.address_books.clone(),
@@ -3276,32 +3270,28 @@ impl App {
         self.history.push(entry);
     }
 
-    /// Colour of the status dot, a note about the phone state and whether the dot blinks.
-    /// Like in the MiCollab client the phone state wins over the chosen status: busy while
-    /// in a call, blinking while it rings.
-    fn status(&self, palette: &Palette) -> (egui::Color32, &'static str, bool) {
-        let Palette { offline: grey, available: green, away: yellow, busy: red, do_not_disturb: dnd, .. } = *palette;
+    /// The mark for the status and a note about the phone state. Like in the MiCollab client
+    /// the phone state wins over the chosen status: busy while in a call, blinking while it
+    /// rings.
+    fn status(&self) -> (Mark, &'static str) {
         match (&self.state.call, self.state.registered) {
             (Some(call), _) => match call.phase {
-                CallPhase::Incoming => (red, tr!("Eingehender Anruf", "Incoming call"), true),
-                CallPhase::Dialing => (red, tr!("Ruft an", "Calling"), true),
-                CallPhase::Active => (red, tr!("Im Gespräch", "In a call"), false),
-                CallPhase::Held => (red, tr!("Gehalten", "On hold"), false),
+                CallPhase::Incoming => (Mark::Ringing, tr!("Eingehender Anruf", "Incoming call")),
+                CallPhase::Dialing => (Mark::Ringing, tr!("Ruft an", "Calling")),
+                CallPhase::Active => (Mark::Busy, tr!("Im Gespräch", "In a call")),
+                CallPhase::Held => (Mark::Busy, tr!("Gehalten", "On hold")),
             },
-            (None, false) => (grey, tr!("Telefon nicht verbunden", "Phone not connected"), false),
+            (None, false) => (Mark::Offline, tr!("Telefon nicht verbunden", "Phone not connected")),
             // The server's view of our presence decides, as in the MiCollab client.
             (None, true) => match (self.presence.as_ref().map(Presence::indicator), &self.current_status) {
-                (Some(Indicator::Available), _) => (green, "", false),
-                (Some(Indicator::Away), _) => (yellow, "", false),
-                (Some(Indicator::Busy), _) => (red, "", false),
-                (Some(Indicator::Ringing), _) => (red, "", true),
-                (Some(Indicator::DoNotDisturb), _) => (dnd, tr!("Nicht stören", "Do not disturb"), false),
-                (Some(Indicator::Offline), _) => (grey, "Offline", false),
-                (Some(Indicator::Unknown), _) => (grey, "", false),
+                (Some(indicator), _) => {
+                    let mark = Mark::of(indicator);
+                    (mark, if matches!(mark, Mark::DoNotDisturb | Mark::Offline) { mark.label() } else { "" })
+                }
                 // No presence from the server yet: estimate from the chosen status.
-                (None, Some(s)) if !s.available_for_calls => (red, "", false),
-                (None, Some(s)) if s.im_status.eq_ignore_ascii_case("away") => (yellow, "", false),
-                (None, _) => (green, "", false),
+                (None, Some(s)) if !s.available_for_calls => (Mark::Busy, ""),
+                (None, Some(s)) if s.im_status.eq_ignore_ascii_case("away") => (Mark::Away, ""),
+                (None, _) => (Mark::Available, ""),
             },
         }
     }
@@ -3327,7 +3317,7 @@ impl App {
     /// a note if they are managed in Teams.
     fn own_status(&mut self, ui: &mut egui::Ui, width: f32) {
         let palette = Palette::of(ui);
-        let (colour, note, blink) = self.status(palette);
+        let (mark, note) = self.status();
         let name = if self.user_name.is_empty() { self.login.user.clone() } else { self.user_name.clone() };
         let (dot, arrow) = (18.0, 20.0);
         let text = egui::WidgetText::from(theme::bold(&name).size(13.0)).into_galley(ui, Some(egui::TextWrapMode::Truncate), width - dot - arrow, egui::TextStyle::Body);
@@ -3336,7 +3326,12 @@ impl App {
         if response.hovered() || response.has_focus() {
             ui.painter().rect_filled(rect.expand2(egui::vec2(6.0, 0.0)), theme::RADIUS, palette.surface_hovered);
         }
-        ui.painter().circle_filled(egui::pos2(rect.left() + 4.0, rect.center().y), 4.0, blinking(ui, colour, blink));
+        if self.status_signs {
+            // A little further left than the dot, so that the name stays above the message.
+            mark.with_sign(ui, egui::pos2(rect.left() + 6.0, rect.center().y), mark::RADIUS);
+        } else {
+            mark.dot(ui, egui::pos2(rect.left() + 4.0, rect.center().y), 4.0);
+        }
         let place = egui::pos2(rect.left() + dot, rect.center().y - text.size().y / 2.0);
         ui.painter().galley(place, text, palette.strong);
         theme::icon_at(ui, egui::pos2(rect.right() - 8.0, rect.center().y), ICON_KEYBOARD_ARROW_DOWN, 14.0, palette.muted);
@@ -3614,7 +3609,7 @@ impl App {
                 ui.label(egui::RichText::new(number).monospace().size(12.0).color(palette.soft)).on_hover_text(tr!("Nebenstelle", "Extension"));
                 if self.agent.active() {
                     ui.add_space(4.0);
-                    self.agent.button(ui);
+                    self.agent.button(ui, self.status_signs);
                     ui.add_space(4.0);
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -3635,7 +3630,7 @@ impl App {
             Page::Phone => self.phone_page(ui),
             Page::Contacts => self.contacts_page(ui),
             Page::History => self.history_page(ui),
-            Page::Team => team::page(ui, &self.agent, self.last_name_first),
+            Page::Team => team::page(ui, &self.agent, self.last_name_first, self.status_signs),
             Page::Settings => self.settings_page(ui),
         });
         let ctx = ui.ctx().clone();
@@ -4318,7 +4313,7 @@ impl App {
                     // Only for rows in sight, so that not the pictures of everybody are loaded.
                     let row = egui::Rect::from_min_size(ui.cursor().min, egui::Vec2::splat(30.0));
                     let photo = if ui.is_rect_visible(row) { self.pictures.of(contact) } else { None };
-                    let avatar = avatar_widget(ui, 30.0, photo.as_ref(), &initials(&contact.name()), presence.map(|p| indicator_dot(Palette::of(ui), p.indicator())));
+                    let avatar = avatar_widget(ui, 30.0, photo.as_ref(), &initials(&contact.name()), presence.map(|p| Mark::of(p.indicator())), self.status_signs);
                     if contact.id.starts_with(carddav::ID_PREFIX) {
                         external_badge(ui, avatar.rect);
                         avatar.on_hover_text(tr!("Aus einem externen Adressbuch", "From an external address book"));

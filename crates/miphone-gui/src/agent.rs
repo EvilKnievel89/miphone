@@ -13,6 +13,7 @@ use miphone::store::CxLogin;
 use miphone::{tr, trf};
 use tokio::sync::mpsc;
 
+use crate::mark::{self, Mark};
 use crate::theme::{self, Palette};
 
 /// How often the state is read anew, in case a change pushed by the server got lost.
@@ -155,16 +156,16 @@ pub fn wrapping_up(state: &AgentState) -> bool {
     state.mode == Mode::Busy && state.reason.as_deref().is_some_and(|r| r.eq_ignore_ascii_case("WorkTimer"))
 }
 
-/// The colour for a state and its name.
-pub fn look(palette: &Palette, state: &AgentState) -> (egui::Color32, &'static str) {
+/// The mark for a state and its name.
+fn look(state: &AgentState) -> (Mark, &'static str) {
     match state.mode {
-        Mode::Available => (palette.available, tr!("Verfügbar", "Available")),
-        Mode::Pause => (palette.away, "Pause"),
-        Mode::DoNotDisturb => (palette.do_not_disturb, tr!("Nicht stören", "Do not disturb")),
-        Mode::Offline => (palette.offline, "Offline"),
-        Mode::Busy if wrapping_up(state) => (palette.busy, tr!("Nachbearbeitung", "Wrap-up")),
-        Mode::Busy => (palette.busy, tr!("Im Gespräch", "In a call")),
-        Mode::Unknown => (palette.offline, tr!("Unbekannt", "Unknown")),
+        Mode::Available => (Mark::Available, tr!("Verfügbar", "Available")),
+        Mode::Pause => (Mark::Pause, "Pause"),
+        Mode::DoNotDisturb => (Mark::DoNotDisturb, tr!("Nicht stören", "Do not disturb")),
+        Mode::Offline => (Mark::Offline, "Offline"),
+        Mode::Busy if wrapping_up(state) => (Mark::WrapUp, tr!("Nachbearbeitung", "Wrap-up")),
+        Mode::Busy => (Mark::Busy, tr!("Im Gespräch", "In a call")),
+        Mode::Unknown => (Mark::Unknown, tr!("Unbekannt", "Unknown")),
     }
 }
 
@@ -285,32 +286,37 @@ impl Agent {
         self.state = Some(shown);
     }
 
-    /// The colour of the dot and the word for the state.
-    fn look(&self, palette: &Palette) -> (egui::Color32, String) {
+    /// The mark and the word for the state.
+    fn look(&self) -> (Mark, String) {
         let Some(state) = &self.state else {
             let text = if self.problem.is_some() { "CX" } else { "CX …" };
-            return (palette.offline, text.to_string());
+            return (Mark::Unknown, text.to_string());
         };
-        let (colour, kind) = look(palette, state);
+        let (mark, kind) = look(state);
         let text = match state.mode {
             Mode::Pause => state.reason.clone().unwrap_or_else(|| kind.to_string()),
             _ => kind.to_string(),
         };
-        (colour, text)
+        (mark, text)
     }
 
     /// The button with the state: an agent with a headset in the colour of the state, in a
     /// thin square frame. The state itself is said when the mouse rests on it. A click opens
-    /// the list of states to choose from.
-    pub fn button(&mut self, ui: &mut egui::Ui) {
+    /// the list of states to choose from. With `signs` the mark of the state is in the corner.
+    pub fn button(&mut self, ui: &mut egui::Ui, signs: bool) {
         let palette = Palette::of(ui);
-        let (colour, label) = self.look(palette);
+        let (mark, label) = self.look();
         let (rect, response) = ui.allocate_exact_size(egui::vec2(BUTTON, BUTTON), egui::Sense::click());
         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{}: {label}", tr!("Agentenstatus", "Agent status"))));
         // No background; the frame grows darker under the mouse instead.
         let frame = if response.hovered() || response.has_focus() { palette.soft } else { palette.control };
         ui.painter().rect_stroke(rect, theme::RADIUS, egui::Stroke::new(1.0, frame), egui::StrokeKind::Inside);
-        theme::icon_at(ui, rect.center(), ICON_SUPPORT_AGENT, 20.0, colour);
+        theme::icon_at(ui, rect.center(), ICON_SUPPORT_AGENT, 20.0, mark.colour(palette));
+        if signs {
+            let centre = rect.right_bottom() - egui::Vec2::splat(4.0);
+            ui.painter().circle_filled(centre, mark::RADIUS + 1.5, palette.chrome);
+            mark.with_sign(ui, centre, mark::RADIUS);
+        }
 
         let mut hover = format!("{} (CX)\n{label}", tr!("Agentenstatus", "Agent status"));
         if let Some(problem) = &self.problem {
@@ -493,7 +499,7 @@ mod tests {
     /// Draws the button with its menu and returns the texts shown and where they are.
     fn draw(ctx: &egui::Context, agent: &mut Agent, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
         let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 400.0))), events, ..Default::default() };
-        let mut output = ctx.run_ui(input, |ui| agent.button(ui));
+        let mut output = ctx.run_ui(input, |ui| agent.button(ui, true));
         output.textures_delta.clear();
         let text = |clipped: &egui::epaint::ClippedShape| if let egui::Shape::Text(text) = &clipped.shape { Some((text.galley.text().to_string(), text.visual_bounding_rect().center())) } else { None };
         output.shapes.iter().filter_map(text).collect()

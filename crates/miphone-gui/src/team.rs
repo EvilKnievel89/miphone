@@ -8,6 +8,7 @@ use miphone::cx::{AgentState, Member, Mode};
 use miphone::{tr, trf};
 
 use crate::agent::{self, Agent};
+use crate::mark::{self, Mark};
 use crate::theme::{self, Palette};
 
 /// The sections of the page, in the order they are shown.
@@ -46,13 +47,14 @@ impl Section {
         }
     }
 
-    fn colour(self, palette: &Palette) -> egui::Color32 {
+    fn mark(self) -> Mark {
         match self {
-            Section::Available => palette.available,
-            Section::InCall | Section::WrapUp => palette.busy,
-            Section::Pause => palette.away,
-            Section::DoNotDisturb => palette.do_not_disturb,
-            Section::Offline => palette.offline,
+            Section::Available => Mark::Available,
+            Section::InCall => Mark::Busy,
+            Section::WrapUp => Mark::WrapUp,
+            Section::Pause => Mark::Pause,
+            Section::DoNotDisturb => Mark::DoNotDisturb,
+            Section::Offline => Mark::Offline,
         }
     }
 }
@@ -94,8 +96,8 @@ fn members_of(members: &[Member], section: Section, last_name_first: bool) -> Ve
     list
 }
 
-/// The page.
-pub fn page(ui: &mut egui::Ui, agent: &Agent, last_name_first: bool) {
+/// The page. With `signs` the sections are marked by signs, not by colours only.
+pub fn page(ui: &mut egui::Ui, agent: &Agent, last_name_first: bool, signs: bool) {
     let palette = Palette::of(ui);
     ui.heading("Team");
     let Some(team) = &agent.team else {
@@ -130,8 +132,13 @@ pub fn page(ui: &mut egui::Ui, agent: &Agent, last_name_first: bool) {
                 continue;
             }
             ui.horizontal(|ui| {
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 16.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 4.0, section.colour(palette));
+                let width = if signs { 2.0 * mark::RADIUS } else { 10.0 };
+                let (place, _) = ui.allocate_exact_size(egui::vec2(width, 16.0), egui::Sense::hover());
+                if signs {
+                    section.mark().with_sign(ui, place.center(), mark::RADIUS);
+                } else {
+                    section.mark().dot(ui, place.center(), 4.0);
+                }
                 ui.label(theme::bold(section.title()));
                 ui.label(egui::RichText::new(members.len().to_string()).color(palette.muted));
             });

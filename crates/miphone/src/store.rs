@@ -74,6 +74,8 @@ pub struct Settings {
     /// Calls are shown on a presence light through the program driving it; `None` is the
     /// program's default (off).
     pub busylight: Option<bool>,
+    /// Statuses are shown by signs, for those who cannot tell the colours apart.
+    pub status_signs: bool,
     /// The program looks for updates by itself; `None` is the program's default (on).
     pub update_check: Option<bool>,
     /// The version of an update the user does not want to be asked about again.
@@ -525,6 +527,7 @@ mod tests {
             call_popup: Some("top-left".into()),
             headset: Some(true),
             busylight: Some(true),
+            status_signs: true,
             update_check: Some(false),
             skipped_update: Some("1.2.3".into()),
             address_books: vec![AddressBook { id: "b1".into(), kind: AddressBook::CARDDAV.into(), name: "Kunden".into(), url: "https://dav.example.org/".into(), user: "bob".into(), password: "Hunter2!".into() }],
