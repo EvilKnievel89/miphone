@@ -35,7 +35,7 @@ use eframe::egui_wgpu::WgpuSetup;
 use eframe::wgpu::Backends;
 use egui_material_icons::icons::{
     ICON_ADD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_END, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_DELETE, ICON_EDIT, ICON_HISTORY,
-    ICON_FILTER_ALT, ICON_GROUPS, ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS, ICON_SWAP_CALLS,
+    ICON_FILTER_ALT, ICON_GROUPS, ICON_PHONE_FORWARDED, ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS, ICON_SWAP_CALLS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::carddav;
@@ -736,12 +736,15 @@ struct Tracked {
     incoming: bool,
     started: chrono::DateTime<chrono::Local>,
     connected: Option<Instant>,
+    /// Somebody else was connected with this one while it still rang there.
+    forwarded: bool,
 }
 
 struct HistoryEntry {
     peer: String,
     incoming: bool,
     answered: bool,
+    forwarded: bool,
     started: chrono::DateTime<chrono::Local>,
     duration: Option<Duration>,
 }
@@ -962,6 +965,8 @@ struct App {
     call_requests: Option<mpsc::Sender<cti::Request>>,
     /// When the server was asked for something it has not answered yet.
     call_asked: Option<Instant>,
+    /// The user asked for the two partners to be connected.
+    handing_over: bool,
     state: Snapshot,
     status_line: String,
     /// The status line last written to the console of the debug build.
@@ -1258,7 +1263,7 @@ fn theme_from_name(name: &str) -> egui::ThemePreference {
 impl HistoryEntry {
     fn from_record(r: CallRecord) -> HistoryEntry {
         let started = chrono::DateTime::from_timestamp(r.started, 0).unwrap_or_default().with_timezone(&chrono::Local);
-        HistoryEntry { peer: r.peer, incoming: r.incoming, answered: r.answered, started, duration: r.duration_secs.map(Duration::from_secs) }
+        HistoryEntry { peer: r.peer, incoming: r.incoming, answered: r.answered, forwarded: r.forwarded, started, duration: r.duration_secs.map(Duration::from_secs) }
     }
 
     fn to_record(&self) -> CallRecord {
@@ -1266,6 +1271,7 @@ impl HistoryEntry {
             peer: self.peer.clone(),
             incoming: self.incoming,
             answered: self.answered,
+            forwarded: self.forwarded,
             started: self.started.timestamp(),
             duration_secs: self.duration.map(|d| d.as_secs()),
         }
@@ -1277,6 +1283,7 @@ impl HistoryEntry {
             (true, true) => (ICON_CALL_RECEIVED, tr!("Eingehend", "Incoming"), ui.visuals().text_color()),
             (true, false) => (ICON_CALL_MISSED, tr!("Verpasst", "Missed"), ui.visuals().error_fg_color),
             (false, true) => (ICON_CALL_MADE, tr!("Ausgehend", "Outgoing"), ui.visuals().text_color()),
+            (false, false) if self.forwarded => (ICON_PHONE_FORWARDED, tr!("Weitergeleitet", "Forwarded"), ui.visuals().text_color()),
             (false, false) => (ICON_CALL_MADE, tr!("Nicht erreicht", "Not reached"), ui.visuals().weak_text_color()),
         }
     }
@@ -1423,6 +1430,7 @@ impl App {
             consulted: None,
             call_requests: None,
             call_asked: None,
+            handing_over: false,
             numbers_window: false,
             numbers_page: Default::default(),
             state: Snapshot::default(),
@@ -2120,6 +2128,7 @@ impl App {
             peer: peer.into(),
             incoming,
             answered,
+            forwarded: false,
             started: now - chrono::Duration::minutes(minutes),
             duration: answered.then(|| Duration::from_secs(secs)),
         };
@@ -2184,7 +2193,7 @@ impl App {
             }
             "call" => {
                 self.state.call = Some(CallSnapshot { levels: Some(levels::sample()), ..call(CallPhase::Active) });
-                self.tracked = vec![Tracked { id: 1, peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()) }];
+                self.tracked = vec![Tracked { id: 1, peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()), forwarded: false }];
             }
             "consult" => {
                 self.enter_demo("call");
@@ -2203,7 +2212,7 @@ impl App {
             }
             "dialing" => {
                 self.state.call = Some(CallSnapshot { incoming: false, codec: None, ..call(CallPhase::Dialing) });
-                self.tracked = vec![Tracked { id: 1, peer: "Erika Muster (1001)".into(), incoming: false, started: now, connected: None }];
+                self.tracked = vec![Tracked { id: 1, peer: "Erika Muster (1001)".into(), incoming: false, started: now, connected: None, forwarded: false }];
             }
             "incoming" => self.state.call = Some(CallSnapshot { codec: None, ..call(CallPhase::Incoming) }),
             "queue" => self.state.call = Some(CallSnapshot { queue: Some("Kundendienst".into()), codec: None, ..call(CallPhase::Incoming) }),
@@ -3083,6 +3092,7 @@ impl App {
                 Backend::CallControl(done) => {
                     self.call_asked = None;
                     if let Err(e) = done {
+                        self.handing_over = false;
                         self.status_line = trf!("Telefonanlage: {e}", "PBX: {e}");
                     }
                 }
@@ -3141,6 +3151,7 @@ impl App {
                 incoming: call.incoming,
                 started: chrono::Local::now(),
                 connected: connected.then(Instant::now),
+                forwarded: false,
             });
             if call.phase == CallPhase::Incoming {
                 // Make sure a ringing call is noticed. With the popup the window stays where
@@ -3161,8 +3172,11 @@ impl App {
         if self.state.call.is_some() && new.call.is_none() {
             self.lines.clear();
             self.call_asked = None;
+            // The end of the call may be here before the word of the server that it was
+            // handed over.
+            let forwarded = std::mem::take(&mut self.handing_over);
             if let Some(t) = self.consulted.take() {
-                self.add_to_history(t);
+                self.add_to_history(Tracked { forwarded, ..t });
             }
         }
         self.state = new;
@@ -3190,13 +3204,14 @@ impl App {
         }
         match self.lines.consultation() {
             Some((_, second)) => {
-                let new = || Tracked { id: 0, peer: String::new(), incoming: false, started: chrono::Local::now(), connected: None };
+                let new = || Tracked { id: 0, peer: String::new(), incoming: false, started: chrono::Local::now(), connected: None, forwarded: false };
                 let t = self.consulted.get_or_insert_with(new);
                 (t.peer, t.connected) = (second.peer(), second.connected);
             }
             None => {
+                self.handing_over = false;
                 if let Some(t) = self.consulted.take() {
-                    self.add_to_history(t);
+                    self.add_to_history(Tracked { forwarded: change == Some(cti::Change::Transferred), ..t });
                 }
             }
         }
@@ -3249,6 +3264,7 @@ impl App {
             peer: t.peer,
             incoming: t.incoming,
             answered: t.connected.is_some(),
+            forwarded: t.forwarded && t.connected.is_none(),
             started: t.started,
             duration: t.connected.map(|c| c.elapsed()),
         };
@@ -4072,6 +4088,7 @@ impl App {
                 ui.add_space(KEY_GAP);
                 let button = egui::Button::new(tr!("Beide verbinden", "Connect them")).min_size(egui::vec2(width, 28.0));
                 if ui.add_enabled(free && transfer.is_some(), button).on_hover_text(trf!("Verbindet {waits} mit {name}", "Connects {waits} with {name}")).clicked() {
+                    self.handing_over = true;
                     self.ask(transfer);
                 }
             });
@@ -4883,7 +4900,7 @@ struct DayStats {
     talked: Duration,
     /// Incoming calls that were not taken.
     missed: usize,
-    /// Outgoing calls that nobody took.
+    /// Outgoing calls that nobody took, without those handed over while they rang.
     unreached: usize,
     /// How many different numbers the user talked with.
     people: usize,
@@ -4901,6 +4918,7 @@ impl DayStats {
                     talked_with.insert(number_key(&number_of(&entry.peer)));
                 }
                 (false, true) => stats.missed += 1,
+                (false, false) if entry.forwarded => {}
                 (false, false) => stats.unreached += 1,
             }
         }
@@ -5154,7 +5172,7 @@ mod tests {
 
     #[test]
     fn history_entries_survive_storage() {
-        let record = CallRecord { peer: "Erika Muster (1001)".into(), incoming: true, answered: true, started: 1_800_000_000, duration_secs: Some(75) };
+        let record = CallRecord { peer: "Erika Muster (1001)".into(), incoming: true, answered: true, forwarded: false, started: 1_800_000_000, duration_secs: Some(75) };
         let entry = HistoryEntry::from_record(record.clone());
         assert_eq!(entry.duration, Some(Duration::from_secs(75)));
         assert_eq!(entry.to_record(), record);
@@ -5839,6 +5857,39 @@ mod tests {
     }
 
     #[test]
+    fn a_call_handed_over_while_it_rings_counts_as_forwarded() {
+        // The server tells it before the call ends, or too late.
+        for told in [true, false] {
+            let (mut page, mut requests) = agent_page("call");
+            page.app.on_call_event(&call_event("CallEstablishedEvent", "Answered", "A1", "", 2099200, "1001"));
+            page.app.on_call_event(&call_event("CallOriginatedEvent", "ConsCallInvoked", "A2", "A1", 2560000, "1001"));
+            page.app.on_call_event(&call_event("CallDeliveredEvent", "Delivered", "A2", "A1", 421920, "1002"));
+            page.draw(0.1, vec![]);
+            page.click("Beide verbinden");
+            assert_eq!(asked_for(&mut requests), Some(("A2".into(), "TransferCall".into())));
+            let events = ["A1", "A2"].map(|call| call_event("CallTransferredEvent", "TransferInvoked", call, "A1", 0, "1002"));
+            if told {
+                events.iter().for_each(|e| page.app.on_call_event(e));
+            }
+            page.app.on_state(Snapshot { registered: true, ..Snapshot::default() }, &page.ctx);
+            if !told {
+                events.iter().for_each(|e| page.app.on_call_event(e));
+            }
+            let mut written: Vec<_> = page.app.history.iter().map(|e| (number_of(&e.peer), e.answered, e.forwarded)).collect();
+            written.sort();
+            assert_eq!(written, [("1001".to_string(), true, false), ("1002".to_string(), false, true)], "told: {told}");
+            assert_eq!(DayStats::of(&page.app.history, chrono::Local::now().date_naive()).unreached, 0);
+            assert!(!page.app.handing_over);
+        }
+        // Given up while it rings, nobody was reached.
+        let (mut page, _requests) = agent_page("call");
+        page.app.on_call_event(&call_event("CallEstablishedEvent", "Answered", "A1", "", 2099200, "1001"));
+        page.app.on_call_event(&call_event("CallOriginatedEvent", "ConsCallInvoked", "A2", "A1", 2560000, "1001"));
+        page.app.on_call_event(&call_event("CallRetrievedEvent", "RetrieveInvoked", "A1", "A2", 2099200, "1001"));
+        assert!(page.app.history.iter().all(|e| !e.answered && !e.forwarded) && page.app.history.len() == 1);
+    }
+
+    #[test]
     fn an_agent_keeps_the_partner_who_is_left() {
         let (mut page, _requests) = agent_page("consult");
         page.app.on_call_event(&call_event("CallClearedEvent", "Cleared", "A1", "", 0, "1001"));
@@ -6226,7 +6277,7 @@ mod tests {
     fn sums_up_the_calls_of_a_day() {
         use chrono::TimeZone;
         let at = |day, hour| chrono::Local.with_ymd_and_hms(2026, 11, day, hour, 0, 0).unwrap();
-        let entry = |peer: &str, incoming, answered, started, secs| HistoryEntry { peer: peer.into(), incoming, answered, started, duration: answered.then(|| Duration::from_secs(secs)) };
+        let entry = |peer: &str, incoming, answered, started, secs| HistoryEntry { peer: peer.into(), incoming, answered, forwarded: false, started, duration: answered.then(|| Duration::from_secs(secs)) };
         let history = vec![
             entry("Erika Muster (1001)", true, true, at(28, 9), 3000),
             entry("1002", true, false, at(28, 23), 0),

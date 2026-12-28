@@ -154,6 +154,9 @@ pub struct CallRecord {
     pub peer: String,
     pub incoming: bool,
     pub answered: bool,
+    /// Handed over to this number while it still rang there.
+    #[serde(default)]
+    pub forwarded: bool,
     /// Start of the call, seconds since the Unix epoch.
     pub started: i64,
     pub duration_secs: Option<u64>,
@@ -577,7 +580,7 @@ mod tests {
         let dir = parent.path().join("miphone");
         let store = Store::open_in(&dir).unwrap();
         store.save_settings(&Settings { server: "s".into(), ..Settings::default() }).unwrap();
-        store.add_call(&CallRecord { peer: "1".into(), incoming: true, answered: false, started: 1, duration_secs: None }).unwrap();
+        store.add_call(&CallRecord { peer: "1".into(), incoming: true, answered: false, forwarded: false, started: 1, duration_secs: None }).unwrap();
         std::fs::write(dir.join("something-else.txt"), "x").unwrap();
         store.reset().unwrap();
         assert!(!dir.exists(), "the folder itself is gone");
@@ -669,7 +672,9 @@ mod tests {
     fn history_is_stored_encrypted_in_sqlite() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in(dir.path()).unwrap();
-        let call = |peer: &str, started| CallRecord { peer: peer.into(), incoming: true, answered: true, started, duration_secs: Some(42) };
+        // One from before there was a note about calls handed over.
+        assert!(serde_json::from_str(r#"{"peer":"1","incoming":false,"answered":false,"started":1,"duration_secs":null}"#).is_ok_and(|old: CallRecord| !old.forwarded));
+        let call = |peer: &str, started| CallRecord { peer: peer.into(), incoming: true, answered: true, forwarded: false, started, duration_secs: Some(42) };
         for i in 0..5 {
             store.add_call(&call(&format!("Erika Muster (100{i})"), 1_800_000_000 + i)).unwrap();
         }
