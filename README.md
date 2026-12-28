@@ -31,6 +31,8 @@ The window on a German system, in the dark mode:
   phone system, as the profile says. If the profile leaves the choice to the user, it can be
   changed in the settings without signing in again.
 - **Calls**: outgoing and incoming audio calls, hold and resume, blind transfer, mute, DTMF.
+  Contact center agents can also consult somebody while the caller waits, swap between the two
+  and connect them.
   Two bars show live how loud the other side and the own microphone are, with a mark at the
   loudest moment of the call.
 - **Audio**: G.722 (wideband), G.711 A-law and µ-law, offered in this order; Opus (wideband) on request. Like the Mitel client, miphone takes the codecs the MiCollab profile prefers (`sip_use_basic_codecs`), unless they are chosen in the settings or with `sip.codecs`. Selectable microphone and speaker.
@@ -107,8 +109,8 @@ The window on a German system, in the dark mode:
   readable for the user only, and the settings say so. The password is stored only if
   "stay signed in" is ticked.
 
-Not implemented: attended transfer, conference and a second call, echo cancellation,
-video, chat, voicemail, SRTP, CloudLink and OIDC sign-in.
+Not implemented: consultation calls for users who are not contact center agents, conference,
+echo cancellation, video, chat, voicemail, SRTP, CloudLink and OIDC sign-in.
 
 ## Building
 

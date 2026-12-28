@@ -119,6 +119,9 @@ pub enum Command {
     /// What the MiCollab server tells about a ringing call; `own_phone` if it is about this
     /// phone and not another one of the user.
     Notice { notice: CallNotice, own_phone: bool },
+    /// Who the current call is with now, if the telephone system connected it with somebody
+    /// else and SIP does not tell.
+    Partner(String),
     /// Signs off at the telephone system, to connect again later.
     Disconnect,
     /// Ends a disconnection. For whoever runs the user agent; while it runs, it does nothing.
@@ -1654,6 +1657,13 @@ impl<S: AsyncRead + AsyncWrite> Ua<'_, S> {
                 self.on_notice(notice, own_phone);
                 Ok(())
             }
+            Command::Partner(peer) => {
+                let current = self.current().map(|c| c.id);
+                if let Some(call) = self.calls.iter_mut().find(|c| Some(c.id) == current) {
+                    call.peer = peer;
+                }
+                Ok(())
+            }
             Command::Connect | Command::Disconnect | Command::Quit => Ok(()),
         }
     }
@@ -1891,7 +1901,7 @@ fn number_in(peer: &str) -> &str {
 }
 
 /// Characters of a number that can be dialled.
-fn dialable(number: &str) -> String {
+pub fn dialable(number: &str) -> String {
     number.chars().filter(|c| c.is_ascii_digit() || "+*#".contains(*c)).collect()
 }
 
@@ -2902,6 +2912,10 @@ a=rtpmap:8 PCMA/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n";
         assert_eq!((resume.call_id(), direction_of(&resume)), ("call-x", Direction::SendRecv));
         accept_reinvite(&mut server, &resume, "sendrecv", None).await;
         shown(&mut events, Some(("2000", Active)), None).await;
+
+        // The telephone system may give the call another partner.
+        tx.send(Command::Partner("Dave (2002)".into())).await.unwrap();
+        shown(&mut events, Some(("2002", Active)), None).await;
 
         // A second call needs the first to be on hold.
         tx.send(Command::Call("3000".into())).await.unwrap();

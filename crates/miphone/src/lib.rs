@@ -4,6 +4,7 @@
 pub mod busylight;
 pub mod carddav;
 pub mod config;
+pub mod cti;
 pub mod cx;
 pub mod dns;
 pub mod headset;

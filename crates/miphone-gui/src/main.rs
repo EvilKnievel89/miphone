@@ -34,11 +34,12 @@ use eframe::egui_wgpu::WgpuSetup;
 use eframe::wgpu::Backends;
 use egui_material_icons::icons::{
     ICON_ADD, ICON_BACKSPACE, ICON_CALL, ICON_CALL_END, ICON_CALL_MADE, ICON_CALL_MISSED, ICON_CALL_RECEIVED, ICON_DELETE, ICON_EDIT, ICON_HISTORY,
-    ICON_FILTER_ALT, ICON_GROUPS, ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS,
+    ICON_FILTER_ALT, ICON_GROUPS, ICON_KEYBOARD_ARROW_DOWN, ICON_LOGOUT, ICON_MIC, ICON_MIC_OFF, ICON_PAUSE, ICON_PEOPLE, ICON_PERSON_ADD, ICON_PLAY_ARROW, ICON_PUBLIC, ICON_REFRESH, ICON_SETTINGS, ICON_SWAP_CALLS,
 };
 use egui_material_icons::{icon_text, MaterialIcon};
 use miphone::carddav;
 use miphone::config::{MicollabConfig, SipConfig};
+use miphone::cti;
 use miphone::lang;
 use miphone::busylight::{Busylight, Light};
 use miphone::headset::{self, Button, CallLights, Headset};
@@ -221,7 +222,8 @@ enum Backend {
     ChooseNumber(Vec<provision::Choice>),
     /// `can_switch`: the profile has a second SIP account the user may change over to.
     /// `codecs` is the codec list the profile gives for the account, if it gives one.
-    LoggedIn { number: Option<String>, teleworker: bool, can_switch: bool, codecs: Option<Vec<String>> },
+    /// `acd`: the user is an agent of the contact center, whose phone has a single line.
+    LoggedIn { number: Option<String>, acd: bool, teleworker: bool, can_switch: bool, codecs: Option<Vec<String>> },
     /// The softphone changed over to the other SIP account.
     AccountSwitched { teleworker: bool, codecs: Option<Vec<String>> },
     Ua(Event),
@@ -243,6 +245,10 @@ enum Backend {
     Presence(Presence),
     /// More about a ringing call than SIP tells.
     Call(wsp::CallNotice),
+    /// What the telephone system reports about a call at one of the user's phones.
+    CallEvent(cti::CallEvent),
+    /// Whether the server took what was asked for with a call.
+    CallControl(Result<(), String>),
     /// The user's name as the server knows it.
     Profile { first_name: String, last_name: String },
     ContactPresence { id: String, presence: Presence },
@@ -279,6 +285,9 @@ enum UpdateMessage {
     Installed(Result<std::path::PathBuf, String>),
 }
 
+/// How long the server may take to answer before something else can be asked for.
+const CALL_ANSWER: Duration = Duration::from_secs(4);
+
 /// The program looks for updates at its start and then again after this time.
 const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
 
@@ -297,6 +306,8 @@ struct ServerLinks {
     status_settings: mpsc::Receiver<statuses::Request>,
     /// The user's numbers, asked for or changed by the user.
     own_numbers: mpsc::Receiver<numbers::Request>,
+    /// What the telephone system is asked to do with a call.
+    call_requests: mpsc::Receiver<cti::Request>,
     /// Contacts whose presence is shown, and the signal that the list changed.
     watchlist: Watchlist,
     watch_changed: mpsc::UnboundedReceiver<()>,
@@ -444,6 +455,15 @@ async fn own_numbers(client: Arc<micollab::Client>, notify: Notifier, mut reques
     }
 }
 
+/// Asks the telephone system for what the user wants done with a call. Ends when the window
+/// drops its end of `requests` (logout).
+async fn call_control(client: Arc<micollab::Client>, notify: Notifier, mut requests: mpsc::Receiver<cti::Request>) {
+    while let Some(request) = requests.recv().await {
+        let done = client.control_call(&request).await.map_err(|e| format!("{e:#}"));
+        notify.send(Backend::CallControl(done));
+    }
+}
+
 async fn presence(
     login: MicollabConfig,
     password: String,
@@ -505,6 +525,10 @@ async fn presence(
                 }
                 Some(ServerEvent::Call(notice)) => {
                     notify.send(Backend::Call(notice));
+                    fetch = false;
+                }
+                Some(ServerEvent::CallEvent(event)) => {
+                    notify.send(Backend::CallEvent(event));
                     fetch = false;
                 }
                 Some(ServerEvent::ContactPresence { id, presence }) => {
@@ -570,6 +594,7 @@ async fn session(
             tokio::spawn(presence(login.clone(), password.clone(), client.clone(), notify.clone(), links.choices, links.watchlist, links.watch_changed));
             tokio::spawn(status_settings(client.clone(), notify.clone(), links.status_settings));
             tokio::spawn(own_numbers(client.clone(), notify.clone(), links.own_numbers));
+            tokio::spawn(call_control(client.clone(), notify.clone(), links.call_requests));
             let loaded = notify.clone();
             tokio::spawn(pictures::load(client.clone(), links.pictures, move |picture| loaded.send(Backend::Picture(picture))));
             tokio::spawn(directory(client, notify.clone(), links.directory_since, links.have_directory, links.refresh_directory));
@@ -579,7 +604,7 @@ async fn session(
     drop(password);
     let mut cfg = SipConfig { acd: profile.acd, ..SipConfig::default() };
     cfg.use_account(&profile.account);
-    notify.send(Backend::LoggedIn { number: profile.number.clone(), teleworker: profile.teleworker, can_switch: profile.other.is_some(), codecs: profile.account.codecs.clone() });
+    notify.send(Backend::LoggedIn { number: profile.number.clone(), acd: profile.acd, teleworker: profile.teleworker, can_switch: profile.other.is_some(), codecs: profile.account.codecs.clone() });
 
     let (events, mut event_rx) = mpsc::unbounded_channel();
     let forward = notify.clone();
@@ -926,6 +951,15 @@ struct App {
     /// The window with the user's numbers.
     numbers_window: bool,
     numbers_page: numbers::Page,
+    /// The user is an agent of the contact center: consultation calls go through the server.
+    acd: bool,
+    /// The calls at the user's phone as the telephone system reports them.
+    lines: cti::Lines,
+    /// The call to somebody else while the first partner waits; SIP knows nothing of it.
+    consulted: Option<Tracked>,
+    call_requests: Option<mpsc::Sender<cti::Request>>,
+    /// When the server was asked for something it has not answered yet.
+    call_asked: Option<Instant>,
     state: Snapshot,
     status_line: String,
     /// The status line last written to the console of the debug build.
@@ -1330,7 +1364,7 @@ impl App {
         let mut app = App::empty(cc);
         (app.inputs, app.outputs) = media::list_devices();
         app.headsets = headset::describe();
-        // `--demo[=dial|recent|cat|dog|bark|call|dialing|incoming|queue|history|settings|ringing|audio|connection|general|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
+        // `--demo[=dial|recent|cat|dog|bark|call|consult|dialing|incoming|queue|history|settings|ringing|audio|connection|general|status|teams|offline|managestatus|editstatus|mynumbers|editnumber|contacts|available|numbers|own|newcontact|savenumber|books|newbook|missed|closing|login|link|reset]` shows the main window with sample data
         // and without any network connection, for working on the layout; `--theme=light` or
         // `dark` shows it in that mode, `--popup=top-left` etc. the popup of a call in that corner.
         match std::env::args().find_map(|a| a.strip_prefix("--demo").map(str::to_string)) {
@@ -1394,6 +1428,11 @@ impl App {
             status_window: false,
             status_page: Default::default(),
             number_requests: None,
+            acd: false,
+            lines: Default::default(),
+            consulted: None,
+            call_requests: None,
+            call_asked: None,
             numbers_window: false,
             numbers_page: Default::default(),
             state: Snapshot::default(),
@@ -2153,6 +2192,21 @@ impl App {
                 self.state.call = Some(CallSnapshot { levels: Some(levels::sample()), ..call(CallPhase::Active) });
                 self.tracked = vec![Tracked { id: 1, peer: "Erika Muster (1001)".into(), incoming: true, started: now, connected: Some(Instant::now()) }];
             }
+            "consult" => {
+                self.enter_demo("call");
+                (self.number, self.acd) = (Some("1000".into()), true);
+                for (name, cause, session, primary, features, number, person) in [
+                    ("CallEstablishedEvent", "Answered", "A1", "", 2099200, "1001", "Erika Muster"),
+                    ("CallOriginatedEvent", "ConsCallInvoked", "A2", "A1", 2560000, "1001", "Erika Muster"),
+                    ("CallEstablishedEvent", "Answered", "A2", "A1", 471680, "1002", "Max Beispiel"),
+                ] {
+                    let event = serde_json::json!({ "EVENT__NAME": name, "EVENT_CAUSE_TEXT": cause, "SESSION_ID": session, "PRIMARY_CALL_ID": primary, "THIS_DEVICE_NUM": "1000",
+                        "ALLOWED_FEATURES": features, "DI2_OTHER_DEVICE_DN": number, "DI2_OTHER_DEVICE_NAME": person });
+                    if let Some(event) = cti::CallEvent::parse(&event) {
+                        self.on_call_event(&event);
+                    }
+                }
+            }
             "dialing" => {
                 self.state.call = Some(CallSnapshot { incoming: false, codec: None, ..call(CallPhase::Dialing) });
                 self.tracked = vec![Tracked { id: 1, peer: "Erika Muster (1001)".into(), incoming: false, started: now, connected: None }];
@@ -2288,6 +2342,7 @@ impl App {
         let (choice_tx, choice_rx) = mpsc::channel(4);
         let (status_tx, status_rx) = mpsc::channel(2);
         let (number_tx, number_rx) = mpsc::channel(2);
+        let (call_tx, call_rx) = mpsc::channel(2);
         let (watch_tx, watch_rx) = mpsc::unbounded_channel();
         let (refresh_tx, refresh_rx) = mpsc::channel(2);
         // Start from the cached directory if it belongs to this account.
@@ -2304,6 +2359,7 @@ impl App {
             choices: choice_rx,
             status_settings: status_rx,
             own_numbers: number_rx,
+            call_requests: call_rx,
             watchlist: self.watchlist.clone(),
             watch_changed: watch_rx,
             directory_since: self.directory_timestamp.clone(),
@@ -2337,6 +2393,7 @@ impl App {
         self.status_choice = Some(choice_tx);
         self.status_requests = Some(status_tx);
         self.number_requests = Some(number_tx);
+        self.call_requests = Some(call_tx);
         self.login.busy = true;
         self.login.error = None;
         self.login.notice = None;
@@ -2380,6 +2437,8 @@ impl App {
         self.status_choice = None;
         self.status_requests = None;
         self.number_requests = None;
+        (self.call_requests, self.call_asked) = (None, None);
+        self.lines.clear();
         self.offline = None;
         (self.status_window, self.status_page) = (false, Default::default());
         (self.numbers_window, self.numbers_page) = (false, Default::default());
@@ -2743,7 +2802,7 @@ impl App {
         for button in pressed {
             match (button, call) {
                 (Button::Answer, Some((CallPhase::Incoming, _))) => self.send(Command::Answer),
-                (Button::HangUp, Some((CallPhase::Dialing | CallPhase::Active | CallPhase::Held, _))) => self.send(Command::Hangup),
+                (Button::HangUp, Some((CallPhase::Dialing | CallPhase::Active | CallPhase::Held, _))) => self.hang_up(),
                 (Button::ToggleMute, Some((CallPhase::Dialing | CallPhase::Active | CallPhase::Held, muted))) => self.send(Command::Mute(!muted)),
                 _ => {}
             }
@@ -2795,10 +2854,11 @@ impl App {
         }
         let talk = match call.phase {
             CallPhase::Incoming => None,
+            _ if let Some(line) = self.line_in_use() => Some(popup::Talk { since: line.connected, held: line.held, muted: call.muted }),
             CallPhase::Dialing => Some(popup::Talk { since: None, held: false, muted: call.muted }),
             CallPhase::Active | CallPhase::Held => Some(popup::Talk { since: Some(self.shown()?.connected?), held: call.phase == CallPhase::Held, muted: call.muted }),
         };
-        Some(popup::Content { peer: self.named(&call.peer), queue: call.queue.clone(), photo: self.caller_photo.clone(), talk })
+        Some(popup::Content { peer: self.named(&self.partner()?), queue: call.queue.clone(), photo: self.caller_photo.clone(), talk })
     }
 
     /// Finds out whether the user works with another program. A click on the popup changes
@@ -2831,7 +2891,7 @@ impl App {
             match (choice, self.state.call.as_ref().map(|call| call.phase)) {
                 (Choice::Answer, Some(CallPhase::Incoming)) => self.send(Command::Answer),
                 (Choice::Decline, Some(CallPhase::Incoming)) => self.send(Command::Hangup),
-                (Choice::HangUp, Some(CallPhase::Dialing | CallPhase::Active | CallPhase::Held)) => self.send(Command::Hangup),
+                (Choice::HangUp, Some(CallPhase::Dialing | CallPhase::Active | CallPhase::Held)) => self.hang_up(),
                 // With a call that came in the button is where the one to answer was: a double
                 // click there is no wish to be muted.
                 (Choice::Mute(muted), Some(CallPhase::Dialing | CallPhase::Active | CallPhase::Held)) => {
@@ -2850,7 +2910,7 @@ impl App {
                 _ => self.popup_preview = None,
             }
         }
-        let peer = self.state.call.as_ref().map(|call| number_key(&number_of(&call.peer)));
+        let peer = self.partner().map(|peer| number_key(&number_of(&peer)));
         let picture = peer.and_then(|key| self.pictures_by_number.get(&key));
         self.caller_photo = picture.and_then(|(contact, link)| self.pictures.get(contact, link));
         match self.pictures.save_in() {
@@ -2982,7 +3042,7 @@ impl App {
                     self.backend = None;
                     self.commands = None;
                 }
-                Backend::LoggedIn { number, teleworker, can_switch, codecs } => {
+                Backend::LoggedIn { number, acd, teleworker, can_switch, codecs } => {
                     self.take_profile_codecs(codecs);
                     // The server accepted the login: now it is worth remembering.
                     self.saved_password = self.pending_password.take().filter(|_| self.login.stay_logged_in);
@@ -2991,6 +3051,7 @@ impl App {
                     self.start_agent(ctx);
                     self.login.busy = false;
                     self.number = number;
+                    self.acd = acd;
                     self.teleworker = teleworker;
                     self.can_switch_account = can_switch;
                     self.status_line = Self::connecting_text(teleworker).into();
@@ -3023,6 +3084,13 @@ impl App {
                 Backend::Call(notice) => {
                     let own_phone = self.number.as_ref() == Some(&notice.device);
                     self.send(Command::Notice { notice, own_phone });
+                }
+                Backend::CallEvent(event) => self.on_call_event(&event),
+                Backend::CallControl(done) => {
+                    self.call_asked = None;
+                    if let Err(e) = done {
+                        self.status_line = trf!("Telefonanlage: {e}", "PBX: {e}");
+                    }
                 }
                 Backend::ContactPresence { id, presence } => {
                     self.contact_presence.insert(id, presence);
@@ -3096,7 +3164,84 @@ impl App {
         for t in over {
             self.add_to_history(t);
         }
+        if self.state.call.is_some() && new.call.is_none() {
+            self.lines.clear();
+            self.call_asked = None;
+            if let Some(t) = self.consulted.take() {
+                self.add_to_history(t);
+            }
+        }
         self.state = new;
+    }
+
+    /// Follows the calls of an agent, of which SIP shows one only.
+    fn on_call_event(&mut self, event: &cti::CallEvent) {
+        if !self.acd || self.number.as_ref() != Some(&event.device) {
+            return;
+        }
+        if self.state.call.is_none() && event.starts_call() {
+            self.lines.clear(); // whatever is left of earlier calls is over
+        }
+        let change = self.lines.on_event(event);
+        if change == Some(cti::Change::FirstLeft)
+            && let Some(second) = self.consulted.take()
+        {
+            // The one consulted takes the place of the first in the call that SIP knows.
+            self.send(Command::Partner(second.peer.clone()));
+            let id = self.state.call.as_ref().map(|call| call.id);
+            if let Some(t) = self.tracked.iter_mut().find(|t| Some(t.id) == id) {
+                let first = std::mem::replace(t, Tracked { id: t.id, ..second });
+                self.add_to_history(first);
+            }
+        }
+        match self.lines.consultation() {
+            Some((_, second)) => {
+                let new = || Tracked { id: 0, peer: String::new(), incoming: false, started: chrono::Local::now(), connected: None };
+                let t = self.consulted.get_or_insert_with(new);
+                (t.peer, t.connected) = (second.peer(), second.connected);
+            }
+            None => {
+                if let Some(t) = self.consulted.take() {
+                    self.add_to_history(t);
+                }
+            }
+        }
+    }
+
+    /// Asks the telephone system to do something with a call, one thing at a time.
+    fn ask(&mut self, request: Option<cti::Request>) {
+        if self.waits_for_server() {
+            return;
+        }
+        if let (Some(request), Some(tx)) = (request, &self.call_requests)
+            && tx.try_send(request).is_ok()
+        {
+            self.call_asked = Some(Instant::now());
+        }
+    }
+
+    fn waits_for_server(&self) -> bool {
+        self.call_asked.is_some_and(|at| at.elapsed() < CALL_ANSWER)
+    }
+
+    /// The partner the user is connected with, of two.
+    fn line_in_use(&self) -> Option<&cti::Line> {
+        let (first, second) = self.lines.consultation()?;
+        Some(if second.held && !first.held { first } else { second })
+    }
+
+    /// The other side of the call that is shown.
+    fn partner(&self) -> Option<String> {
+        let call = self.state.call.as_ref()?;
+        Some(self.line_in_use().map_or_else(|| call.peer.clone(), cti::Line::peer))
+    }
+
+    /// Ends the call that is shown. Somebody who waits meanwhile stays.
+    fn hang_up(&mut self) {
+        match self.lines.end_current() {
+            Some(request) => self.ask(Some(request)),
+            None => self.send(Command::Hangup),
+        }
     }
 
     /// What is known about the call that is shown.
@@ -3880,7 +4025,107 @@ impl App {
         ]
     }
 
+    /// The card for two calls at once: who the user talks to, and who waits.
+    fn consultation_card(&mut self, ui: &mut egui::Ui, call: &CallSnapshot) {
+        let palette = Palette::of(ui);
+        let (Some((first, second)), Some(current)) = (self.lines.consultation(), self.line_in_use()) else { return };
+        let waiting = if std::ptr::eq(current, first) { second } else { first };
+        let time = |line: &cti::Line| line.connected.map(|c| format_duration(c.elapsed())).unwrap_or_default();
+        let elapsed = time(current);
+        let (state, colour) = match current.state {
+            cti::State::Dialing => (tr!("Ruft an ...", "Calling ...").to_string(), palette.accent),
+            cti::State::Failed => (tr!("Nicht erreichbar", "Cannot be reached").to_string(), palette.amber),
+            cti::State::Active if current.held => (trf!("Gehalten  {elapsed}", "On hold  {elapsed}"), palette.amber),
+            cti::State::Active => (trf!("Im Gespräch  {elapsed}", "In a call  {elapsed}"), palette.accent),
+        };
+        let (name, waits) = (self.named(&current.peer()), self.named(&waiting.peer()));
+        let elapsed = time(waiting);
+        let (swap, transfer, end) = (self.lines.swap(), self.lines.transfer(), self.lines.end_current());
+        let free = !self.waits_for_server();
+        let frame = egui::Frame::new().fill(palette.surface).stroke(egui::Stroke::new(1.0, palette.border)).corner_radius(theme::RADIUS).inner_margin(10);
+        frame.show(ui, |ui| {
+            let width = PAD_WIDTH - 22.0;
+            ui.set_width(width);
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Label::new(theme::bold(&name).size(16.0)).truncate());
+                ui.add_space(3.0);
+                ui.label(egui::RichText::new(state).monospace().size(12.0).color(colour));
+                ui.add_space(3.0);
+                ui.add(egui::Label::new(egui::RichText::new(trf!("Wartet: {waits}  {elapsed}", "Waiting: {waits}  {elapsed}")).size(12.0).color(palette.amber)).truncate());
+                ui.add_space(9.0);
+                ui.horizontal(|ui| {
+                    let mut tile = |icon, text: &str, enabled, lit, fill| {
+                        let size = egui::vec2((width - 2.0 * KEY_GAP) / 3.0, 52.0);
+                        ui.add_enabled_ui(enabled, |ui| Tile { sign: Sign::Icon(icon), caption: text, name: text, lit, fill }.show(ui, size)).inner
+                    };
+                    if tile(ICON_SWAP_CALLS, tr!("Makeln", "Swap"), free && swap.is_some(), false, None).clicked() {
+                        self.ask(swap);
+                    }
+                    let (icon, text) = if call.muted { (ICON_MIC, tr!("Ton an", "Unmute")) } else { (ICON_MIC_OFF, tr!("Stumm", "Mute")) };
+                    if tile(icon, text, true, call.muted, None).clicked() {
+                        self.send(Command::Mute(!call.muted));
+                    }
+                    // Without a way to end the one call only, it has to be clear that both end.
+                    let (text, hint) = match &end {
+                        Some(_) => (tr!("Auflegen", "Hang up"), trf!("Zurück zu {waits}", "Back to {waits}")),
+                        None => (tr!("Beide beenden", "End both"), tr!("Beendet beide Anrufe", "Ends both calls").to_string()),
+                    };
+                    if tile(ICON_CALL_END, text, free || end.is_none(), false, Some(theme::REJECT)).on_hover_text(hint).clicked() {
+                        self.hang_up();
+                    }
+                });
+                ui.add_space(KEY_GAP);
+                self.level_bars.show(ui, call.levels.as_deref(), call.muted, width);
+                ui.add_space(KEY_GAP);
+                let button = egui::Button::new(tr!("Beide verbinden", "Connect them")).min_size(egui::vec2(width, 28.0));
+                if ui.add_enabled(free && transfer.is_some(), button).on_hover_text(trf!("Verbindet {waits} mit {name}", "Connects {waits} with {name}")).clicked() {
+                    self.ask(transfer);
+                }
+            });
+        });
+    }
+
+    /// What can be done with the number in the field during a call.
+    fn hand_over_buttons(&mut self, ui: &mut egui::Ui, active: bool, width: f32) {
+        let target = self.dial.trim().to_string();
+        if !self.acd || target.is_empty() {
+            let label = match (target.is_empty(), self.acd) {
+                (true, true) => tr!("Rückfrage, Vermitteln: Nummer eingeben", "Consult, transfer: enter the number").to_string(),
+                (true, false) => tr!("Vermitteln: Nummer eingeben", "Transfer: enter the number").to_string(),
+                _ => trf!("Vermitteln an {target}", "Transfer to {target}"),
+            };
+            if ui.add_enabled(!target.is_empty(), egui::Button::new(label).truncate().min_size(egui::vec2(width, 28.0))).clicked() {
+                self.send(Command::Transfer(target));
+                self.dial.clear();
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            let size = egui::vec2((width - KEY_GAP) / 2.0, 28.0);
+            let can = active && self.lines.can_consult() && self.call_requests.is_some() && !self.waits_for_server();
+            let why = if active { tr!("Die Telefonanlage lässt das gerade nicht zu", "The PBX does not allow it now") } else { tr!("Erst den Anruf fortsetzen", "Resume the call first") };
+            let consult = ui.add_enabled(can, egui::Button::new(tr!("Rückfrage", "Consult")).min_size(size));
+            let consult = consult.on_hover_text(trf!("Ruft {target} an, der Anruf wartet so lange", "Calls {target} while the call waits")).on_disabled_hover_text(why);
+            let transfer = ui.add(egui::Button::new(tr!("Vermitteln", "Transfer")).min_size(size));
+            let transfer = transfer.on_hover_text(trf!("Gibt den Anruf ohne Rückfrage an {target}", "Hands the call to {target} without asking"));
+            if consult.clicked() {
+                let request = self.lines.consult(&ua::dialable(&target));
+                self.ask(request);
+                self.dial.clear();
+            } else if transfer.clicked() {
+                self.send(Command::Transfer(target));
+                self.dial.clear();
+            }
+        });
+    }
+
     fn call_card(&mut self, ui: &mut egui::Ui, call: &CallSnapshot) {
+        if self.lines.consultation().is_some() {
+            return self.consultation_card(ui, call);
+        }
+        // When the one consulted hangs up, the telephone system may leave the first on hold.
+        let retrieve = self.lines.retrieve().filter(|_| call.phase == CallPhase::Active);
+        let phase = if retrieve.is_some() { CallPhase::Held } else { call.phase };
         let palette = Palette::of(ui);
         let frame = egui::Frame::new().fill(palette.surface).stroke(egui::Stroke::new(1.0, palette.border)).corner_radius(theme::RADIUS).inner_margin(10);
         frame.show(ui, |ui| {
@@ -3890,7 +4135,7 @@ impl App {
                 ui.label(theme::bold(self.named(&call.peer)).size(16.0));
                 ui.add_space(3.0);
                 let elapsed = self.shown().and_then(|t| t.connected).map(|c| format_duration(c.elapsed())).unwrap_or_default();
-                let (text, colour) = match call.phase {
+                let (text, colour) = match phase {
                     CallPhase::Incoming => (tr!("Eingehender Anruf", "Incoming call").to_string(), palette.accent),
                     CallPhase::Dialing => (tr!("Ruft an ...", "Calling ...").to_string(), palette.accent),
                     CallPhase::Active => (trf!("Im Gespräch  {elapsed}", "In a call  {elapsed}"), palette.accent),
@@ -3909,7 +4154,7 @@ impl App {
                         let size = egui::vec2((width - (count - 1.0) * KEY_GAP) / count, 52.0);
                         Tile { sign: Sign::Icon(icon), caption: text, name: text, lit, fill }.show(ui, size).clicked()
                     };
-                    match call.phase {
+                    match phase {
                         CallPhase::Incoming => {
                             if tile(ICON_CALL, tr!("Annehmen", "Answer"), false, Some(theme::CONFIRM), 2.0) {
                                 self.send(Command::Answer);
@@ -3928,10 +4173,13 @@ impl App {
                             }
                         }
                         CallPhase::Active | CallPhase::Held => {
-                            let held = call.phase == CallPhase::Held;
+                            let held = phase == CallPhase::Held;
                             let (icon, text) = if held { (ICON_PLAY_ARROW, tr!("Fortsetzen", "Resume")) } else { (ICON_PAUSE, tr!("Halten", "Hold")) };
                             if tile(icon, text, held, None, 3.0) {
-                                self.send(if held { Command::Resume } else { Command::Hold });
+                                match &retrieve {
+                                    Some(_) => self.ask(retrieve.clone()),
+                                    None => self.send(if held { Command::Resume } else { Command::Hold }),
+                                }
                             }
                             let (icon, text) = if call.muted { (ICON_MIC, tr!("Ton an", "Unmute")) } else { (ICON_MIC_OFF, tr!("Stumm", "Mute")) };
                             if tile(icon, text, call.muted, None, 3.0) {
@@ -3947,12 +4195,7 @@ impl App {
                     ui.add_space(KEY_GAP);
                     self.level_bars.show(ui, call.levels.as_deref(), call.muted, width);
                     ui.add_space(KEY_GAP);
-                    let target = self.dial.trim().to_string();
-                    let label = if target.is_empty() { tr!("Vermitteln: Nummer eingeben", "Transfer: enter the number").to_string() } else { trf!("Vermitteln an {target}", "Transfer to {target}") };
-                    if ui.add_enabled(!target.is_empty(), egui::Button::new(label).truncate().min_size(egui::vec2(width, 28.0))).clicked() {
-                        self.send(Command::Transfer(target));
-                        self.dial.clear();
-                    }
+                    self.hand_over_buttons(ui, phase == CallPhase::Active, width);
                 }
             });
         });
@@ -5510,6 +5753,140 @@ mod tests {
         assert!(matches!(page.commands.try_recv(), Ok(Command::Mute(true))));
         page.click(tr!("Abbrechen", "Cancel"));
         assert!(matches!(page.commands.try_recv(), Ok(Command::Hangup)));
+    }
+
+    fn call_event(name: &str, cause: &str, call: &str, primary: &str, features: u32, other: &str) -> cti::CallEvent {
+        let event = serde_json::json!({ "EVENT__NAME": name, "EVENT_CAUSE_TEXT": cause, "SESSION_ID": call, "PRIMARY_CALL_ID": primary, "THIS_DEVICE_NUM": "1000",
+            "ALLOWED_FEATURES": features.to_string(), "DI2_OTHER_DEVICE_DN": other, "DI2_OTHER_DEVICE_NAME": other });
+        cti::CallEvent::parse(&event).unwrap()
+    }
+
+    /// The page of an agent with a call, and what the server is asked for.
+    fn agent_page(variant: &str) -> (PhonePage, mpsc::Receiver<cti::Request>) {
+        let mut page = PhonePage::new(variant);
+        assert!(page.app.store.is_none() && !page.app.store_usable, "a test must not write into the real history");
+        page.app.history.clear();
+        let (tx, requests) = mpsc::channel(4);
+        (page.app.number, page.app.acd, page.app.call_requests) = (Some("1000".into()), true, Some(tx));
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        (page, requests)
+    }
+
+    fn asked_for(requests: &mut mpsc::Receiver<cti::Request>) -> Option<(String, String)> {
+        requests.try_recv().ok().map(|r| (r.session, r.body["feature"].as_str().unwrap().to_string()))
+    }
+
+    fn written(app: &App) -> Vec<(String, bool)> {
+        app.history.iter().map(|e| (number_of(&e.peer), e.answered)).collect()
+    }
+
+    #[test]
+    fn an_agent_consults_somebody_and_goes_back() {
+        let (mut page, mut requests) = agent_page("call");
+        page.app.dial = "10 02".into();
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        page.pointer = egui::pos2(5.0, 5.0);
+        // Not known to the telephone system yet: only the transfer is possible.
+        page.click("Rückfrage");
+        assert_eq!(asked_for(&mut requests), None);
+        page.app.on_call_event(&call_event("CallEstablishedEvent", "Answered", "A1", "", 2099200, "1001"));
+        page.draw(0.1, vec![]);
+        page.click("Rückfrage");
+        let request = requests.try_recv().unwrap();
+        assert_eq!((request.session.as_str(), &request.body["callDataMap"]["consultedDevice"]), ("A1", &serde_json::json!("1002")));
+        assert_eq!(page.app.dial, "");
+
+        page.app.call_asked = None;
+        page.app.on_call_event(&call_event("CallOriginatedEvent", "ConsCallInvoked", "A2", "A1", 2560000, "1001"));
+        page.draw(0.1, vec![]);
+        assert!(page.shows("Max Beispiel (1002)") && page.shows("Ruft an ..."), "{:?}", page.texts);
+        assert!(page.texts.iter().any(|(text, _)| text.starts_with("Wartet: Erika Muster (1001)")));
+        page.click("Beide verbinden");
+        assert_eq!(asked_for(&mut requests), None, "it does not ring yet");
+        page.app.on_call_event(&call_event("CallFailedEvent", "DestinationUnavailable", "A2", "A1", 4591616, "1002"));
+        page.draw(0.1, vec![]);
+        assert!(page.shows("Nicht erreichbar"));
+        // Twice, but the server is asked once; and SIP, which would end everything, not at all.
+        page.click("Auflegen");
+        page.app.hang_up();
+        assert_eq!(asked_for(&mut requests), Some(("A2".into(), "CancelConsulationCall".into())));
+        assert!(asked_for(&mut requests).is_none() && page.commands.try_recv().is_err());
+        page.app.on_call_event(&call_event("CallRetrievedEvent", "RetrieveInvoked", "A1", "A2", 2099200, "1001"));
+        assert_eq!(written(&page.app), [("1002".to_string(), false)]);
+        page.draw(0.1, vec![]);
+        assert!(!page.shows("Beide verbinden"));
+        page.app.call_asked = None;
+        page.click("Auflegen");
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Hangup)));
+    }
+
+    #[test]
+    fn an_agent_connects_the_two_others() {
+        let (mut page, mut requests) = agent_page("consult");
+        page.app.elsewhere = true;
+        page.app.popup_corner = Some(Corner::BottomRight);
+        assert!(page.app.popup_call().is_some_and(|content| content.peer == "Max Beispiel (1002)" && content.talk.unwrap().since.is_some()));
+        page.click("Makeln");
+        assert_eq!(asked_for(&mut requests), Some(("A2".into(), "AlternateCall".into())));
+        page.app.call_asked = None;
+        page.app.on_call_event(&call_event("CallRetrievedEvent", "RetrieveInvoked", "A1", "A2", 471680, "1001"));
+        page.draw(0.1, vec![]);
+        assert!(page.texts.iter().any(|(text, _)| text.starts_with("Wartet: Max Beispiel (1002)")), "{:?}", page.texts);
+        assert!(page.app.popup_call().is_some_and(|content| content.peer == "Erika Muster (1001)"));
+        page.click("Beide verbinden");
+        assert_eq!(asked_for(&mut requests), Some(("A2".into(), "TransferCall".into())));
+        for call in ["A1", "A2"] {
+            page.app.on_call_event(&call_event("CallTransferredEvent", "TransferInvoked", call, "A1", 0, "1002"));
+        }
+        page.app.on_state(Snapshot { registered: true, ..Snapshot::default() }, &page.ctx);
+        assert_eq!(written(&page.app), [("1002".to_string(), true), ("1001".to_string(), true)]);
+        assert!(page.app.consulted.is_none() && page.app.call_asked.is_none() && page.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_agent_keeps_the_partner_who_is_left() {
+        let (mut page, _requests) = agent_page("consult");
+        page.app.on_call_event(&call_event("CallClearedEvent", "Cleared", "A1", "", 0, "1001"));
+        // SIP still takes it for the call with the first one.
+        assert!(matches!(page.commands.try_recv(), Ok(Command::Partner(peer)) if peer == "Max Beispiel (1002)"));
+        assert_eq!(written(&page.app), [("1001".to_string(), true)]);
+        assert!(page.app.shown().is_some_and(|t| t.peer == "Max Beispiel (1002)" && !t.incoming && t.connected.is_some()));
+
+        // The other way round the first one may have to be taken back.
+        let (mut page, mut requests) = agent_page("consult");
+        page.app.on_call_event(&call_event("CallClearedEvent", "Cleared", "A2", "", 0, "1002"));
+        page.app.on_call_event(&call_event("CallHeldEvent", "ConsHoldInvoked", "A1", "", 4587520, "1001"));
+        assert_eq!(written(&page.app), [("1002".to_string(), true)]);
+        page.draw(0.1, vec![]);
+        page.click("Fortsetzen");
+        assert_eq!(asked_for(&mut requests), Some(("A1".into(), "Retrieve".into())));
+        assert!(page.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_new_call_leaves_nothing_of_an_earlier_one() {
+        let (mut page, _requests) = agent_page("consult");
+        page.app.state.call = None;
+        page.app.on_call_event(&call_event("CallReceivedEvent", "NewCall", "A5", "", 0, "1003"));
+        assert!(page.app.lines.consultation().is_none() && page.app.lines.single().is_some_and(|l| l.number == "1003"));
+    }
+
+    #[test]
+    fn only_agents_are_offered_the_consultation() {
+        let mut page = PhonePage::new("call");
+        page.app.number = Some("1000".into());
+        page.app.on_call_event(&call_event("CallEstablishedEvent", "Answered", "A1", "", 2099200, "1001"));
+        page.app.dial = "1002".into();
+        page.draw(0.1, vec![]);
+        page.draw(0.1, vec![]);
+        assert!(!page.app.lines.can_consult() && !page.shows("Rückfrage") && page.shows("Vermitteln an 1002"));
+        // The other phones of an agent have their own calls.
+        let (mut page, _requests) = agent_page("call");
+        page.app.number = Some("1009".into());
+        page.app.on_call_event(&call_event("CallEstablishedEvent", "Answered", "A1", "", 2099200, "1001"));
+        assert!(!page.app.lines.can_consult());
     }
 
     #[test]

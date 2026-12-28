@@ -219,6 +219,8 @@ pub struct Client {
     pictures_url: String,
     /// Address of the settings the administrator made for the user.
     admin_settings_url: String,
+    /// Where to ask for something to be done with a call.
+    calls_url: String,
     user: String,
     password: String,
 }
@@ -235,6 +237,7 @@ impl Client {
             url: format!("https://{}/ucs/json/JsonServlet", cfg.server),
             pictures_url: format!("https://{}/ucs/fs/contact", cfg.server),
             admin_settings_url: format!("https://{}/ucs/rest/api/v1/me/adminsettings", cfg.server),
+            calls_url: format!("https://{}/ucs/rest/api/v1/call", cfg.server),
             user: cfg.user.clone(),
             password: password.to_string(),
         })
@@ -373,6 +376,28 @@ impl Client {
             return Ok(false);
         }
         parse_status_from_teams(status, &rsp.text().await?)
+    }
+
+    /// Asks the telephone system to do something with a call, e.g. to transfer it. What comes
+    /// of it, the event channel tells.
+    pub async fn control_call(&self, request: &crate::cti::Request) -> Result<()> {
+        let mut url = reqwest::Url::parse(&self.calls_url)?;
+        url.path_segments_mut().map_err(|()| anyhow!("{}", self.calls_url))?.push(&request.session);
+        let rsp = self
+            .http
+            .put(url)
+            .basic_auth(&self.user, Some(&self.password))
+            .header("Content-type", "application/json")
+            .body(ascii_json(&request.body))
+            .send()
+            .await
+            .context(tr!("keine Verbindung zum MiCollab-Server", "no connection to the MiCollab server"))?;
+        match rsp.status().as_u16() {
+            200..=299 => Ok(()),
+            // The Mitel client takes these for a call that is over.
+            404 | 409 | 410 => bail!(tr!("der Anruf besteht nicht mehr oder lässt das gerade nicht zu", "the call is over or does not allow it now")),
+            status => bail!(trf!("der MiCollab-Server lehnt ab (Status {status})", "the MiCollab server refuses (status {status})")),
+        }
     }
 }
 
@@ -537,6 +562,42 @@ mod tests {
         assert_eq!(url("9a-1"), "https://mc.example.org/ucs/fs/contact/9a-1/image");
         // An id cannot lead to another place.
         assert_eq!(url("a/b?c"), "https://mc.example.org/ucs/fs/contact/a%2Fb%3Fc/image");
+    }
+
+    #[tokio::test]
+    async fn asks_for_something_to_be_done_with_a_call() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = MicollabConfig { server: "mc.example.org".into(), user: "alice".into(), user_agent: None, number: None, teleworker: None, tls_insecure: false };
+        let mut client = Client::new(&cfg, "pw").unwrap();
+        assert_eq!(client.calls_url, "https://mc.example.org/ucs/rest/api/v1/call");
+        client.calls_url = format!("http://{}/ucs/rest/api/v1/call", server.local_addr().unwrap());
+        let body = json!({ "feature": "TransferCall", "eventCallId": "830" });
+        let sent = ascii_json(&body);
+        let length = sent.len();
+        let serve = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for status in ["200 OK", "409 Conflict", "500 Error"] {
+                let (mut socket, _) = server.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.unwrap());
+                }
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).await.unwrap();
+                socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                requests.push((String::from_utf8(request).unwrap(), String::from_utf8(body).unwrap()));
+            }
+            requests
+        });
+        let request = crate::cti::Request { session: "AA02_11000".into(), body };
+        assert!(client.control_call(&request).await.is_ok());
+        assert!(client.control_call(&request).await.is_err());
+        assert!(client.control_call(&request).await.unwrap_err().to_string().contains("500"));
+        let (head, body) = serve.await.unwrap().remove(0);
+        assert!(head.starts_with("PUT /ucs/rest/api/v1/call/AA02_11000 HTTP/1.1"), "{head}");
+        assert!(head.to_lowercase().contains("authorization: basic ywxpy2u6chc="), "{head}");
+        assert_eq!(body, sent);
     }
 
     #[tokio::test]

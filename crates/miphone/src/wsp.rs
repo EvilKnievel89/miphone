@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
 use tokio_tungstenite::tungstenite::Message;
 
+use crate::cti::CallEvent;
 use crate::identity::CLIENT_TYPE;
 use crate::micollab::Account;
 use crate::provision::percent_decode;
@@ -44,6 +45,8 @@ pub enum ServerEvent {
     ContactPresence { id: String, presence: Presence },
     /// More about a call that rings at one of the user's phones than SIP tells.
     Call(CallNotice),
+    /// What happens to a call at one of the user's phones.
+    CallEvent(CallEvent),
 }
 
 /// What the server tells about a call that comes from a queue of the contact center or is
@@ -179,7 +182,7 @@ impl Session<'_> {
         if frame.get("service")?.as_str()? != "baseCallNotification" || frame.get("replay").and_then(Value::as_bool) == Some(true) {
             return None;
         }
-        let event: Value = serde_json::from_str(frame.pointer("/message/nameValueList")?.as_str()?).ok()?;
+        let event = call_event(frame)?;
         let text = |key: &str| event.get(key).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
         if text("EVENT__NAME")? != "CallReceivedEvent" {
             return None;
@@ -261,7 +264,11 @@ impl Session<'_> {
                     }
                 }
             }
-            Some("callNotif") => events.extend(self.call_notice(&frame).map(ServerEvent::Call)),
+            Some("callNotif") => {
+                events.extend(self.call_notice(&frame).map(ServerEvent::Call));
+                // Also what is repeated after a reconnect: it was missed.
+                events.extend(call_event(&frame).and_then(|event| CallEvent::parse(&event)).map(ServerEvent::CallEvent));
+            }
             Some("notif") if frame.get("command").and_then(Value::as_u64) == Some(NOTIFY_STATUS_CHANGED) => {
                 events.push(ServerEvent::StatusChanged);
             }
@@ -309,6 +316,11 @@ impl Session<'_> {
         let has_tenant = !self.account.tenant.is_null() && self.account.tenant.as_str() != Some("");
         (self.attached && has_tenant).then(|| self.stamped(json!({ "dest": "notif", "command": NOTIFY_HEARTBEAT, "message": {}, "tenant": self.account.tenant })))
     }
+}
+
+/// The event about a call in a frame, which is JSON within the JSON.
+fn call_event(frame: &Value) -> Option<Value> {
+    serde_json::from_str(frame.pointer("/message/nameValueList")?.as_str()?).ok()
 }
 
 /// Runs one connection. Returns `Ok` when `stop` fires or its sender is dropped (the session
@@ -465,7 +477,10 @@ mod tests {
             if replay {
                 frame["replay"] = json!(true);
             }
-            s.on_frame(&frame.to_string()).unwrap().1
+            let mut events = s.on_frame(&frame.to_string()).unwrap().1;
+            // The event itself is passed on in any case, if it is one.
+            assert_eq!(matches!(events.pop(), Some(ServerEvent::CallEvent(_))), event.is_object());
+            events
         };
         let queued = json!({"EVENT__NAME":"CallReceivedEvent","EVENT_CAUSE_TEXT":"ACDCallReceived","THIS_DEVICE_NUM":"1000","DI2_CALLING_DEVICE_DN":"7001",
             "DI2_CALLING_DEVICE_NAME":"IVR Ports","DI2_ORIG_DEST_DEVICE_DN":"7105","DI2_ORIG_DEST_DEVICE_NAME":"Support","DI_ACD_AGENT_GROUP_DN":"223",
