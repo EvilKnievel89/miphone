@@ -3209,8 +3209,8 @@ impl App {
                 (t.peer, t.connected) = (second.peer(), second.connected);
             }
             None => {
-                self.handing_over = false;
                 if let Some(t) = self.consulted.take() {
+                    self.handing_over = false;
                     self.add_to_history(Tracked { forwarded: change == Some(cti::Change::Transferred), ..t });
                 }
             }
@@ -3227,6 +3227,15 @@ impl App {
         {
             self.call_asked = Some(Instant::now());
         }
+    }
+
+    /// Hands the call to this number without asking there first.
+    fn transfer(&mut self, target: String) {
+        if self.acd {
+            self.lines.hands_over_to(&ua::dialable(&target));
+            self.handing_over = true;
+        }
+        self.send(Command::Transfer(target));
     }
 
     fn waits_for_server(&self) -> bool {
@@ -4105,7 +4114,7 @@ impl App {
                 _ => trf!("Vermitteln an {target}", "Transfer to {target}"),
             };
             if ui.add_enabled(!target.is_empty(), egui::Button::new(label).truncate().min_size(egui::vec2(width, 28.0))).clicked() {
-                self.send(Command::Transfer(target));
+                self.transfer(target);
                 self.dial.clear();
             }
             return;
@@ -4119,11 +4128,12 @@ impl App {
             let transfer = ui.add(egui::Button::new(tr!("Vermitteln", "Transfer")).min_size(size));
             let transfer = transfer.on_hover_text(trf!("Gibt den Anruf ohne Rückfrage an {target}", "Hands the call to {target} without asking"));
             if consult.clicked() {
+                self.handing_over = false;
                 let request = self.lines.consult(&ua::dialable(&target));
                 self.ask(request);
                 self.dial.clear();
             } else if transfer.clicked() {
-                self.send(Command::Transfer(target));
+                self.transfer(target);
                 self.dial.clear();
             }
         });
@@ -5880,6 +5890,27 @@ mod tests {
             assert_eq!(written, [("1001".to_string(), true, false), ("1002".to_string(), false, true)], "told: {told}");
             assert_eq!(DayStats::of(&page.app.history, chrono::Local::now().date_naive()).unreached, 0);
             assert!(!page.app.handing_over);
+        }
+        // Without asking first; here, too, the end of the call may come before the last event.
+        for told in [true, false] {
+            let (mut page, mut requests) = agent_page("call");
+            page.app.on_call_event(&call_event("CallEstablishedEvent", "Answered", "A1", "", 2099200, "1001"));
+            page.app.dial = "10 02".into();
+            page.draw(0.1, vec![]);
+            page.draw(0.1, vec![]);
+            page.click("Vermitteln");
+            assert!(matches!(page.commands.try_recv(), Ok(Command::Transfer(number)) if number == "10 02"));
+            page.app.on_call_event(&call_event("CallHeldEvent", "ConsHoldInvoked", "A1", "", 393216, "1001"));
+            page.app.on_call_event(&call_event("CallOriginatedEvent", "ConsCallInvoked", "A2", "A1", 2560000, "1001"));
+            page.app.on_call_event(&call_event("CallDeliveredEvent", "DivertedAlwaysTo", "A2", "A1", 421920, ""));
+            if told {
+                page.app.on_call_event(&call_event("CallTransferredEvent", "TransferInvoked", "A1", "A1", 0, ""));
+            }
+            page.app.on_state(Snapshot { registered: true, ..Snapshot::default() }, &page.ctx);
+            let mut written: Vec<_> = page.app.history.iter().map(|e| (number_of(&e.peer), e.answered, e.forwarded)).collect();
+            written.sort();
+            assert_eq!(written, [("1001".to_string(), true, false), ("1002".to_string(), false, true)], "told: {told}");
+            assert!(requests.try_recv().is_err());
         }
         // Given up while it rings, nobody was reached.
         let (mut page, _requests) = agent_page("call");

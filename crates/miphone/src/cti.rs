@@ -49,6 +49,8 @@ pub struct CallEvent {
     features: Option<u32>,
     /// The other side: number, and name if there is one.
     party: Option<(String, Option<String>)>,
+    /// The number that was called; there even if the other side is not named.
+    dialled: Option<String>,
 }
 
 impl CallEvent {
@@ -89,6 +91,7 @@ impl CallEvent {
             monitor: event.get("MONITOR_ID").cloned().unwrap_or(json!("")),
             features: features.map(|f| f as u32),
             party,
+            dialled: text("DIALED_DIGITS"),
         })
     }
 }
@@ -213,6 +216,8 @@ impl Lines {
         // The first event of a consultation names the partner of the other call.
         if let Some((number, name)) = e.party.clone().filter(|_| e.kind != Kind::Originated) {
             (line.number, line.name) = (number, name);
+        } else if let Some(number) = e.dialled.clone().filter(|_| line.number.is_empty()) {
+            line.number = number;
         }
         match e.kind {
             Kind::Originated if e.cause == "ConsCallInvoked" => {
@@ -301,6 +306,12 @@ impl Lines {
         request.body["callDataMap"] = json!({ "consultedDevice": number });
         self.dialled = Some(number.to_string());
         Some(request)
+    }
+
+    /// The call is handed to this number without asking first. The telephone system reports
+    /// that like a consultation, too.
+    pub fn hands_over_to(&mut self, number: &str) {
+        self.dialled = Some(number.to_string());
     }
 
     /// Talks to the one who waits, and lets the other one wait.
@@ -421,6 +432,24 @@ mod tests {
         assert_eq!(lines.on_event(&event("CallRetrievedEvent", "RetrieveInvoked", FIRST, Some(SECOND), 539428864, BOB)), None);
         assert!(lines.consultation().is_none() && lines.can_consult());
         assert!(lines.single().is_some_and(|l| l.number == "1001" && !l.held));
+    }
+
+    #[test]
+    fn a_transfer_without_asking_looks_like_a_consultation() {
+        for told in [true, false] {
+            let mut lines = talking();
+            if told {
+                lines.hands_over_to("1002");
+            }
+            lines.on_event(&event("CallHeldEvent", "ConsHoldInvoked", FIRST, None, 393216, BOB));
+            lines.on_event(&event("CallOriginatedEvent", "ConsCallInvoked", SECOND, Some(FIRST), 2560000, BOB));
+            // The other side is not named if the call is diverted there.
+            let mut rings = event("CallDeliveredEvent", "DivertedAlwaysTo", SECOND, Some(FIRST), 421920, ("", ""));
+            rings.dialled = Some("1002".into());
+            lines.on_event(&rings);
+            assert_eq!(lines.consultation().unwrap().1.number, "1002");
+            assert_eq!(lines.on_event(&event("CallTransferredEvent", "TransferInvoked", FIRST, Some(FIRST), 0, ("", ""))), Some(Change::Transferred));
+        }
     }
 
     #[test]
