@@ -11,7 +11,7 @@ use miphone::{tr, trf};
 
 use crate::pictures::Photo;
 use crate::theme::{self, Palette, Sign, Tile};
-use crate::{format_duration, number_of};
+use crate::history::{format_duration, number_of};
 
 /// The corner of the main screen the popup appears in.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -194,7 +194,7 @@ pub fn show(ctx: &egui::Context, frame: &eframe::Frame, slide: &Slide, content: 
     let (clicked, slide) = (clicked.clone(), slide.clone());
     ctx.show_viewport_deferred(id, builder, move |ui, _class| {
         #[cfg(windows)]
-        crate::finish_windows();
+        crate::window::finish_windows();
         if let Some((area, scale)) = screen
             && !slide.arrived.load(Ordering::Relaxed)
         {

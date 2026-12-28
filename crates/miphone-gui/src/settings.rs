@@ -17,7 +17,9 @@ use miphone::{tr, trf};
 use crate::mark;
 use crate::popup::{self, Corner};
 use crate::theme::{self, Palette};
-use crate::{agent, sort_contacts, App, Page, UpdateState};
+use crate::contacts::sort_contacts;
+use crate::updates::UpdateState;
+use crate::{agent, App, Page};
 
 /// A page of the settings, in the order of the overview.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -664,7 +666,8 @@ fn device_picker(ui: &mut egui::Ui, label: &str, id: &str, names: &[String], sel
 mod tests {
     use super::*;
     use crate::mark::Mark;
-    use crate::{NAV_SIZE, TITLE_BAR_HEIGHT};
+    use crate::window::TITLE_BAR_HEIGHT;
+    use crate::NAV_SIZE;
     use egui_material_icons::icons::ICON_SETTINGS;
 
     /// What the window has for a page when the program starts for the first time: without title
